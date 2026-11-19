@@ -2882,6 +2882,157 @@ test_that("sd_penalty works correctly in evaluate_fitness and evolve_features", 
 
 options(evoFE.redundancy_cor_threshold = old_red_opt)
 
+test_that("RealMLP C++ PBLD shapes, NA mean imputation, and early_stopping=0 snapshot restore work", {
+  set.seed(123)
+  n <- 160L
+  X <- matrix(rnorm(n * 4L), nrow = n, ncol = 4L)
+  X[sample.int(n, 20L), 1L] <- NA_real_
+  X[sample.int(n, 15L), 2L] <- Inf
+  y <- 3.0 * ifelse(is.finite(X[, 1L]), X[, 1L], 0.0) - 2.0 * ifelse(is.finite(X[, 2L]), X[, 2L], 0.0) + rnorm(n, sd = 0.2)
+
+  X_val <- matrix(rnorm(40L * 4L), nrow = 40L, ncol = 4L)
+  X_val[1:5, 1L] <- NA_real_
+  y_val <- 3.0 * ifelse(is.finite(X_val[, 1L]), X_val[, 1L], 0.0) - 2.0 * X_val[, 2L]
+
+  fit <- rcpp_realmlp_train(
+    x_train = X, y_train = y,
+    x_val = X_val, y_val = y_val,
+    task = "regression",
+    n_epochs = 24L,
+    early_stopping_rounds = 0L,
+    hidden_dim = 64L,
+    seed = 77L,
+    threads = 1L,
+    verbose = 0L
+  )
+
+  emb <- fit$model_state$embedder
+  expect_equal(dim(emb$omega), c(4L, emb$k_freq))
+  expect_equal(dim(emb$b_phase), c(4L, emb$k_freq))
+  expect_equal(dim(emb$beta_proj), c(4L, emb$d_proj))
+  expect_true(all(is.finite(fit$val_preds)))
+  expect_true(all(is.finite(fit$importances)))
+  expect_equal(sum(fit$importances), 1.0, tolerance = 1e-6)
+  expect_true(fit$best_epoch >= 1L && fit$best_epoch <= 24L)
+  rmse_val <- sqrt(mean((as.numeric(fit$val_preds) - y_val)^2))
+  expect_equal(rmse_val, fit$best_val_score, tolerance = 1e-6)
+  expect_gt(fit$importances[1], fit$importances[4])
+})
+
+test_that("TabM chunked PWL inference (> 1024 rows) runs safely without heap OOB", {
+  set.seed(202)
+  n_tr <- 300L
+  n_val <- 1200L # > TabMInferWorkspace::DEFAULT_CHUNK_ROWS (1024)
+  X_tr <- matrix(rnorm(n_tr * 5L), nrow = n_tr, ncol = 5L)
+  y_tr <- 2.0 * X_tr[, 1L] - X_tr[, 2L]^2 + rnorm(n_tr, sd = 0.1)
+  X_val <- matrix(rnorm(n_val * 5L), nrow = n_val, ncol = 5L)
+  y_val <- 2.0 * X_val[, 1L] - X_val[, 2L]^2
+
+  fit <- rcpp_tabm_train(
+    x_train = X_tr, y_train = y_tr,
+    x_val = X_val, y_val = y_val,
+    task = "regression",
+    n_epochs = 12L,
+    k_ensemble = 4L,
+    d_block = 32L,
+    n_blocks = 2L,
+    num_emb = "pwl",
+    n_bins = 16L,
+    d_embedding = 4L,
+    threads = 1L,
+    seed = 11L,
+    verbose = 0L
+  )
+  expect_equal(nrow(fit$val_preds), n_val)
+  expect_true(all(is.finite(fit$val_preds)))
+
+  raw_preds <- rcpp_tabm_predict(fit$model_state, X_val, threads = 1L)
+  expect_equal(dim(raw_preds), c(n_val, 1L))
+  expect_equal(as.numeric(raw_preds), as.numeric(fit$val_preds), tolerance = 1e-5)
+})
+
+test_that("RFF removes [-20, 20] offset clamp, validates dimensions, and normalizes importances", {
+  set.seed(303)
+  n_tr <- 200L
+  n_va <- 60L
+  X_tr <- matrix(rnorm(n_tr * 4L), nrow = n_tr, ncol = 4L)
+  X_va <- matrix(rnorm(n_va * 4L), nrow = n_va, ncol = 4L)
+  y_tr <- 40.0 * sin(X_tr[, 1L]) + 5.0 * X_tr[, 2L]
+  y_va <- 40.0 * sin(X_va[, 1L]) + 5.0 * X_va[, 2L]
+  off_tr <- rep(10.0, n_tr)
+  off_va <- rep(10.0, n_va)
+
+  fit <- rcpp_rff_train(
+    x_train = X_tr, y_train = y_tr + off_tr,
+    x_val = X_va, y_val = y_va + off_va,
+    task = "regression",
+    n_features = 64L,
+    offset_train = off_tr,
+    offset_val = off_va,
+    threads = 1L,
+    seed = 7L
+  )
+  # Predictions with offset must recover residual amplitudes well beyond [-20, 20] + offset
+  expect_gt(max(as.numeric(fit$val_preds)), 42.0)
+  expect_lt(min(as.numeric(fit$val_preds)), -22.0)
+  expect_equal(sum(fit$importances), 1.0, tolerance = 1e-6)
+  expect_gt(fit$importances[1], fit$importances[4])
+
+  expect_error(
+    rcpp_rff_train(X_tr, y_tr, x_val = X_va[, 1:3], y_val = y_va),
+    "x_val"
+  )
+  expect_error(
+    rcpp_rff_predict(fit$model_state, X_va[, 1:3]),
+    "x_new"
+  )
+})
+
+test_that("cal_rmse and cal_mae forbid negative slopes and match returned calibrator", {
+  y_true <- c(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  y_pos <- 0.5 * y_true + 1.0
+  cal_pos <- rcpp_fit_post_calibrator(y_true, y_pos, task = "regression", metric = "cal_rmse")
+  p_cal_pos <- cal_pos$a + cal_pos$b * y_pos
+  expect_gt(cal_pos$b, 0.0)
+  expect_equal(rcpp_compute_calibrated_rmse(y_true, y_pos), sqrt(mean((y_true - p_cal_pos)^2)), tolerance = 1e-10)
+
+  y_anti <- -y_true
+  cal_neg_rmse <- rcpp_fit_post_calibrator(y_true, y_anti, task = "regression", metric = "cal_rmse")
+  expect_gt(cal_neg_rmse$b, 0.0)
+  score_neg_rmse <- rcpp_compute_calibrated_rmse(y_true, y_anti)
+  p_neg_rmse <- cal_neg_rmse$a + cal_neg_rmse$b * y_anti
+  expect_equal(score_neg_rmse, sqrt(mean((y_true - p_neg_rmse)^2)), tolerance = 1e-10)
+  expect_gt(score_neg_rmse, sqrt(mean((y_true - mean(y_true))^2)))
+
+  cal_neg_mae <- rcpp_fit_post_calibrator(y_true, y_anti, task = "regression", metric = "cal_mae")
+  expect_gt(cal_neg_mae$b, 0.0)
+  score_neg_mae <- rcpp_compute_calibrated_mae(y_true, y_anti)
+  p_neg_mae <- cal_neg_mae$a + cal_neg_mae$b * y_anti
+  expect_equal(score_neg_mae, mean(abs(y_true - p_neg_mae)), tolerance = 1e-10)
+})
+
+test_that("rcpp_fused_* handle integer columns safely and rcpp_fused_row_sd matches stats::sd", {
+  set.seed(404)
+  n <- 300L
+  c1 <- sample.int(100L, n, replace = TRUE)
+  c2 <- sample.int(100L, n, replace = TRUE)
+  c3 <- rnorm(n)
+  c2[5L] <- NA_integer_
+  c3[10L] <- Inf
+
+  # Trigger GC pressure inside coerced integer columns
+  res_min <- rcpp_fused_row_min(list(c1, c2, c3))
+  expect_equal(res_min[1], min(c1[1], c2[1], c3[1]))
+  expect_equal(res_min[5], min(c1[5], c3[5]))
+  expect_equal(res_min[10], min(c1[10], c2[10]))
+
+  res_sd <- rcpp_fused_row_sd(list(c1, c2, c3))
+  expect_equal(res_sd[1], stats::sd(c(c1[1], c2[1], c3[1])), tolerance = 1e-10)
+  expect_equal(res_sd[5], stats::sd(c(c1[5], 0.0, c3[5])), tolerance = 1e-10)
+  expect_equal(res_sd[10], stats::sd(c(c1[10], c2[10], 0.0)), tolerance = 1e-10)
+  expect_equal(rcpp_fused_row_sd(list(c1)), rep(0.0, n))
+})
+
 
 
 

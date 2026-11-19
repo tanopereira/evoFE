@@ -8,9 +8,9 @@ test_that("compute_calibrated_rmse works correctly", {
   set.seed(42)
   y_true <- rnorm(100, mean = 10, sd = 2)
   y_pred <- rnorm(100, mean = 0, sd = 1)
-  # Calibrated RMSE should be very close to SD(y_true) * sqrt(1 - R^2)
+  # Calibrated RMSE should equal population SD(y_true) * sqrt(1 - R^2)
   r <- cor(y_pred, y_true)
-  expected <- sd(y_true) * sqrt(1 - r^2)
+  expected <- sqrt(mean((y_true - mean(y_true))^2)) * sqrt(1 - r^2)
   expect_equal(compute_calibrated_rmse(y_true, y_pred), expected, tolerance = 1e-9)
 
   # 3. Constant prediction edge case (no variance)

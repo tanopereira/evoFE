@@ -3,7 +3,7 @@
 #include <cstring>
 #include <chrono>
 #include "rcpp_nn_bridge.h"
-#include "realmlp_fused.h"
+#include "nn_common.h"
 #include "realmlp_workspace.h"
 #include "realmlp_core.h"
 #include "metrics_calibration.h"
@@ -13,7 +13,7 @@
 using namespace Rcpp;
 using namespace realmlp;
 using evofe::nn::ThreadGuard;
-using evofe::nn::map_eigen;
+using evofe::nn::BlasThreadGuard;
 using evofe::nn::copy_eigen_fast;
 using evofe::nn::to_rcpp;
 using evofe::nn::to_rcpp_vec;
@@ -22,16 +22,21 @@ using evofe::nn::MetricResult;
 using evofe::nn::compute_val_metric;
 
 // Convert model state to an Rcpp::List with explicit names
+// Transpose embedder matrices at the R boundary so R keeps (n_features x k_freq/d_proj) shapes.
 List model_to_list(const RealMLPModel& m) {
   List W_proj_list(m.embedder.n_features);
   for (int j = 0; j < m.embedder.n_features; ++j) {
     W_proj_list[j] = to_rcpp(m.embedder.W_proj[j].val);
   }
 
+  Eigen::MatrixXf om_t = m.embedder.omega.val.transpose();
+  Eigen::MatrixXf bp_t = m.embedder.b_phase.val.transpose();
+  Eigen::MatrixXf bt_t = m.embedder.beta_proj.val.transpose();
+
   List p_embed = List::create(
-    Named("omega") = to_rcpp(m.embedder.omega.val),
-    Named("b_phase") = to_rcpp(m.embedder.b_phase.val),
-    Named("beta_proj") = to_rcpp(m.embedder.beta_proj.val),
+    Named("omega") = to_rcpp(om_t),
+    Named("b_phase") = to_rcpp(bp_t),
+    Named("beta_proj") = to_rcpp(bt_t),
     Named("W_proj") = W_proj_list,
     Named("k_freq") = m.embedder.k_freq,
     Named("d_proj") = m.embedder.d_proj,
@@ -85,11 +90,11 @@ RealMLPModel list_to_model(const List& lst) {
   m.embedder.sigma = as<double>(p_embed["sigma"]);
 
   NumericMatrix om = as<NumericMatrix>(p_embed["omega"]);
-  m.embedder.omega.val = copy_eigen_fast(om);
+  m.embedder.omega.val = copy_eigen_fast(om).transpose();
   NumericMatrix bp = as<NumericMatrix>(p_embed["b_phase"]);
-  m.embedder.b_phase.val = copy_eigen_fast(bp);
+  m.embedder.b_phase.val = copy_eigen_fast(bp).transpose();
   NumericMatrix bt = as<NumericMatrix>(p_embed["beta_proj"]);
-  m.embedder.beta_proj.val = copy_eigen_fast(bt);
+  m.embedder.beta_proj.val = copy_eigen_fast(bt).transpose();
 
   List W_proj_list = p_embed["W_proj"];
   m.embedder.W_proj.resize(m.n_features);
@@ -202,13 +207,13 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   Eigen::VectorXd x_inv_std(D);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (D >= 2)
+#pragma omp parallel for schedule(static) if (D >= 2 && static_cast<size_t>(N) * static_cast<size_t>(D) >= 65536u)
 #endif
   for (int j = 0; j < D; ++j) {
     const double* col_ptr = x_train_ptr + static_cast<size_t>(j) * N;
-    ColumnStats stats = compute_column_stats(col_ptr, N);
+    evofe::nn::FiniteColumnStats stats = evofe::nn::compute_finite_column_stats(col_ptr, N);
     x_mean(j) = stats.mean;
-    x_std(j) = stats.std_val;
+    x_std(j) = (stats.sd < 1e-5) ? 1.0 : stats.sd;
     x_inv_std(j) = stats.inv_std;
   }
 
@@ -240,7 +245,9 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     }
   } else if (is_cls) {
     for (int i = 0; i < N; ++i) {
-      double y_val_raw = (y_train[i] > 0.0) ? 1.0 : 0.0;
+      double yv = y_train[i];
+      if (!std::isfinite(yv)) Rcpp::stop("y_train contains non-finite values.");
+      double y_val_raw = (yv > 0.0) ? 1.0 : 0.0;
       Y_tr(i, 0) = static_cast<float>(y_val_raw * 0.9 + 0.05);
     }
   } else {
@@ -248,7 +255,9 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     float smooth_base = eps_smooth / static_cast<float>(out_dim);
     Y_tr.fill(smooth_base);
     for (int i = 0; i < N; ++i) {
-      int c = static_cast<int>(y_train[i]);
+      double yv = y_train[i];
+      if (!std::isfinite(yv)) Rcpp::stop("y_train contains non-finite values.");
+      int c = static_cast<int>(yv);
       if (c >= 0 && c < out_dim) {
         Y_tr(i, c) += (1.0f - eps_smooth);
       }
@@ -363,13 +372,20 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   int step = 0;
   double t_shuf_s = 0.0, t_emb_fwd_s = 0.0, t_mlp_fwd_s = 0.0, t_loss_s = 0.0;
   double t_mlp_bwd_s = 0.0, t_emb_bwd_s = 0.0, t_adam_mlp_s = 0.0, t_imp_s = 0.0;
+  using Clock = std::chrono::high_resolution_clock;
+  const bool do_prof = (verbose >= 2);
+  size_t total_mlp_params =
+      static_cast<size_t>(embed_dim + 1) * static_cast<size_t>(hidden_dim) +
+      2u * static_cast<size_t>(hidden_dim + 1) * static_cast<size_t>(hidden_dim) +
+      static_cast<size_t>(hidden_dim + 1) * static_cast<size_t>(out_dim);
 
   for (int epoch = 0; epoch < max_epochs; ++epoch) {
-    auto t_sh0 = std::chrono::high_resolution_clock::now();
+    Clock::time_point t_sh0{};
+    if (do_prof) t_sh0 = Clock::now();
     // Shuffle dataset once per epoch: column-contiguous for hardware prefetching
     std::shuffle(perm.begin(), perm.end(), shuffle_rng);
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (D >= 4)
+#pragma omp parallel for schedule(static) if (D >= 4 && static_cast<size_t>(N) * static_cast<size_t>(D) >= 32768u)
 #endif
     for (int j = 0; j < D; ++j) {
       for (int i = 0; i < N; ++i) {
@@ -381,8 +397,7 @@ List rcpp_realmlp_train(NumericMatrix x_train,
         ws.Y_shuf(i, c) = Y_tr(perm[i], c);
       }
     }
-    auto t_sh1 = std::chrono::high_resolution_clock::now();
-    if (verbose >= 2) t_shuf_s += std::chrono::duration<double>(t_sh1 - t_sh0).count();
+    if (do_prof) t_shuf_s += std::chrono::duration<double>(Clock::now() - t_sh0).count();
 
     double epoch_loss_sum = 0.0;
 
@@ -397,29 +412,30 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       auto X_batch = ws.X_shuf.middleRows(start, cur_B);
       auto Y_batch = ws.Y_shuf.middleRows(start, cur_B);
 
-      double t_norm = static_cast<double>(step - 1) / static_cast<double>(std::max(1, total_steps - 1));
+      double t_norm = (static_cast<double>(step) - 0.5) / static_cast<double>(std::max(1, total_steps));
       double cur_lr = base_lr * coslog_schedule(t_norm, actual_cycles);
       double b1_corr = 1.0 - std::pow(beta1, step);
       double b2_corr = 1.0 - std::pow(beta2, step);
 
       // 1. Forward PBLD — writes into ws.E, ws.cache_Z, ws.cache_Theta (zero realloc)
-      auto t_ef0 = std::chrono::high_resolution_clock::now();
+      Clock::time_point t_ef0{};
+      if (do_prof) t_ef0 = Clock::now();
       model.embedder.forward(X_batch, ws.E, ws.cache_Z, ws.cache_Theta, true);
-      auto t_ef1 = std::chrono::high_resolution_clock::now();
-      if (verbose >= 2) t_emb_fwd_s += std::chrono::duration<double>(t_ef1 - t_ef0).count();
+      if (do_prof) t_emb_fwd_s += std::chrono::duration<double>(Clock::now() - t_ef0).count();
 
       // 2. Forward MLP — writes into ws.H0..H3, ws.Out
-      auto t_mf0 = std::chrono::high_resolution_clock::now();
+      Clock::time_point t_mf0{};
+      if (do_prof) t_mf0 = Clock::now();
       model.forward_mlp(ws.E, cur_B, ws.H0, ws.A1, ws.H1, ws.A2, ws.H2, ws.A3, ws.H3, ws.Out);
-      auto t_mf1 = std::chrono::high_resolution_clock::now();
-      if (verbose >= 2) t_mlp_fwd_s += std::chrono::duration<double>(t_mf1 - t_mf0).count();
+      if (do_prof) t_mlp_fwd_s += std::chrono::duration<double>(Clock::now() - t_mf0).count();
 
       // Views for current batch size
       auto Out_b = ws.Out.topRows(cur_B);
       auto grad_out_b = ws.grad_out.topRows(cur_B);
 
       // 3. Loss & output gradient
-      auto t_ls0 = std::chrono::high_resolution_clock::now();
+      Clock::time_point t_ls0{};
+      if (do_prof) t_ls0 = Clock::now();
       double batch_loss = 0.0;
 
       if (task == "regression") {
@@ -427,19 +443,18 @@ List rcpp_realmlp_train(NumericMatrix x_train,
         batch_loss = static_cast<double>(grad_out_b.squaredNorm()) / cur_B;
         grad_out_b *= (2.0f / static_cast<float>(cur_B));
       } else if (is_cls) {
-        auto P_b = ws.P.topRows(cur_B);
         double loss_sum = 0.0;
         double inv_B = 1.0 / cur_B;
         float inv_B_f = static_cast<float>(inv_B);
 
         for (int i = 0; i < cur_B; ++i) {
           double z = std::clamp(static_cast<double>(Out_b(i, 0)), -30.0, 30.0);
-          double p = 1.0 / (1.0 + std::exp(-z));
-          P_b(i, 0) = static_cast<float>(p);
+          double ez = std::exp(-std::abs(z));
+          double inv_1p = 1.0 / (1.0 + ez);
+          double p = (z >= 0.0) ? inv_1p : (ez * inv_1p);
           double y = static_cast<double>(Y_batch(i, 0));
           grad_out_b(i, 0) = inv_B_f * static_cast<float>(p - y);
-          double p_clamped = std::clamp(p, 1e-15, 1.0 - 1e-15);
-          loss_sum -= (y * std::log(p_clamped) + (1.0 - y) * std::log(1.0 - p_clamped));
+          loss_sum += std::log1p(ez) + std::max(z, 0.0) - y * z;
         }
         batch_loss = loss_sum * inv_B;
       } else {
@@ -467,9 +482,11 @@ List rcpp_realmlp_train(NumericMatrix x_train,
               P_b(i, c) = inv_dim;
             }
           }
+          double dot_yz = 0.0;
           for (int c = 0; c < out_dim; ++c) {
-            batch_loss -= static_cast<double>(Y_batch(i, c)) * std::log(std::max(1e-15, static_cast<double>(P_b(i, c))));
+            dot_yz += static_cast<double>(Y_batch(i, c)) * (static_cast<double>(Out_b(i, c)) - max_val);
           }
+          batch_loss += (sum_exp > 0.0 ? std::log(sum_exp) : std::log(static_cast<double>(out_dim))) - dot_yz;
         }
         batch_loss /= cur_B;
         grad_out_b.noalias() = (1.0f / static_cast<float>(cur_B)) * (P_b - Y_batch);
@@ -480,32 +497,33 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       }
 
       epoch_loss_sum += batch_loss;
-      auto t_ls1 = std::chrono::high_resolution_clock::now();
-      if (verbose >= 2) t_loss_s += std::chrono::duration<double>(t_ls1 - t_ls0).count();
+      if (do_prof) t_loss_s += std::chrono::duration<double>(Clock::now() - t_ls0).count();
 
       // 4. Backprop MLP — use pre-allocated FP32 workspace (AMX cblas_sgemm + SELU H-reuse)
-      auto t_mb0 = std::chrono::high_resolution_clock::now();
+      Clock::time_point t_mb0{};
+      if (do_prof) t_mb0 = Clock::now();
       auto E_b = ws.E.topRows(cur_B);
       int embed_d = static_cast<int>(E_b.cols());
+      evofe::nn::ActType act = model.act_type();
 
       gemm_f32(false, true, cur_B, hidden_dim, out_dim, ws.grad_out, model.W4.val, ws.delta3, inv_sqrt_hidden);
       Eigen::Ref<const Eigen::MatrixXf> H3_ref(ws.H3.topRows(cur_B));
-      apply_activation_grad_and_accum_bias(ws.A3.topRows(cur_B), model.b3.val, ws.delta3.topRows(cur_B), ws.grad_b3, model.is_classification, &H3_ref);
+      evofe::nn::apply_activation_grad_and_accum_bias(ws.A3.topRows(cur_B), model.b3.val, ws.delta3.topRows(cur_B), ws.grad_b3, act, &H3_ref);
 
       gemm_f32(false, true, cur_B, hidden_dim, hidden_dim, ws.delta3, model.W3.val, ws.delta2, inv_sqrt_hidden);
       Eigen::Ref<const Eigen::MatrixXf> H2_ref(ws.H2.topRows(cur_B));
-      apply_activation_grad_and_accum_bias(ws.A2.topRows(cur_B), model.b2.val, ws.delta2.topRows(cur_B), ws.grad_b2, model.is_classification, &H2_ref);
+      evofe::nn::apply_activation_grad_and_accum_bias(ws.A2.topRows(cur_B), model.b2.val, ws.delta2.topRows(cur_B), ws.grad_b2, act, &H2_ref);
 
       gemm_f32(false, true, cur_B, hidden_dim, hidden_dim, ws.delta2, model.W2.val, ws.delta1, inv_sqrt_hidden);
       Eigen::Ref<const Eigen::MatrixXf> H1_ref(ws.H1.topRows(cur_B));
-      apply_activation_grad_and_accum_bias(ws.A1.topRows(cur_B), model.b1.val, ws.delta1.topRows(cur_B), ws.grad_b1, model.is_classification, &H1_ref);
+      evofe::nn::apply_activation_grad_and_accum_bias(ws.A1.topRows(cur_B), model.b1.val, ws.delta1.topRows(cur_B), ws.grad_b1, act, &H1_ref);
 
       gemm_f32(false, true, cur_B, embed_d, hidden_dim, ws.delta1, model.W1.val, ws.delta0, inv_sqrt_w1);
       auto delta0_b = ws.delta0.topRows(cur_B);
 
       // Fused parallel column-wise pass for grad_scale and delta_E
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (embed_d >= 4)
+#pragma omp parallel for schedule(static) if (embed_d >= 4 && static_cast<size_t>(cur_B) * static_cast<size_t>(embed_d) >= 32768u)
 #endif
       for (int c = 0; c < embed_d; ++c) {
         float sc = model.front_scale.val(0, c);
@@ -526,59 +544,57 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       gemm_f32(true, false, hidden_dim, hidden_dim, cur_B, ws.H2, ws.delta3, ws.grad_W3, inv_sqrt_hidden);
       gemm_f32(true, false, hidden_dim, out_dim, cur_B, ws.H3, ws.grad_out, ws.grad_W4, inv_sqrt_hidden);
       ws.grad_b4 = grad_out_b.colwise().sum();
-      auto t_mb1 = std::chrono::high_resolution_clock::now();
-      if (verbose >= 2) t_mlp_bwd_s += std::chrono::duration<double>(t_mb1 - t_mb0).count();
+      if (do_prof) t_mlp_bwd_s += std::chrono::duration<double>(Clock::now() - t_mb0).count();
 
       // 5. Backprop PBLD Embeddings and Adam update (zero inner-loop heap allocations)
-      auto t_eb0 = std::chrono::high_resolution_clock::now();
+      Clock::time_point t_eb0{};
+      if (do_prof) t_eb0 = Clock::now();
       model.embedder.backward_and_update(X_batch, ws.delta_E.topRows(cur_B),
                                          ws.cache_Z, ws.cache_Theta,
-                                         ws.grad_omega, ws.grad_b, ws.grad_beta,
                                          ws.grad_W_tls, ws.grad_Z_tls, ws.grad_Th_tls,
                                          cur_lr, beta1, beta2, eps, b1_corr, b2_corr);
-      auto t_eb1 = std::chrono::high_resolution_clock::now();
-      if (verbose >= 2) t_emb_bwd_s += std::chrono::duration<double>(t_eb1 - t_eb0).count();
+      if (do_prof) t_emb_bwd_s += std::chrono::duration<double>(Clock::now() - t_eb0).count();
 
-      // 6. Parallel layer-wise Adam update across threads (exact PyTabKit multipliers: scale 6.0, weights 1.0, bias 0.1)
-      auto t_ad0 = std::chrono::high_resolution_clock::now();
+      // 6. Parallel layer-wise Adam update across balanced sections (scale 6.0, weights 1.0, bias 0.1)
+      Clock::time_point t_ad0{};
+      if (do_prof) t_ad0 = Clock::now();
 #if defined(_OPENMP)
-#pragma omp parallel sections if (max_threads >= 2)
+#pragma omp parallel sections if (max_threads >= 2 && total_mlp_params >= 32768u)
       {
 #pragma omp section
         {
-          model.front_scale.update_serial(ws.grad_scale, cur_lr * 6.0, beta1, beta2, eps, b1_corr, b2_corr);
           model.W1.update_serial(ws.grad_W1, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
-          model.b1.update_serial(ws.grad_b1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
         }
 #pragma omp section
         {
           model.W2.update_serial(ws.grad_W2, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
-          model.b2.update_serial(ws.grad_b2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
         }
 #pragma omp section
         {
           model.W3.update_serial(ws.grad_W3, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
-          model.b3.update_serial(ws.grad_b3, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
         }
 #pragma omp section
         {
+          model.front_scale.update_serial(ws.grad_scale, cur_lr * 6.0, beta1, beta2, eps, b1_corr, b2_corr);
+          model.b1.update_serial(ws.grad_b1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
+          model.b2.update_serial(ws.grad_b2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
+          model.b3.update_serial(ws.grad_b3, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
           model.W4.update_serial(ws.grad_W4, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
           model.b4.update_serial(ws.grad_b4, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
         }
       }
 #else
-      model.front_scale.update_serial(ws.grad_scale, cur_lr * 6.0, beta1, beta2, eps, b1_corr, b2_corr);
       model.W1.update_serial(ws.grad_W1, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
-      model.b1.update_serial(ws.grad_b1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
       model.W2.update_serial(ws.grad_W2, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
-      model.b2.update_serial(ws.grad_b2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
       model.W3.update_serial(ws.grad_W3, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
+      model.front_scale.update_serial(ws.grad_scale, cur_lr * 6.0, beta1, beta2, eps, b1_corr, b2_corr);
+      model.b1.update_serial(ws.grad_b1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
+      model.b2.update_serial(ws.grad_b2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
       model.b3.update_serial(ws.grad_b3, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
       model.W4.update_serial(ws.grad_W4, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr);
       model.b4.update_serial(ws.grad_b4, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
 #endif
-      auto t_ad1 = std::chrono::high_resolution_clock::now();
-      if (verbose >= 2) t_adam_mlp_s += std::chrono::duration<double>(t_ad1 - t_ad0).count();
+      if (do_prof) t_adam_mlp_s += std::chrono::duration<double>(Clock::now() - t_ad0).count();
     }
 
     double avg_train_loss = epoch_loss_sum / n_batches;
@@ -591,21 +607,22 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       val_score = m_res.score;
       val_metric_nm = m_res.name;
 
-      if (std::isnan(best_val_score)) {
-        best_val_score = m_res.higher_is_better ? -std::numeric_limits<double>::infinity()
-                                                : std::numeric_limits<double>::infinity();
+      bool is_better = false;
+      if (std::isfinite(val_score)) {
+        if (std::isnan(best_val_score)) {
+          is_better = true;
+        } else {
+          double rel_tol = 1e-6 * std::max(1.0, std::abs(best_val_score));
+          is_better = m_res.higher_is_better ? (val_score > best_val_score + rel_tol)
+                                             : (val_score < best_val_score - rel_tol);
+        }
       }
-
-      bool is_better = m_res.higher_is_better ? (val_score > best_val_score + 1e-6)
-                                              : (val_score < best_val_score - 1e-6);
 
       if (is_better) {
         best_val_score = val_score;
-        if (early_stopping_rounds > 0) {
-          best_snapshot.capture_from(model);
-          has_best_snapshot = true;
-          best_epoch = epoch + 1;
-        }
+        best_snapshot.capture_from(model);
+        has_best_snapshot = true;
+        best_epoch = epoch + 1;
         no_improve_epochs = 0;
       } else {
         no_improve_epochs++;
@@ -648,7 +665,7 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     }
   }
 
-  if (has_val && has_best_snapshot && early_stopping_rounds > 0) {
+  if (has_val && has_best_snapshot) {
     best_snapshot.restore_to(model);
   }
 
@@ -656,7 +673,7 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   if (has_x_val && N_val > 0) {
     model.embedder.forward_nocache(X_v, val_ws.E, val_ws.thread_Z_buf);
     model.forward_predict_inplace(val_ws.E, N_val, val_ws, val_ws.preds);
-    NumericMatrix vp(N_val, out_dim);
+    NumericMatrix vp(no_init(N_val, out_dim));
     std::memcpy(vp.begin(), val_ws.preds.data(), static_cast<size_t>(N_val) * out_dim * sizeof(double));
     val_preds_sexp = vp;
   }
@@ -671,13 +688,15 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     int N_avail = static_cast<int>(X_imp_source.rows());
     int N_eval = std::min(N_avail, 1000);
 
-    auto t_imp0 = std::chrono::high_resolution_clock::now();
+    Clock::time_point t_imp0{};
+    if (do_prof) t_imp0 = Clock::now();
     FeatureImportanceWorkspace fi_ws;
     fi_ws.allocate(N_eval, D, out_dim, hidden_dim, embed_dim, model.embedder.d_proj, model.embedder.k_freq, max_threads);
     std::vector<double> y_eval(N_eval);
+    BlasThreadGuard blas_st(max_threads > 1 ? 1 : 0);
     if (N_eval == N_avail) {
       std::memcpy(y_eval.data(), y_imp_ptr, static_cast<size_t>(N_eval) * sizeof(double));
-      importances = model.compute_importances(X_imp_source.topRows(N_eval), y_eval, fi_ws);
+      importances = model.compute_importances(X_imp_source.topRows(N_eval), y_eval, fi_ws, max_threads);
     } else {
       std::vector<int> imp_idx(N_avail);
       for (int i = 0; i < N_avail; ++i) imp_idx[i] = i;
@@ -698,10 +717,9 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       for (int i = 0; i < N_eval; ++i) {
         y_eval[i] = y_imp_ptr[imp_idx[i]];
       }
-      importances = model.compute_importances(X_sub, y_eval, fi_ws);
+      importances = model.compute_importances(X_sub, y_eval, fi_ws, max_threads);
     }
-    auto t_imp1 = std::chrono::high_resolution_clock::now();
-    if (verbose >= 2) t_imp_s += std::chrono::duration<double>(t_imp1 - t_imp0).count();
+    if (do_prof) t_imp_s += std::chrono::duration<double>(Clock::now() - t_imp0).count();
   }
 
   if (verbose >= 2) {

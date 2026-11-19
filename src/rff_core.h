@@ -69,7 +69,23 @@ struct RFFWorkspace {
   Eigen::MatrixXd G_f64;
   Eigen::MatrixXd rhs_f64;
   Eigen::LDLT<Eigen::MatrixXd> ldlt;
+  std::vector<std::vector<float>> nys_exp1_tls;
+  std::vector<std::vector<float>> nys_exp2_tls;
   std::vector<std::pair<double, int>> auc_pairs_buf;
+
+  void ensure_nys_tls(int n_threads, int min_len) {
+    if (n_threads <= 0 || min_len <= 0) return;
+    if (static_cast<int>(nys_exp1_tls.size()) < n_threads) {
+      nys_exp1_tls.resize(n_threads);
+      nys_exp2_tls.resize(n_threads);
+    }
+    for (int t = 0; t < n_threads; ++t) {
+      if (static_cast<int>(nys_exp1_tls[t].size()) < min_len) {
+        nys_exp1_tls[t].resize(min_len);
+        nys_exp2_tls[t].resize(min_len);
+      }
+    }
+  }
 
   void init(int d_in, int p_cols, int k_freq, int m_landmarks, int out_dim, bool for_train) {
     chunk_size = RFF_CHUNK_SIZE;
@@ -83,6 +99,7 @@ struct RFFWorkspace {
     if (m_landmarks > 0) {
       K_cm_c.resize(chunk_size, m_landmarks);
       x_norm2_c.resize(chunk_size);
+      ensure_nys_tls(evofe::active_omp_threads(), chunk_size);
     }
     eta_c.resize(chunk_size, out_dim);
     prob_c.resize(chunk_size, out_dim);
@@ -163,6 +180,35 @@ struct RFFModel {
            0.5 * std::exp(-dist / (1.25 * sig));
   }
 
+  // Vectorized FP32 two-scale kernel evaluation from squared distance column using Accelerate vexp_f32
+  static inline void eval_kernel_from_dist2_vec(int n, const float* dist2_ptr, float* out_ptr,
+                                                float* exp1_buf, float* exp2_buf,
+                                                bool is_rbf, double sig) {
+    if (n <= 0) return;
+    if (is_rbf) {
+      const float inv1 = static_cast<float>(-0.5 / ((0.45 * sig) * (0.45 * sig)));
+      const float inv2 = static_cast<float>(-0.5 / ((1.15 * sig) * (1.15 * sig)));
+      for (int i = 0; i < n; ++i) {
+        const float d2 = (dist2_ptr[i] > 0.0f) ? dist2_ptr[i] : 0.0f;
+        exp1_buf[i] = d2 * inv1;
+        exp2_buf[i] = d2 * inv2;
+      }
+    } else {
+      const float inv1 = static_cast<float>(-1.0 / (0.50 * sig));
+      const float inv2 = static_cast<float>(-1.0 / (1.25 * sig));
+      for (int i = 0; i < n; ++i) {
+        const float dist = (dist2_ptr[i] > 0.0f) ? std::sqrt(dist2_ptr[i]) : 0.0f;
+        exp1_buf[i] = dist * inv1;
+        exp2_buf[i] = dist * inv2;
+      }
+    }
+    evofe::nn::vexp_f32(n, exp1_buf, exp1_buf);
+    evofe::nn::vexp_f32(n, exp2_buf, exp2_buf);
+    for (int i = 0; i < n; ++i) {
+      out_ptr[i] = 0.5f * (exp1_buf[i] + exp2_buf[i]);
+    }
+  }
+
   // Compute features into Z_dst(0..B-1, 0..p_cols-1) with stride ld_z
   void compute_features_to(const float* X_c_ptr, int lda_x, int B,
                            float* Z_dst, int ld_z, RFFWorkspace& ws) const {
@@ -231,17 +277,27 @@ struct RFFModel {
       const double sig_use = sigma;
       const float* x_n2 = ws.x_norm2_c.data();
       const float* l_n2 = landmark_norm2.data();
+      const int omp_nt = evofe::active_omp_threads();
+      ws.ensure_nys_tls(omp_nt, B);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (m_landmarks >= 4 && B >= 64)
+#pragma omp parallel for schedule(static) if (m_landmarks >= 4 && static_cast<size_t>(B) * static_cast<size_t>(m_landmarks) >= 16384u)
 #endif
       for (int j = 0; j < m_landmarks; ++j) {
+#if defined(_OPENMP)
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
         float* k_col = ws.K_cm_c.data() + static_cast<size_t>(j) * ld_k;
         const float ln2 = l_n2[j];
         for (int i = 0; i < B; ++i) {
-          const double d2 = std::max(0.0, static_cast<double>(x_n2[i] + ln2 + k_col[i]));
-          k_col[i] = static_cast<float>(eval_kernel_from_dist2(d2, is_rbf, sig_use));
+          k_col[i] = x_n2[i] + ln2 + k_col[i];
         }
+        eval_kernel_from_dist2_vec(B, k_col, k_col,
+                                   ws.nys_exp1_tls[tid].data(),
+                                   ws.nys_exp2_tls[tid].data(),
+                                   is_rbf, sig_use);
       }
 
       evofe::nn::gemm_f32_raw(false, false, B, m_landmarks, m_landmarks,
@@ -263,7 +319,8 @@ struct RFFModel {
                                  int p_cols_in, int out_dim_in,
                                  const Eigen::MatrixXf& W,
                                  const double* offset_ptr, int offset_lda, int row_start,
-                                 float* eta_ptr, int ld_eta) {
+                                 float* eta_ptr, int ld_eta,
+                                 bool clamp_base_for_offset = false) {
     evofe::nn::gemm_f32_raw(false, false, B, out_dim_in, p_cols_in,
                             Z_ptr, ld_z,
                             W.data(), p_cols_in,
@@ -273,11 +330,20 @@ struct RFFModel {
       for (int c = 0; c < out_dim_in; ++c) {
         const double* off_col = offset_ptr + static_cast<size_t>(c) * offset_lda + row_start;
         float* eta_col = eta_ptr + static_cast<size_t>(c) * ld_eta;
-        for (int i = 0; i < B; ++i) {
-          const double ov = off_col[i];
-          if (std::isfinite(ov)) {
-            const float base_e = std::clamp(eta_col[i], -20.0f, 20.0f);
-            eta_col[i] = base_e + static_cast<float>(ov);
+        if (clamp_base_for_offset) {
+          for (int i = 0; i < B; ++i) {
+            const double ov = off_col[i];
+            if (std::isfinite(ov)) {
+              const float base_e = std::clamp(eta_col[i], -20.0f, 20.0f);
+              eta_col[i] = base_e + static_cast<float>(ov);
+            }
+          }
+        } else {
+          for (int i = 0; i < B; ++i) {
+            const double ov = off_col[i];
+            if (std::isfinite(ov)) {
+              eta_col[i] += static_cast<float>(ov);
+            }
           }
         }
       }
@@ -286,10 +352,12 @@ struct RFFModel {
 
   void eval_logits_chunk(int B, const Eigen::MatrixXf& W,
                          const double* offset_ptr, int offset_lda, int row_start,
-                         RFFWorkspace& ws) const {
+                         RFFWorkspace& ws,
+                         bool clamp_base_for_offset = false) const {
     eval_logits_from_Z(B, ws.Z_c.data(), static_cast<int>(ws.Z_c.outerStride()),
                        p_cols, out_dim, W, offset_ptr, offset_lda, row_start,
-                       ws.eta_c.data(), static_cast<int>(ws.eta_c.outerStride()));
+                       ws.eta_c.data(), static_cast<int>(ws.eta_c.outerStride()),
+                       clamp_base_for_offset);
   }
 
   static void logits_to_preds(const float* eta_ptr, int ld_eta, int B, int row_offset,
@@ -360,7 +428,8 @@ struct RFFModel {
       const int B = std::min(ws.chunk_size, N_new - start);
       standardize_chunk_to_X_c(X_ptr, N_new, D_use, start, B, ws);
       compute_features_chunk(ws.X_c.data(), ws.chunk_size, B, ws);
-      eval_logits_chunk(B, W_use, offset_ptr, N_new, start, ws);
+      eval_logits_chunk(B, W_use, offset_ptr, N_new, start, ws,
+                        task != "regression");
       logits_to_preds(ws.eta_c.data(), ld_eta, B, start, task, out_dim, preds);
     }
     return preds;
@@ -391,7 +460,8 @@ struct RFFModel {
     for (int start = 0; start < N_new; start += ws.chunk_size) {
       const int B = std::min(ws.chunk_size, N_new - start);
       eval_logits_from_Z(B, Z_val.data() + start, N_new, p_cols, out_dim, W_use,
-                         offset_ptr, N_new, start, ws.eta_c.data(), ld_eta);
+                         offset_ptr, N_new, start, ws.eta_c.data(), ld_eta,
+                         task != "regression");
       logits_to_preds(ws.eta_c.data(), ld_eta, B, start, task, out_dim, preds);
     }
     return preds;
@@ -478,11 +548,36 @@ struct RFFModel {
       Y_s.col(0) /= sd_y;
       active_cols.push_back(0);
     } else {
+      std::vector<double> off_row;
+      if (offset_ptr != nullptr) off_row.resize(out_dim);
       for (int i = 0; i < N_s; ++i) {
         const int r = idx_s[i];
-        const int c = y_cls[r];
-        if (c < K_t) {
-          Y_s(i, c) = 1.0;
+        const int c_true = y_cls[r];
+        if (c_true < K_t) {
+          Y_s(i, c_true) = 1.0;
+        }
+        if (offset_ptr != nullptr) {
+          double max_o = -std::numeric_limits<double>::infinity();
+          bool any_fin = false;
+          for (int c = 0; c < out_dim; ++c) {
+            const double ov = offset_ptr[static_cast<size_t>(c) * N + r];
+            const double v = std::isfinite(ov) ? ov : 0.0;
+            off_row[c] = v;
+            if (std::isfinite(ov)) any_fin = true;
+            if (v > max_o) max_o = v;
+          }
+          if (any_fin) {
+            double sum_e = 0.0;
+            for (int c = 0; c < out_dim; ++c) {
+              const double ev = std::exp(std::clamp(off_row[c] - max_o, -80.0, 0.0));
+              off_row[c] = ev;
+              sum_e += ev;
+            }
+            const double inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : (1.0 / out_dim);
+            for (int c = 0; c < K_t; ++c) {
+              Y_s(i, c) -= off_row[c] * inv_s;
+            }
+          }
         }
       }
       for (int c = 0; c < K_t; ++c) {
@@ -963,15 +1058,14 @@ struct RFFModel {
       landmarks.resize(m_landmarks, d_in);
       landmark_norm2.resize(m_landmarks);
       landmark_norm2.setZero();
-      for (int i = 0; i < m_landmarks; ++i) {
-        const int row = idx[i];
-        float n2 = 0.0f;
-        for (int d = 0; d < d_in; ++d) {
-          const float v = X_tr(row, d);
-          landmarks(i, d) = v;
-          n2 += v * v;
+      for (int d = 0; d < d_in; ++d) {
+        const float* x_col = X_tr.data() + static_cast<size_t>(d) * N;
+        float* l_col = landmarks.data() + static_cast<size_t>(d) * m_landmarks;
+        for (int i = 0; i < m_landmarks; ++i) {
+          const float v = x_col[idx[i]];
+          l_col[i] = v;
+          landmark_norm2(i) += v * v;
         }
-        landmark_norm2(i) = n2;
       }
 
       Eigen::MatrixXf K_mm_f32 = Eigen::MatrixXf::Zero(m_landmarks, m_landmarks);
@@ -1036,19 +1130,34 @@ struct RFFModel {
     return pen;
   }
 
-  // Symmetrize lower-triangular FP32 Gram matrix (optionally scaled by scale_g) into FP64 G_f64 + differential ridge
-  void prepare_gram_f64(const Eigen::MatrixXf& G_src, RFFWorkspace& ws,
-                        double reg_lambda, double scale_g = 1.0) const {
+  // Symmetrize lower-triangular Gram matrix (FP32 or FP64) into FP64 G_f64 + differential ridge (+ optional relative jitter)
+  template <typename Scalar>
+  void prepare_gram_f64_impl(const Scalar* g_data, int ld_g, RFFWorkspace& ws,
+                             double reg_lambda, double scale_g = 1.0, double rel_jitter = 0.0) const {
     const double lin_pen = kLinSkipPen * reg_lambda;
     for (int j = 0; j < p_cols; ++j) {
       for (int i = j; i < p_cols; ++i) {
-        const double v = static_cast<double>(G_src(i, j)) * scale_g;
+        const double v = static_cast<double>(g_data[i + static_cast<size_t>(j) * ld_g]) * scale_g;
         ws.G_f64(i, j) = v;
         ws.G_f64(j, i) = v;
       }
       const double diag_reg = (j < d_in) ? lin_pen : ((j < p_cols - 1) ? reg_lambda : 1e-8);
-      ws.G_f64(j, j) += diag_reg;
+      double dval = ws.G_f64(j, j) + diag_reg;
+      if (rel_jitter > 0.0) {
+        dval += rel_jitter * std::max(1.0, dval);
+      }
+      ws.G_f64(j, j) = dval;
     }
+  }
+
+  void prepare_gram_f64(const Eigen::MatrixXf& G_src, RFFWorkspace& ws,
+                        double reg_lambda, double scale_g = 1.0, double rel_jitter = 0.0) const {
+    prepare_gram_f64_impl(G_src.data(), static_cast<int>(G_src.outerStride()), ws, reg_lambda, scale_g, rel_jitter);
+  }
+
+  void prepare_gram_f64(const Eigen::MatrixXd& G_src, RFFWorkspace& ws,
+                        double reg_lambda, double scale_g = 1.0, double rel_jitter = 0.0) const {
+    prepare_gram_f64_impl(G_src.data(), static_cast<int>(G_src.outerStride()), ws, reg_lambda, scale_g, rel_jitter);
   }
 
   // Compute tr(diag(pen) * A^{-1}) from already-factored LDLT without _dtrsm_
@@ -1067,42 +1176,58 @@ struct RFFModel {
       const Eigen::MatrixXd& Lmat = ldlt.matrixLDLT();
       const Eigen::VectorXd pen_perm = ldlt.transpositionsP() * pen;
       double trace_val = 0.0;
-      Eigen::VectorXd col(p);
-      for (int j = 0; j < p; ++j) {
-        const double pj = pen_perm(j);
-        if (pj <= 0.0) continue;
-        col.setZero();
-        col(j) = 1.0;
-        for (int k = j; k < p - 1; ++k) {
-          const double ck = col(k);
-          if (ck != 0.0) {
-            const int len = p - 1 - k;
-            col.segment(k + 1, len).noalias() -= ck * Lmat.col(k).segment(k + 1, len);
+#if defined(_OPENMP)
+#pragma omp parallel reduction(+:trace_val) if (p >= 64)
+#endif
+      {
+        Eigen::VectorXd col(p);
+#if defined(_OPENMP)
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (int j = 0; j < p; ++j) {
+          const double pj = pen_perm(j);
+          if (pj <= 0.0) continue;
+          col.setZero();
+          col(j) = 1.0;
+          for (int k = j; k < p - 1; ++k) {
+            const double ck = col(k);
+            if (ck != 0.0) {
+              const int len = p - 1 - k;
+              col.segment(k + 1, len).noalias() -= ck * Lmat.col(k).segment(k + 1, len);
+            }
           }
+          double qnorm = 0.0;
+          for (int i = j; i < p; ++i) {
+            qnorm += invD(i) * col(i) * col(i);
+          }
+          trace_val += pj * qnorm;
         }
-        double qnorm = 0.0;
-        for (int i = j; i < p; ++i) {
-          qnorm += invD(i) * col(i) * col(i);
-        }
-        trace_val += pj * qnorm;
       }
       return trace_val;
     }
 
     // 64 deterministic Rademacher probes (vector-only ldlt.solve avoids _dtrsm_)
     constexpr int n_probes = 64;
-    std::mt19937_64 rng(0x517cc1b727220a95ULL);
-    Eigen::VectorXd z(p), x(p);
     double sum_tr = 0.0;
-    for (int r = 0; r < n_probes; ++r) {
-      uint64_t bits = 0;
-      for (int j = 0; j < p; ++j) {
-        if ((j & 63) == 0) bits = rng();
-        z(j) = ((bits >> (j & 63)) & 1ULL) ? 1.0 : -1.0;
-      }
-      x = ldlt.solve(z);
-      for (int j = 0; j < p; ++j) {
-        sum_tr += pen(j) * z(j) * x(j);
+#if defined(_OPENMP)
+#pragma omp parallel reduction(+:sum_tr) if (p >= 256)
+#endif
+    {
+      Eigen::VectorXd z(p), x(p);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+      for (int r = 0; r < n_probes; ++r) {
+        std::mt19937_64 rng(0x517cc1b727220a95ULL + static_cast<uint64_t>(r) * 0x9e3779b97f4a7c15ULL);
+        uint64_t bits = 0;
+        for (int j = 0; j < p; ++j) {
+          if ((j & 63) == 0) bits = rng();
+          z(j) = ((bits >> (j & 63)) & 1ULL) ? 1.0 : -1.0;
+        }
+        x = ldlt.solve(z);
+        for (int j = 0; j < p; ++j) {
+          sum_tr += pen(j) * z(j) * x(j);
+        }
       }
     }
     return std::max(0.0, sum_tr / static_cast<double>(n_probes));
@@ -1148,39 +1273,55 @@ struct RFFModel {
     }
     const double y_res_mean = sum_y_res / static_cast<double>(N);
 
-    ws.G0_f32.setZero();
-    ws.grad_f32.setZero();
-    const int ld_z = static_cast<int>(ws.Z_c.outerStride());
+    Eigen::MatrixXd G0_f64 = Eigen::MatrixXd::Zero(p_cols, p_cols);
+    Eigen::VectorXd rhs0 = Eigen::VectorXd::Zero(p_cols);
+    const int chunk_cap = std::min(ws.chunk_size, N);
+    Eigen::MatrixXd Z_chunk_f64(chunk_cap, p_cols);
+    Eigen::VectorXd res_chunk_f64(chunk_cap);
+    const int ld_zf64 = static_cast<int>(Z_chunk_f64.outerStride());
     double y_ss = 0.0;
 
     for (int start = 0; start < N; start += ws.chunk_size) {
       const int B = std::min(ws.chunk_size, N - start);
       compute_features_chunk(X_tr.data() + start, N, B, ws);
-      evofe::nn::syrk_lower_f32(true, p_cols, B,
-                                ws.Z_c.data(), ld_z,
-                                ws.G0_f32.data(), p_cols,
-                                1.0f, 1.0f);
+      for (int j = 0; j < p_cols; ++j) {
+        Z_chunk_f64.col(j).head(B) = ws.Z_c.col(j).head(B).cast<double>();
+      }
+      evofe::nn::syrk_lower_f64(true, p_cols, B,
+                                Z_chunk_f64.data(), ld_zf64,
+                                G0_f64.data(), p_cols,
+                                1.0, 1.0);
       for (int i = 0; i < B; ++i) {
         const double off = (offset_ptr != nullptr && std::isfinite(offset_ptr[start + i]))
                                ? offset_ptr[start + i] : 0.0;
         const double yc = (y_ptr[start + i] - off) - y_res_mean;
         y_ss += yc * yc;
-        ws.res_c(i, 0) = static_cast<float>(yc);
+        res_chunk_f64(i) = yc;
       }
-      evofe::nn::gemm_f32_raw(true, false, p_cols, 1, B,
-                              ws.Z_c.data(), ld_z,
-                              ws.res_c.data(), ws.chunk_size,
-                              ws.grad_f32.data(), p_cols,
-                              1.0f, 1.0f);
+      evofe::nn::gemm_f64_raw(true, false, p_cols, 1, B,
+                              Z_chunk_f64.data(), ld_zf64,
+                              res_chunk_f64.data(), chunk_cap,
+                              rhs0.data(), p_cols,
+                              1.0, 1.0);
     }
 
-    const Eigen::VectorXd rhs0 = ws.grad_f32.col(0).cast<double>();
-
-    if (std::isfinite(lambda_req) && lambda_req > 0.0) {
-      lambda = lambda_req;
-      prepare_gram_f64(ws.G0_f32, ws, lambda);
+    auto factor_and_solve = [&](double reg_lam, Eigen::VectorXd& w_out) {
+      prepare_gram_f64(G0_f64, ws, reg_lam, 1.0, 1e-10);
       ws.ldlt.compute(ws.G_f64);
-      const Eigen::VectorXd w_sol = ws.ldlt.solve(rhs0);
+      if (ws.ldlt.info() != Eigen::Success || !ws.ldlt.isPositive()) {
+        prepare_gram_f64(G0_f64, ws, reg_lam, 1.0, 1e-6);
+        ws.ldlt.compute(ws.G_f64);
+      }
+      w_out = ws.ldlt.solve(rhs0);
+      for (int j = 0; j < p_cols; ++j) {
+        if (!std::isfinite(w_out(j))) w_out(j) = 0.0;
+      }
+    };
+
+    Eigen::VectorXd w_sol(p_cols);
+    if (std::isfinite(lambda_req) && lambda_req > 0.0) {
+      lambda = std::max(1e-8, lambda_req);
+      factor_and_solve(lambda, w_sol);
       W_out.col(0) = w_sol.cast<float>();
       W_out(p_cols - 1, 0) += static_cast<float>(y_res_mean);
       return;
@@ -1203,10 +1344,8 @@ struct RFFModel {
     Eigen::MatrixXd cand_preds;
 
     for (int gi = 0; gi < 9; ++gi) {
-      const double lam = mults[gi] * n_scale;
-      prepare_gram_f64(ws.G0_f32, ws, lam);
-      ws.ldlt.compute(ws.G_f64);
-      const Eigen::VectorXd w_sol = ws.ldlt.solve(rhs0);
+      const double lam = std::max(1e-8, mults[gi] * n_scale);
+      factor_and_solve(lam, w_sol);
       W_cand.col(0) = w_sol.cast<float>();
       W_cand(p_cols - 1, 0) += static_cast<float>(y_res_mean);
 
@@ -1283,7 +1422,8 @@ struct RFFModel {
 
   struct BinarySolveScratch {
     Eigen::VectorXf eta, d_eta, eta_cand, res, sqrt_w;
-    Eigen::MatrixXf Z_w, W_cand;
+    Eigen::MatrixXf Z_w, W_cand, delta_f32;
+    Eigen::VectorXd delta;
     void init(int N, int p_cols, bool alloc_zw) {
       eta.resize(N);
       d_eta.resize(N);
@@ -1291,6 +1431,8 @@ struct RFFModel {
       res.resize(N);
       sqrt_w.resize(N);
       W_cand.resize(p_cols, 1);
+      delta_f32.resize(p_cols, 1);
+      delta.resize(p_cols);
       if (alloc_zw) {
         Z_w.resize(N, p_cols);
       }
@@ -1298,17 +1440,20 @@ struct RFFModel {
   };
 
   struct MulticlassSolveScratch {
-    Eigen::MatrixXf eta, d_eta, eta_cand, res, W_cand, delta_f32;
+    Eigen::MatrixXf eta, d_eta, eta_cand, res, res_cand, W_cand, delta_f32;
     Eigen::VectorXd grad_col, delta_col;
+    std::vector<double> w_bar_cand;
     void init(int N, int p_cols, int out_dim) {
       eta.resize(N, out_dim);
       d_eta.resize(N, out_dim);
       eta_cand.resize(N, out_dim);
       res.resize(N, out_dim);
+      res_cand.resize(N, out_dim);
       W_cand.resize(p_cols, out_dim);
       delta_f32.resize(p_cols, out_dim);
       grad_col.resize(p_cols);
       delta_col.resize(p_cols);
+      w_bar_cand.resize(out_dim, 0.0);
     }
   };
 
@@ -1365,15 +1510,15 @@ struct RFFModel {
       for (int j = 0; j < p_cols; ++j) {
         ws.rhs_f64(j, 0) = -(static_cast<double>(ws.grad_f32(j, 0)) + pen(j) * static_cast<double>(W_cur(j, 0)));
       }
-      const Eigen::VectorXd delta = ws.ldlt.solve(ws.rhs_f64.col(0));
-      if (delta.lpNorm<Eigen::Infinity>() < std::max(1e-4, tol * 10.0)) {
+      sc.delta.noalias() = ws.ldlt.solve(ws.rhs_f64.col(0));
+      if (sc.delta.lpNorm<Eigen::Infinity>() < std::max(1e-4, tol * 10.0)) {
         break;
       }
 
-      Eigen::MatrixXf delta_f32 = delta.cast<float>();
+      sc.delta_f32 = sc.delta.cast<float>();
       evofe::nn::gemm_f32_raw(false, false, N, 1, p_cols,
                               Z_tr.data(), N,
-                              delta_f32.data(), p_cols,
+                              sc.delta_f32.data(), p_cols,
                               d_eta.data(), N,
                               1.0f, 0.0f);
 
@@ -1382,7 +1527,7 @@ struct RFFModel {
       for (int ls = 0; ls < 5; ++ls) {
         const float st = static_cast<float>(steps[ls]);
         for (int j = 0; j < p_cols; ++j) {
-          W_cand(j, 0) = W_cur(j, 0) + st * delta_f32(j, 0);
+          W_cand(j, 0) = W_cur(j, 0) + st * sc.delta_f32(j, 0);
         }
         for (int i = 0; i < N; ++i) {
           eta_cand(i) = eta(i) + st * d_eta(i);
@@ -1406,6 +1551,7 @@ struct RFFModel {
     }
 
     // Phase B: Exact weighted IRLS polish (2-4 Newton steps)
+    bool hessian_fresh = false;
     const int polish_iters = std::min(4, std::max(2, max_iter));
     for (int iter = 0; iter < polish_iters; ++iter) {
       for (int i = 0; i < N; ++i) {
@@ -1414,6 +1560,9 @@ struct RFFModel {
         res(i) = p - static_cast<float>(y_ptr[i]);
         sqrt_w(i) = std::sqrt(std::max(p * (1.0f - p), 1e-6f));
       }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (p_cols >= 2 && static_cast<size_t>(N) * static_cast<size_t>(p_cols) >= 32768u)
+#endif
       for (int j = 0; j < p_cols; ++j) {
         const float* z_col = Z_tr.data() + static_cast<size_t>(j) * N;
         float* zw_col = Z_w.data() + static_cast<size_t>(j) * N;
@@ -1425,6 +1574,7 @@ struct RFFModel {
       evofe::nn::syrk_lower_f32(true, p_cols, N, Z_w.data(), N, ws.G_f32.data(), p_cols, 1.0f, 0.0f);
       prepare_gram_f64(ws.G_f32, ws, reg_lambda);
       ws.ldlt.compute(ws.G_f64);
+      hessian_fresh = true;
 
       evofe::nn::gemm_f32_raw(true, false, p_cols, 1, N,
                               Z_tr.data(), N,
@@ -1434,15 +1584,15 @@ struct RFFModel {
       for (int j = 0; j < p_cols; ++j) {
         ws.rhs_f64(j, 0) = -(static_cast<double>(ws.grad_f32(j, 0)) + pen(j) * static_cast<double>(W_cur(j, 0)));
       }
-      const Eigen::VectorXd delta = ws.ldlt.solve(ws.rhs_f64.col(0));
-      if (delta.lpNorm<Eigen::Infinity>() < tol) {
+      sc.delta.noalias() = ws.ldlt.solve(ws.rhs_f64.col(0));
+      if (sc.delta.lpNorm<Eigen::Infinity>() < tol) {
         break;
       }
 
-      Eigen::MatrixXf delta_f32 = delta.cast<float>();
+      sc.delta_f32 = sc.delta.cast<float>();
       evofe::nn::gemm_f32_raw(false, false, N, 1, p_cols,
                               Z_tr.data(), N,
-                              delta_f32.data(), p_cols,
+                              sc.delta_f32.data(), p_cols,
                               d_eta.data(), N,
                               1.0f, 0.0f);
 
@@ -1451,7 +1601,7 @@ struct RFFModel {
       for (int ls = 0; ls < 6; ++ls) {
         const float st = static_cast<float>(alpha);
         for (int j = 0; j < p_cols; ++j) {
-          W_cand(j, 0) = W_cur(j, 0) + st * delta_f32(j, 0);
+          W_cand(j, 0) = W_cur(j, 0) + st * sc.delta_f32(j, 0);
         }
         for (int i = 0; i < N; ++i) {
           eta_cand(i) = eta(i) + st * d_eta(i);
@@ -1461,6 +1611,7 @@ struct RFFModel {
         if (cand_loss <= cur_loss + 1e-12) {
           W_cur = W_cand;
           eta.swap(eta_cand);
+          hessian_fresh = false;
           const double rel_imp = std::abs(cur_loss - cand_loss) / std::max(1.0, std::abs(cur_loss));
           data_nll = cand_nll;
           cur_loss = cand_loss;
@@ -1475,13 +1626,16 @@ struct RFFModel {
       if (!accepted) break;
     }
 
-    if (compute_exact_hessian) {
+    if (compute_exact_hessian && !hessian_fresh) {
       // Ensure ws.ldlt holds exact weighted Hessian at final W_cur
       for (int i = 0; i < N; ++i) {
         const float e = std::clamp(eta(i), -40.0f, 40.0f);
         const float p = 1.0f / (1.0f + evofe::nn::fast_expf(-e));
         sqrt_w(i) = std::sqrt(std::max(p * (1.0f - p), 1e-6f));
       }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (p_cols >= 2 && static_cast<size_t>(N) * static_cast<size_t>(p_cols) >= 32768u)
+#endif
       for (int j = 0; j < p_cols; ++j) {
         const float* z_col = Z_tr.data() + static_cast<size_t>(j) * N;
         float* zw_col = Z_w.data() + static_cast<size_t>(j) * N;
@@ -1528,6 +1682,9 @@ struct RFFModel {
         }
 
         const float* sw = ws.prob_c.data();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (p_cols >= 2 && static_cast<size_t>(B) * static_cast<size_t>(p_cols) >= 32768u)
+#endif
         for (int j = 0; j < p_cols; ++j) {
           const float* z_col = ws.Z_c.data() + static_cast<size_t>(j) * ld_z;
           float* zw_col = ws.Z_w_c.data() + static_cast<size_t>(j) * ld_zw;
@@ -1680,6 +1837,14 @@ struct RFFModel {
     if (w_bar_out != nullptr) {
       std::fill(w_bar_out, w_bar_out + out_dim_in, 0.0);
     }
+    float probs_buf[64];
+    std::vector<float> probs_vec;
+    float* p_row = probs_buf;
+    if (out_dim_in > 64) {
+      probs_vec.resize(out_dim_in);
+      p_row = probs_vec.data();
+    }
+
     for (int i = 0; i < N; ++i) {
       float max_e = eta_ptr[i];
       for (int c = 1; c < out_dim_in; ++c) {
@@ -1687,13 +1852,6 @@ struct RFFModel {
         if (ec > max_e) max_e = ec;
       }
       double sum_exp = 0.0;
-      float probs_buf[64];
-      std::vector<float> probs_vec;
-      float* p_row = probs_buf;
-      if (out_dim_in > 64) {
-        probs_vec.resize(out_dim_in);
-        p_row = probs_vec.data();
-      }
       for (int c = 0; c < out_dim_in; ++c) {
         const float ec = eta_ptr[static_cast<size_t>(c) * ld_eta + i];
         const float diff = std::clamp(ec - max_e, -80.0f, 0.0f);
@@ -1704,8 +1862,8 @@ struct RFFModel {
       const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp)
                                             : (1.0f / static_cast<float>(out_dim_in));
       const int tc = y_cls[i];
-      const float p_tc = std::max(p_row[tc] * inv_sum, 1e-15f);
-      data_nll -= std::log(static_cast<double>(p_tc));
+      const double ec_tc = static_cast<double>(eta_ptr[static_cast<size_t>(tc) * ld_eta + i]);
+      data_nll += std::log(std::max(1.0, sum_exp)) - (ec_tc - static_cast<double>(max_e));
       if (write_res) {
         for (int c = 0; c < out_dim_in; ++c) {
           const float pc = p_row[c] * inv_sum;
@@ -1744,6 +1902,7 @@ struct RFFModel {
     Eigen::MatrixXf& d_eta = sc.d_eta;
     Eigen::MatrixXf& eta_cand = sc.eta_cand;
     Eigen::MatrixXf& res = sc.res;
+    Eigen::MatrixXf& res_cand = sc.res_cand;
     Eigen::MatrixXf& W_cand = sc.W_cand;
     Eigen::MatrixXf& delta_f32 = sc.delta_f32;
     Eigen::VectorXd& grad_col = sc.grad_col;
@@ -1808,14 +1967,15 @@ struct RFFModel {
           eta_cand_raw[idx] = eta_raw[idx] + st * d_eta_raw[idx];
         }
         const double cand_nll = multiclass_probs_and_nll(eta_cand_raw, N, y_cls, N, out_dim,
-                                                         nullptr, N, false, nullptr);
+                                                         res_cand.data(), N, true, sc.w_bar_cand.data());
         const double cand_loss = cand_nll + compute_reg_penalty(W_cand, reg_lambda);
         if (cand_loss <= cur_loss + 1e-4 * steps[ls] * slope + 1e-12) {
           W_cur = W_cand;
           eta.swap(eta_cand);
+          res.swap(res_cand);
+          w_bar_out.swap(sc.w_bar_cand);
           const double rel_imp = std::abs(cur_loss - cand_loss) / std::max(1.0, std::abs(cur_loss));
-          data_nll = multiclass_probs_and_nll(eta.data(), N, y_cls, N, out_dim,
-                                              res.data(), N, true, w_bar_out.data());
+          data_nll = cand_nll;
           cur_loss = cand_loss;
           accepted = true;
           if (rel_imp < tol * 0.1) {
@@ -1884,6 +2044,7 @@ struct RFFModel {
 
     Eigen::MatrixXf W_cand(p_cols, out_dim), delta_f32(p_cols, out_dim);
     Eigen::VectorXd grad_col(p_cols), delta_col(p_cols);
+    std::vector<double> w_bar_cand(out_dim, 0.0);
     double data_nll = 0.0;
     double cur_loss = eval_multiclass_streamed(X_tr, y_cls, offset_ptr, N, W_cur,
                                                reg_lambda, true, ws, &data_nll, &w_bar_out);
@@ -1920,12 +2081,13 @@ struct RFFModel {
         }
         double cand_nll = 0.0;
         const double cand_loss = eval_multiclass_streamed(X_tr, y_cls, offset_ptr, N, W_cand,
-                                                          reg_lambda, false, ws, &cand_nll, nullptr);
+                                                          reg_lambda, true, ws, &cand_nll, &w_bar_cand);
         if (cand_loss <= cur_loss + 1e-4 * steps[ls] * slope + 1e-12) {
           W_cur = W_cand;
+          w_bar_out.swap(w_bar_cand);
           const double rel_imp = std::abs(cur_loss - cand_loss) / std::max(1.0, std::abs(cur_loss));
-          cur_loss = eval_multiclass_streamed(X_tr, y_cls, offset_ptr, N, W_cur,
-                                              reg_lambda, true, ws, &data_nll, &w_bar_out);
+          data_nll = cand_nll;
+          cur_loss = cand_loss;
           accepted = true;
           if (rel_imp < tol * 0.1) {
             return data_nll;
@@ -2044,46 +2206,253 @@ struct RFFModel {
     W_out = best_W;
   }
 
-  // Fast permutation-free mean occlusion ablation on up to 1000 rows
+  // Fast seeded random-subsample mean occlusion ablation (prefers validation rows)
+  // using rank-1 updates to XW_base (RFF) or dist2_base (Nystrom) + precomputed P_nys * W_nl.
   std::vector<double> compute_importances(const Eigen::MatrixXf& X_tr, int N,
-                                          const double* offset_ptr, RFFWorkspace& ws) const {
-    std::vector<double> imps(std::max(0, d_in), 0.0);
-    if (N <= 0 || d_in <= 0) return imps;
+                                          const double* off_tr_ptr,
+                                          const ValidationContext& val_ctx,
+                                          int seed,
+                                          RFFWorkspace& ws,
+                                          int threads = 1) const {
+    if (d_in <= 0) return {};
+    const bool use_val = (val_ctx.x_ptr != nullptr && val_ctx.n_val > 0);
+    const int N_avail = use_val ? val_ctx.n_val : N;
+    if (N_avail <= 0) return std::vector<double>(d_in, 1.0 / static_cast<double>(d_in));
 
-    const int N_imp = std::min(N, 1000);
-    Eigen::MatrixXf X_sub(N_imp, d_in);
-    for (int d = 0; d < d_in; ++d) {
-      std::memcpy(X_sub.data() + static_cast<size_t>(d) * N_imp,
-                  X_tr.data() + static_cast<size_t>(d) * N,
-                  static_cast<size_t>(N_imp) * sizeof(float));
+    std::vector<double> imps(d_in, 0.0);
+    const int N_imp = std::min(N_avail, 1000);
+    std::vector<int> imp_idx(N_avail);
+    std::iota(imp_idx.begin(), imp_idx.end(), 0);
+    if (N_imp < N_avail) {
+      std::mt19937 imp_rng(static_cast<unsigned int>(seed + 777));
+      for (int i = 0; i < N_imp; ++i) {
+        std::uniform_int_distribution<int> dist(i, N_avail - 1);
+        std::swap(imp_idx[i], imp_idx[dist(imp_rng)]);
+      }
+      std::sort(imp_idx.begin(), imp_idx.begin() + N_imp);
     }
 
-    const int ld_eta = static_cast<int>(ws.eta_c.outerStride());
-    auto eval_preds = [&](Eigen::MatrixXd& out_preds) {
-      compute_features_chunk(X_sub.data(), N_imp, N_imp, ws);
-      eval_logits_chunk(N_imp, W_out, offset_ptr, N, 0, ws);
-      out_preds.resize(N_imp, out_dim);
-      logits_to_preds(ws.eta_c.data(), ld_eta, N_imp, 0, task, out_dim, out_preds);
-    };
-
-    Eigen::MatrixXd base_preds, abl_preds;
-    eval_preds(base_preds);
-
-    std::vector<float> saved_col(N_imp);
-    for (int d = 0; d < d_in; ++d) {
-      float* col_ptr = X_sub.data() + static_cast<size_t>(d) * N_imp;
-      std::memcpy(saved_col.data(), col_ptr, static_cast<size_t>(N_imp) * sizeof(float));
-      std::fill(col_ptr, col_ptr + N_imp, 0.0f);
-
-      eval_preds(abl_preds);
-      double diff_sum = 0.0;
-      for (int c = 0; c < out_dim; ++c) {
+    // Gather standardized ARD-scaled X_sub (N_imp x d_in)
+    Eigen::MatrixXf X_sub(N_imp, d_in);
+    if (use_val) {
+      const int D_use = std::min(d_in, val_ctx.d_val);
+      for (int d = 0; d < D_use; ++d) {
+        const double* src_col = val_ctx.x_ptr + static_cast<size_t>(d) * val_ctx.n_val;
+        float* dst_col = X_sub.col(d).data();
+        const double m = x_mean(d);
+        const double inv_s = x_inv_std(d);
+        const float ard = (ard_weights.size() == d_in) ? static_cast<float>(ard_weights(d)) : 1.0f;
         for (int i = 0; i < N_imp; ++i) {
-          diff_sum += std::abs(base_preds(i, c) - abl_preds(i, c));
+          const double v = src_col[imp_idx[i]];
+          if (std::isfinite(v)) {
+            dst_col[i] = static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0)) * ard;
+          } else {
+            dst_col[i] = 0.0f;
+          }
         }
       }
-      imps[d] = diff_sum / static_cast<double>(N_imp * out_dim);
-      std::memcpy(col_ptr, saved_col.data(), static_cast<size_t>(N_imp) * sizeof(float));
+      for (int d = D_use; d < d_in; ++d) {
+        X_sub.col(d).setZero();
+      }
+    } else {
+      for (int d = 0; d < d_in; ++d) {
+        const float* src_col = X_tr.data() + static_cast<size_t>(d) * N;
+        float* dst_col = X_sub.col(d).data();
+        for (int i = 0; i < N_imp; ++i) {
+          dst_col[i] = src_col[imp_idx[i]];
+        }
+      }
+    }
+
+    // Linear + intercept + optional offset contribution to baseline logits (N_imp x out_dim)
+    const double* src_off = use_val ? val_ctx.offset_ptr : off_tr_ptr;
+    Eigen::MatrixXf eta_lin_base(N_imp, out_dim);
+    for (int c = 0; c < out_dim; ++c) {
+      const float bias_c = W_out(p_cols - 1, c);
+      float* dst = eta_lin_base.col(c).data();
+      if (src_off != nullptr) {
+        const double* off_c = src_off + static_cast<size_t>(c) * N_avail;
+        for (int i = 0; i < N_imp; ++i) {
+          const double ov = off_c[imp_idx[i]];
+          dst[i] = bias_c + (std::isfinite(ov) ? static_cast<float>(ov) : 0.0f);
+        }
+      } else {
+        std::fill(dst, dst + N_imp, bias_c);
+      }
+    }
+    evofe::nn::gemm_f32_raw(false, false, N_imp, out_dim, d_in,
+                            X_sub.data(), N_imp,
+                            W_out.data(), p_cols,
+                            eta_lin_base.data(), N_imp,
+                            lin_scale, 1.0f);
+
+    const bool use_rff = (approx_method == "rff" && k_freq > 0);
+    const bool use_nys = (approx_method != "rff" && m_landmarks > 0);
+    const float* W_nl_ptr = W_out.data() + d_in;
+
+    Eigen::MatrixXf XW_base, Z_nl_base, dist2_base, K_cm_base, PW_nl;
+    Eigen::MatrixXf eta_base = eta_lin_base;
+    const bool is_rbf = (kernel == "rbf");
+    const double sig_use = sigma;
+
+    if (use_rff) {
+      XW_base.resize(N_imp, k_freq);
+      Z_nl_base.resize(N_imp, 2 * k_freq);
+      evofe::nn::gemm_f32_raw(false, false, N_imp, k_freq, d_in,
+                              X_sub.data(), N_imp,
+                              W_rff.data(), d_in,
+                              XW_base.data(), N_imp,
+                              1.0f, 0.0f);
+      for (int k = 0; k < k_freq; ++k) {
+        const float* in_col = XW_base.col(k).data();
+        float* c_col = Z_nl_base.col(k).data();
+        float* s_col = Z_nl_base.col(k + k_freq).data();
+        evofe::nn::vcos_f32(N_imp, in_col, c_col);
+        evofe::nn::vsin_f32(N_imp, in_col, s_col);
+        for (int i = 0; i < N_imp; ++i) {
+          c_col[i] *= rff_scale;
+          s_col[i] *= rff_scale;
+        }
+      }
+      evofe::nn::gemm_f32_raw(false, false, N_imp, out_dim, 2 * k_freq,
+                              Z_nl_base.data(), N_imp,
+                              W_nl_ptr, p_cols,
+                              eta_base.data(), N_imp,
+                              1.0f, 1.0f);
+    } else if (use_nys) {
+      Eigen::VectorXf x_n2 = Eigen::VectorXf::Zero(N_imp);
+      for (int d = 0; d < d_in; ++d) {
+        const float* xc = X_sub.col(d).data();
+        for (int i = 0; i < N_imp; ++i) x_n2(i) += xc[i] * xc[i];
+      }
+      dist2_base.resize(N_imp, m_landmarks);
+      K_cm_base.resize(N_imp, m_landmarks);
+      evofe::nn::gemm_f32_raw(false, true, N_imp, m_landmarks, d_in,
+                              X_sub.data(), N_imp,
+                              landmarks.data(), m_landmarks,
+                              dist2_base.data(), N_imp,
+                              -2.0f, 0.0f);
+      std::vector<float> e1(N_imp), e2(N_imp);
+      for (int j = 0; j < m_landmarks; ++j) {
+        float* d2_col = dist2_base.col(j).data();
+        const float ln2 = landmark_norm2(j);
+        for (int i = 0; i < N_imp; ++i) {
+          const float v = x_n2(i) + ln2 + d2_col[i];
+          d2_col[i] = (v > 0.0f) ? v : 0.0f;
+        }
+        eval_kernel_from_dist2_vec(N_imp, d2_col, K_cm_base.col(j).data(), e1.data(), e2.data(), is_rbf, sig_use);
+      }
+      // Associativity speedup: Z_nl * W_nl == (K_cm * P_nys) * W_nl == K_cm * (P_nys * W_nl)
+      PW_nl.resize(m_landmarks, out_dim);
+      evofe::nn::gemm_f32_raw(false, false, m_landmarks, out_dim, m_landmarks,
+                              P_nys.data(), m_landmarks,
+                              W_nl_ptr, p_cols,
+                              PW_nl.data(), m_landmarks,
+                              1.0f, 0.0f);
+      evofe::nn::gemm_f32_raw(false, false, N_imp, out_dim, m_landmarks,
+                              K_cm_base.data(), N_imp,
+                              PW_nl.data(), m_landmarks,
+                              eta_base.data(), N_imp,
+                              1.0f, 1.0f);
+    }
+
+    Eigen::MatrixXd base_preds(N_imp, out_dim);
+    logits_to_preds(eta_base.data(), N_imp, N_imp, 0, task, out_dim, base_preds);
+
+    const int omp_nt = evofe::clamp_omp_threads(threads);
+    const int n_t_imp = (omp_nt > 1 && d_in >= 2 && static_cast<size_t>(N_imp) * static_cast<size_t>(d_in) >= 8192u)
+                            ? std::min(omp_nt, d_in) : 1;
+    (void)ws;
+
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_t_imp) if (n_t_imp > 1)
+#endif
+    {
+      Eigen::MatrixXf eta_abl(N_imp, out_dim);
+      Eigen::MatrixXd abl_preds(N_imp, out_dim);
+      Eigen::MatrixXf XW_abl, Z_nl_abl, d2_abl, K_abl;
+      std::vector<float> e1, e2;
+      if (use_rff) {
+        XW_abl.resize(N_imp, k_freq);
+        Z_nl_abl.resize(N_imp, 2 * k_freq);
+      } else if (use_nys) {
+        d2_abl.resize(N_imp, 1);
+        K_abl.resize(N_imp, m_landmarks);
+        e1.resize(N_imp);
+        e2.resize(N_imp);
+      }
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+      for (int d = 0; d < d_in; ++d) {
+        const float* xd = X_sub.col(d).data();
+        for (int c = 0; c < out_dim; ++c) {
+          const float wd = lin_scale * W_out(d, c);
+          const float* eb_c = eta_lin_base.col(c).data();
+          float* ea_c = eta_abl.col(c).data();
+          for (int i = 0; i < N_imp; ++i) {
+            ea_c[i] = eb_c[i] - wd * xd[i];
+          }
+        }
+
+        if (use_rff) {
+          for (int k = 0; k < k_freq; ++k) {
+            const float w_dk = W_rff(d, k);
+            const float* base_k = XW_base.col(k).data();
+            float* abl_k = XW_abl.col(k).data();
+            for (int i = 0; i < N_imp; ++i) {
+              abl_k[i] = base_k[i] - w_dk * xd[i];
+            }
+            float* c_col = Z_nl_abl.col(k).data();
+            float* s_col = Z_nl_abl.col(k + k_freq).data();
+            evofe::nn::vcos_f32(N_imp, abl_k, c_col);
+            evofe::nn::vsin_f32(N_imp, abl_k, s_col);
+            for (int i = 0; i < N_imp; ++i) {
+              c_col[i] *= rff_scale;
+              s_col[i] *= rff_scale;
+            }
+          }
+          evofe::nn::gemm_f32_raw(false, false, N_imp, out_dim, 2 * k_freq,
+                                  Z_nl_abl.data(), N_imp,
+                                  W_nl_ptr, p_cols,
+                                  eta_abl.data(), N_imp,
+                                  1.0f, 1.0f);
+        } else if (use_nys) {
+          float* d2_tmp = d2_abl.data();
+          for (int j = 0; j < m_landmarks; ++j) {
+            const float two_l = 2.0f * landmarks(j, d);
+            const float* d2b_col = dist2_base.col(j).data();
+            for (int i = 0; i < N_imp; ++i) {
+              const float v = d2b_col[i] - xd[i] * (xd[i] - two_l);
+              d2_tmp[i] = (v > 0.0f) ? v : 0.0f;
+            }
+            eval_kernel_from_dist2_vec(N_imp, d2_tmp, K_abl.col(j).data(), e1.data(), e2.data(), is_rbf, sig_use);
+          }
+          evofe::nn::gemm_f32_raw(false, false, N_imp, out_dim, m_landmarks,
+                                  K_abl.data(), N_imp,
+                                  PW_nl.data(), m_landmarks,
+                                  eta_abl.data(), N_imp,
+                                  1.0f, 1.0f);
+        }
+
+        logits_to_preds(eta_abl.data(), N_imp, N_imp, 0, task, out_dim, abl_preds);
+        double diff_sum = 0.0;
+        for (int c = 0; c < out_dim; ++c) {
+          for (int i = 0; i < N_imp; ++i) {
+            diff_sum += std::abs(base_preds(i, c) - abl_preds(i, c));
+          }
+        }
+        imps[d] = diff_sum / static_cast<double>(N_imp * out_dim);
+      }
+    }
+
+    double sum_imp = 0.0;
+    for (double v : imps) sum_imp += v;
+    if (sum_imp > 1e-12 && std::isfinite(sum_imp)) {
+      for (int d = 0; d < d_in; ++d) imps[d] /= sum_imp;
+    } else {
+      std::fill(imps.begin(), imps.end(), 1.0 / static_cast<double>(d_in));
     }
     return imps;
   }

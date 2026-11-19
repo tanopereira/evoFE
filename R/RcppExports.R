@@ -165,6 +165,12 @@ rcpp_fused_row_max <- function(cols, threads = 1L) {
     .Call(`_evoFE_rcpp_fused_row_max`, cols, threads)
 }
 
+#' Fast C++ Row-wise Sample Standard Deviation
+#' @keywords internal
+rcpp_fused_row_sd <- function(cols, threads = 1L) {
+    .Call(`_evoFE_rcpp_fused_row_sd`, cols, threads)
+}
+
 #' Fast C++ Geometric Mean
 #' @keywords internal
 rcpp_fused_geometric_mean <- function(cols, eps = 1e-6, threads = 1L) {

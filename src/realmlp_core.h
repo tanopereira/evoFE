@@ -12,82 +12,22 @@
 #include <omp.h>
 #endif
 #include "nn_common.h"
-#include "realmlp_fused.h"
 #include "realmlp_workspace.h"
 
 namespace realmlp {
 
 using evofe::nn::fast_expf;
 using evofe::nn::gemm_f32;
+using evofe::nn::gemm_f32_raw;
 using evofe::nn::coslog_schedule;
-using evofe::nn::coslog4_schedule;
 using evofe::nn::AdamParam;
-
-inline void apply_activation(const Eigen::Ref<const Eigen::MatrixXf>& in, Eigen::Ref<Eigen::MatrixXf> out, bool is_cls) {
-  evofe::nn::apply_activation(in, out, is_cls ? evofe::nn::ActType::SELU : evofe::nn::ActType::Mish);
-}
-
-inline void apply_activation_grad_inplace(const Eigen::Ref<const Eigen::MatrixXf>& act_in, Eigen::Ref<Eigen::MatrixXf> delta, bool is_cls) {
-  evofe::nn::apply_activation_grad_inplace(act_in, delta, is_cls ? evofe::nn::ActType::SELU : evofe::nn::ActType::Mish);
-}
-
-inline void apply_activation_with_bias(const Eigen::Ref<const Eigen::MatrixXf>& in,
-                                       const Eigen::Ref<const Eigen::MatrixXf>& bias,
-                                       Eigen::Ref<Eigen::MatrixXf> out, bool is_cls) {
-  evofe::nn::apply_activation_with_bias(in, bias, out, is_cls ? evofe::nn::ActType::SELU : evofe::nn::ActType::Mish);
-}
-
-inline void apply_activation_grad_and_accum_bias(const Eigen::Ref<const Eigen::MatrixXf>& act_in,
-                                                 const Eigen::Ref<const Eigen::MatrixXf>& bias,
-                                                 Eigen::Ref<Eigen::MatrixXf> delta,
-                                                 Eigen::MatrixXf& grad_b,
-                                                 bool is_cls,
-                                                 const Eigen::Ref<const Eigen::MatrixXf>* act_out = nullptr) {
-  evofe::nn::apply_activation_grad_and_accum_bias(
-      act_in, bias, delta, grad_b, is_cls ? evofe::nn::ActType::SELU : evofe::nn::ActType::Mish, act_out);
-}
-
-// ScalingLayer abstraction (stride-aware for row-sliced Eigen::Block batch views)
-struct ScalingLayer {
-  Eigen::VectorXf scale;
-
-  void forward(const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& X,
-               Eigen::Ref<Eigen::MatrixXf> out) const {
-    out.noalias() = (X.array().rowwise() * scale.transpose().array()).matrix();
-  }
-
-  void backward(const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& X,
-                const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& dY,
-                Eigen::Ref<Eigen::MatrixXf> dX,
-                Eigen::Ref<Eigen::VectorXf> dscale) const {
-    dscale.noalias() = (X.cwiseProduct(dY)).colwise().sum();
-    dX.noalias() = (dY.array().rowwise() * scale.transpose().array()).matrix();
-  }
-};
-
-// NTPLinear abstraction (stride-aware for row-sliced Eigen::Block batch views)
-struct NTPLinear {
-  Eigen::MatrixXf W;
-  Eigen::VectorXf b;
-
-  void forward(const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& X,
-               Eigen::Ref<Eigen::MatrixXf> out) const {
-    out.noalias() = X * W;
-    out.rowwise() += b.transpose();
-  }
-
-  void backward(const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& X,
-                const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& dY,
-                Eigen::Ref<Eigen::MatrixXf> dX,
-                Eigen::Ref<Eigen::MatrixXf> dW,
-                Eigen::Ref<Eigen::VectorXf> db) const {
-    dW.noalias() = X.transpose() * dY;
-    db.noalias() = dY.colwise().sum();
-    dX.noalias() = dY * W.transpose();
-  }
-};
+using evofe::nn::ActType;
+using evofe::nn::apply_activation_with_bias;
+using evofe::nn::fuse_standardize_matrix_f32;
 
 // PBLD (Periodic Bias Linear DenseNet) feature embedder
+// Stores omega (k_freq x n_features), b_phase (k_freq x n_features), and beta_proj (d_proj x n_features)
+// so each feature j's parameters sit in one contiguous column without false sharing across OpenMP threads.
 class PBLDEmbedder {
 public:
   int n_features;
@@ -108,10 +48,10 @@ public:
     d_proj = d;
     sigma = sig;
 
-    omega.init(n_features, k_freq);
-    b_phase.init(n_features, k_freq);
+    omega.init(k_freq, n_features);
+    b_phase.init(k_freq, n_features);
     W_proj.resize(n_features);
-    beta_proj.init(n_features, d_proj);
+    beta_proj.init(d_proj, n_features);
 
     std::normal_distribution<double> dist_omega(0.0, sigma);
     std::uniform_real_distribution<double> dist_phase(-M_PI, M_PI);
@@ -120,8 +60,8 @@ public:
 
     for (int j = 0; j < n_features; ++j) {
       for (int f = 0; f < k_freq; ++f) {
-        omega.val(j, f) = static_cast<float>(dist_omega(rng));
-        b_phase.val(j, f) = static_cast<float>(dist_phase(rng));
+        omega.val(f, j) = static_cast<float>(dist_omega(rng));
+        b_phase.val(f, j) = static_cast<float>(dist_phase(rng));
       }
       W_proj[j].init(k_freq, d_proj);
       for (int r = 0; r < k_freq; ++r) {
@@ -130,7 +70,7 @@ public:
         }
       }
       for (int c = 0; c < d_proj; ++c) {
-        beta_proj.val(j, c) = 0.0f;
+        beta_proj.val(c, j) = 0.0f;
       }
     }
   }
@@ -140,7 +80,7 @@ public:
   }
 
   // Forward pass through PBLD — writes into pre-allocated E, cache_Z, cache_Theta
-  // Fused single-pass SIMD vector loops with Apple Accelerate vForce (vvcosf)
+  // Fused single-pass SIMD vector loops with batched Apple Accelerate vForce (vvcosf)
   void forward(const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& x, Eigen::MatrixXf& E,
                std::vector<Eigen::MatrixXf>& cache_Z,
                std::vector<Eigen::MatrixXf>& cache_Theta,
@@ -149,28 +89,36 @@ public:
     constexpr float TWO_PI_F = static_cast<float>(2.0 * M_PI);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_features >= 2)
+#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 8192u)
 #endif
     for (int j = 0; j < n_features; ++j) {
       int out_col_start = j * (1 + d_proj);
       const float* x_col = x.col(j).data();
       std::memcpy(E.col(out_col_start).data(), x_col, B * sizeof(float));
 
+      const float* om_col = omega.val.col(j).data();
+      const float* bp_col = b_phase.val.col(j).data();
       // 1. Theta = 2*pi * x_j * omega_j + b_j and Z = cos(Theta)
       for (int k = 0; k < k_freq; ++k) {
-        float two_pi_om = TWO_PI_F * omega.val(j, k);
-        float b_ph = b_phase.val(j, k);
+        float two_pi_om = TWO_PI_F * om_col[k];
+        float b_ph = bp_col[k];
         float* th_col = cache_Theta[j].col(k).data();
-        float* z_col = cache_Z[j].col(k).data();
         for (int i = 0; i < B; ++i) {
           th_col[i] = two_pi_om * x_col[i] + b_ph;
         }
-        evofe::nn::vcos_f32(B, th_col, z_col);
+      }
+      if (B == cache_Theta[j].rows()) {
+        evofe::nn::vcos_f32(B * k_freq, cache_Theta[j].data(), cache_Z[j].data());
+      } else {
+        for (int k = 0; k < k_freq; ++k) {
+          evofe::nn::vcos_f32(B, cache_Theta[j].col(k).data(), cache_Z[j].col(k).data());
+        }
       }
 
       // 2. Fused U = Z * W_j + beta_j (zero sgemm, zero OpenMP lock contention)
+      const float* bt_col = beta_proj.val.col(j).data();
       for (int c = 0; c < d_proj; ++c) {
-        float b_val = beta_proj.val(j, c);
+        float b_val = bt_col[c];
         float* out_col = E.col(out_col_start + 1 + c).data();
         for (int i = 0; i < B; ++i) {
           out_col[i] = b_val;
@@ -211,7 +159,7 @@ public:
     constexpr float TWO_PI_F = static_cast<float>(2.0 * M_PI);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_features >= 2)
+#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 8192u)
 #endif
     for (int j = 0; j < n_features; ++j) {
 #if defined(_OPENMP)
@@ -224,19 +172,28 @@ public:
       std::memcpy(E.col(out_col_start).data(), x_col, B * sizeof(float));
 
       auto& Z_buf = thread_Z_buf[tid];
+      const float* om_col = omega.val.col(j).data();
+      const float* bp_col = b_phase.val.col(j).data();
       for (int k = 0; k < k_freq; ++k) {
-        float two_pi_om = TWO_PI_F * omega.val(j, k);
-        float b_ph = b_phase.val(j, k);
+        float two_pi_om = TWO_PI_F * om_col[k];
+        float b_ph = bp_col[k];
         float* z_col = Z_buf.col(k).data();
         for (int i = 0; i < B; ++i) {
           z_col[i] = two_pi_om * x_col[i] + b_ph;
         }
-        evofe::nn::vcos_f32(B, z_col, z_col);
+      }
+      if (B == Z_buf.rows()) {
+        evofe::nn::vcos_f32(B * k_freq, Z_buf.data(), Z_buf.data());
+      } else {
+        for (int k = 0; k < k_freq; ++k) {
+          evofe::nn::vcos_f32(B, Z_buf.col(k).data(), Z_buf.col(k).data());
+        }
       }
 
       // Fused U = Z * W_j + beta_j
+      const float* bt_col = beta_proj.val.col(j).data();
       for (int c = 0; c < d_proj; ++c) {
-        float b_val = beta_proj.val(j, c);
+        float b_val = bt_col[c];
         float* out_col = E.col(out_col_start + 1 + c).data();
         for (int i = 0; i < B; ++i) {
           out_col[i] = b_val;
@@ -267,20 +224,15 @@ public:
                            const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& grad_E,
                            const std::vector<Eigen::MatrixXf>& cache_Z,
                            const std::vector<Eigen::MatrixXf>& cache_Theta,
-                           Eigen::MatrixXf& grad_omega_buf,
-                           Eigen::MatrixXf& grad_b_buf,
-                           Eigen::MatrixXf& grad_beta_buf,
                            std::vector<Eigen::MatrixXf>& grad_W_tls,
                            std::vector<Eigen::MatrixXf>& grad_Z_tls,
                            std::vector<Eigen::MatrixXf>& grad_Th_tls,
                            double lr, double beta1, double beta2, double eps,
                            double b1_corr, double b2_corr) {
     int B = static_cast<int>(x.rows());
-    grad_omega_buf.setZero();
-    grad_b_buf.setZero();
-    grad_beta_buf.setZero();
 
-    float alpha = static_cast<float>(lr * std::sqrt(b2_corr) / b1_corr);
+    // PyTabKit PBLD learning-rate multipliers: 0.1 * lr for omega/b_phase/beta_proj, 0.25 * lr for W_proj
+    float alpha_embed = static_cast<float>((0.1 * lr) * std::sqrt(b2_corr) / b1_corr);
     float eps_scaled = static_cast<float>(eps * std::sqrt(b2_corr));
     float b1_f = static_cast<float>(beta1);
     float one_m_b1 = static_cast<float>(1.0 - beta1);
@@ -289,7 +241,7 @@ public:
     constexpr float TWO_PI_F = static_cast<float>(2.0 * M_PI);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_features >= 2)
+#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 8192u)
 #endif
     for (int j = 0; j < n_features; ++j) {
 #if defined(_OPENMP)
@@ -303,18 +255,20 @@ public:
 
       int out_col_start = j * (1 + d_proj);
 
-      // 1. grad_beta = sum(grad_U) and update beta_proj in parallel
+      // 1. grad_beta = sum(grad_U) and update beta_proj in contiguous column j
+      float* bt_val = beta_proj.val.col(j).data();
+      float* bt_m = beta_proj.m.col(j).data();
+      float* bt_v = beta_proj.v.col(j).data();
       for (int c = 0; c < d_proj; ++c) {
         const float* u_col = grad_E.col(out_col_start + 1 + c).data();
         float sum = 0.0f;
         for (int i = 0; i < B; ++i) sum += u_col[i];
-        grad_beta_buf(j, c) = sum;
         evofe::nn::adam_scalar_step(
-            beta_proj.val(j, c), beta_proj.m(j, c), beta_proj.v(j, c),
-            sum, alpha, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+            bt_val[c], bt_m[c], bt_v[c],
+            sum, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
       }
 
-      // 2. grad_W = cache_Z[j]^T * grad_U (zero sgemm, cache-contiguous dot products)
+      // 2. grad_W = cache_Z[j]^T * grad_U (compute before updating W_proj)
       for (int c = 0; c < d_proj; ++c) {
         const float* u_col = grad_E.col(out_col_start + 1 + c).data();
         for (int k = 0; k < k_freq; ++k) {
@@ -326,9 +280,8 @@ public:
           grad_W(k, c) = dot;
         }
       }
-      W_proj[j].update_serial(grad_W, lr, beta1, beta2, eps, b1_corr, b2_corr);
 
-      // 3. grad_Z = grad_U * W_j^T (zero sgemm)
+      // 3. grad_Z = grad_U * W_j^T (must use pre-update W_proj[j].val)
       for (int k = 0; k < k_freq; ++k) {
         float* gz_col = grad_Z.col(k).data();
         for (int i = 0; i < B; ++i) gz_col[i] = 0.0f;
@@ -341,26 +294,38 @@ public:
         }
       }
 
-      // 4. grad_Th = -grad_Z * sin(cache_Theta), and accumulate/update grad_b
+      W_proj[j].update_serial(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr);
+
+      // 4. grad_Th = -grad_Z * sin(cache_Theta), and accumulate/update b_phase in contiguous column j
+      if (B == cache_Theta[j].rows()) {
+        evofe::nn::vsin_f32(B * k_freq, cache_Theta[j].data(), grad_Th.data());
+      } else {
+        for (int k = 0; k < k_freq; ++k) {
+          evofe::nn::vsin_f32(B, cache_Theta[j].col(k).data(), grad_Th.col(k).data());
+        }
+      }
+      float* bp_val = b_phase.val.col(j).data();
+      float* bp_m = b_phase.m.col(j).data();
+      float* bp_v = b_phase.v.col(j).data();
       for (int k = 0; k < k_freq; ++k) {
         const float* gz_col = grad_Z.col(k).data();
-        const float* th_col = cache_Theta[j].col(k).data();
         float* gth_col = grad_Th.col(k).data();
         float sum_b = 0.0f;
-        evofe::nn::vsin_f32(B, th_col, gth_col);
         for (int i = 0; i < B; ++i) {
           float gth = -gz_col[i] * gth_col[i];
           gth_col[i] = gth;
           sum_b += gth;
         }
-        grad_b_buf(j, k) = sum_b;
         evofe::nn::adam_scalar_step(
-            b_phase.val(j, k), b_phase.m(j, k), b_phase.v(j, k),
-            sum_b, alpha, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+            bp_val[k], bp_m[k], bp_v[k],
+            sum_b, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
       }
 
-      // 5. grad_omega = 2*pi * x.col(j)^T * grad_Th and in-parallel update
+      // 5. grad_omega = 2*pi * x.col(j)^T * grad_Th and update omega in contiguous column j
       const float* x_col = x.col(j).data();
+      float* om_val = omega.val.col(j).data();
+      float* om_m = omega.m.col(j).data();
+      float* om_v = omega.v.col(j).data();
       for (int k = 0; k < k_freq; ++k) {
         const float* gth_col = grad_Th.col(k).data();
         float dot = 0.0f;
@@ -368,10 +333,9 @@ public:
           dot += x_col[i] * gth_col[i];
         }
         float g_om = TWO_PI_F * dot;
-        grad_omega_buf(j, k) = g_om;
         evofe::nn::adam_scalar_step(
-            omega.val(j, k), omega.m(j, k), omega.v(j, k),
-            g_om, alpha, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+            om_val[k], om_m[k], om_v[k],
+            g_om, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
       }
     }
   }
@@ -382,15 +346,12 @@ struct TrainWorkspace {
   // PBLD caches
   std::vector<Eigen::MatrixXf> cache_Z;
   std::vector<Eigen::MatrixXf> cache_Theta;
-  Eigen::MatrixXf grad_omega, grad_b, grad_beta;
 
   // Thread-local PBLD backward buffers to eliminate inner-loop heap allocations
   std::vector<Eigen::MatrixXf> grad_W_tls;
   std::vector<Eigen::MatrixXf> grad_Z_tls;
   std::vector<Eigen::MatrixXf> grad_Th_tls;
 
-  // Batch data (pre-allocated to max batch size)
-  Eigen::MatrixXf X_batch, Y_batch;
   // PBLD output
   Eigen::MatrixXf E;
   // MLP forward caches
@@ -414,9 +375,6 @@ struct TrainWorkspace {
       cache_Z[j].resize(max_B, k_freq);
       cache_Theta[j].resize(max_B, k_freq);
     }
-    grad_omega.resize(n_features, k_freq);
-    grad_b.resize(n_features, k_freq);
-    grad_beta.resize(n_features, d_proj);
 
     // Thread-local backward buffers
     grad_W_tls.resize(max_threads);
@@ -533,6 +491,30 @@ public:
     init_linear(W4, b4, hidden_dim, output_dim, true);
   }
 
+  ActType act_type() const noexcept {
+    return is_classification ? ActType::SELU : ActType::Mish;
+  }
+
+  // Shared downstream MLP pass from pre-activation A1 -> Out
+  void forward_from_a1(const Eigen::MatrixXf& A1, int cur_B,
+                       Eigen::MatrixXf& H1, Eigen::MatrixXf& A2, Eigen::MatrixXf& H2,
+                       Eigen::MatrixXf& A3, Eigen::MatrixXf& H3,
+                       Eigen::MatrixXf& Out) const {
+    float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(std::max(1, hidden_dim)));
+    ActType act = act_type();
+
+    apply_activation_with_bias(A1.topRows(cur_B), b1.val, H1.topRows(cur_B), act);
+
+    gemm_f32(false, false, cur_B, hidden_dim, hidden_dim, H1, W2.val, A2, inv_sqrt_hidden);
+    apply_activation_with_bias(A2.topRows(cur_B), b2.val, H2.topRows(cur_B), act);
+
+    gemm_f32(false, false, cur_B, hidden_dim, hidden_dim, H2, W3.val, A3, inv_sqrt_hidden);
+    apply_activation_with_bias(A3.topRows(cur_B), b3.val, H3.topRows(cur_B), act);
+
+    gemm_f32(false, false, cur_B, output_dim, hidden_dim, H3, W4.val, Out, inv_sqrt_hidden);
+    Out.topRows(cur_B).rowwise() += b4.val.row(0);
+  }
+
   // Forward pass through MLP — writes into pre-allocated FP32 workspace (dispatches sgemm to Apple AMX)
   void forward_mlp(const Eigen::MatrixXf& E, int cur_B,
                    Eigen::MatrixXf& H0, Eigen::MatrixXf& A1, Eigen::MatrixXf& H1,
@@ -541,10 +523,9 @@ public:
                    Eigen::MatrixXf& Out) const {
     int embed_d = static_cast<int>(E.cols());
     float inv_sqrt_w1 = 1.0f / std::sqrt(static_cast<float>(std::max(1, embed_d)));
-    float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(std::max(1, hidden_dim)));
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (embed_d >= 4)
+#pragma omp parallel for schedule(static) if (embed_d >= 4 && static_cast<size_t>(cur_B) * static_cast<size_t>(embed_d) >= 32768u)
 #endif
     for (int c = 0; c < embed_d; ++c) {
       float sc = front_scale.val(0, c);
@@ -556,54 +537,37 @@ public:
     }
 
     gemm_f32(false, false, cur_B, hidden_dim, embed_d, H0, W1.val, A1, inv_sqrt_w1);
-    apply_activation_with_bias(A1.topRows(cur_B), b1.val, H1.topRows(cur_B), is_classification);
-
-    gemm_f32(false, false, cur_B, hidden_dim, hidden_dim, H1, W2.val, A2, inv_sqrt_hidden);
-    apply_activation_with_bias(A2.topRows(cur_B), b2.val, H2.topRows(cur_B), is_classification);
-
-    gemm_f32(false, false, cur_B, hidden_dim, hidden_dim, H2, W3.val, A3, inv_sqrt_hidden);
-    apply_activation_with_bias(A3.topRows(cur_B), b3.val, H3.topRows(cur_B), is_classification);
-
-    gemm_f32(false, false, cur_B, output_dim, hidden_dim, H3, W4.val, Out, inv_sqrt_hidden);
-    Out.topRows(cur_B).rowwise() += b4.val.row(0);
+    forward_from_a1(A1, cur_B, H1, A2, H2, A3, H3, Out);
   }
 
-  // Evaluate forward prediction in-place into workspace buffers and out_preds without dynamic heap allocation
-  template <typename WorkspaceType>
-  void forward_predict_inplace(
-      const Eigen::MatrixXf& E_in,
-      int N,
-      const std::string& task_name,
-      int out_dim,
-      double ym_val,
-      double ys_val,
-      WorkspaceType& ws,
-      Eigen::MatrixXd& out_preds) const {
-    forward_mlp(E_in, N, ws.H0, ws.A1, ws.H1, ws.A2, ws.H2, ws.A3, ws.H3, ws.Out);
-
+  // Shared output-head postprocessing (destandardization / sigmoid / softmax)
+  static void logits_to_preds(const Eigen::MatrixXf& Out, int N,
+                              const std::string& task_name, int out_dim,
+                              double ym_val, double ys_val,
+                              Eigen::MatrixXd& out_preds) {
+    if (N <= 0) return;
     if (task_name == "regression") {
       double ys = (std::isfinite(ys_val) && ys_val > 1e-8) ? ys_val : 1.0;
       double ym = std::isfinite(ym_val) ? ym_val : 0.0;
       for (int i = 0; i < N; ++i) {
-        double z = std::clamp(static_cast<double>(ws.Out(i, 0)), -50.0, 50.0);
+        double z = std::clamp(static_cast<double>(Out(i, 0)), -50.0, 50.0);
         out_preds(i, 0) = z * ys + ym;
       }
     } else if (task_name == "classification") {
       for (int i = 0; i < N; ++i) {
-        double z = std::clamp(static_cast<double>(ws.Out(i, 0)), -30.0, 30.0);
+        double z = std::clamp(static_cast<double>(Out(i, 0)), -30.0, 30.0);
         out_preds(i, 0) = 1.0 / (1.0 + std::exp(-z));
       }
     } else {
-      // Multiclass softmax
       for (int i = 0; i < N; ++i) {
-        double max_val = static_cast<double>(ws.Out(i, 0));
+        double max_val = static_cast<double>(Out(i, 0));
         for (int c = 1; c < out_dim; ++c) {
-          double v = static_cast<double>(ws.Out(i, c));
+          double v = static_cast<double>(Out(i, c));
           if (v > max_val) max_val = v;
         }
         double sum_exp = 0.0;
         for (int c = 0; c < out_dim; ++c) {
-          double ep = std::exp(static_cast<double>(ws.Out(i, c)) - max_val);
+          double ep = std::exp(static_cast<double>(Out(i, c)) - max_val);
           out_preds(i, c) = ep;
           sum_exp += ep;
         }
@@ -621,6 +585,21 @@ public:
     }
   }
 
+  // Evaluate forward prediction in-place into workspace buffers and out_preds without dynamic heap allocation
+  template <typename WorkspaceType>
+  void forward_predict_inplace(
+      const Eigen::MatrixXf& E_in,
+      int N,
+      const std::string& task_name,
+      int out_dim,
+      double ym_val,
+      double ys_val,
+      WorkspaceType& ws,
+      Eigen::MatrixXd& out_preds) const {
+    forward_mlp(E_in, N, ws.H0, ws.A1, ws.H1, ws.A2, ws.H2, ws.A3, ws.H3, ws.Out);
+    logits_to_preds(ws.Out, N, task_name, out_dim, ym_val, ys_val, out_preds);
+  }
+
   template <typename WorkspaceType>
   void forward_predict_inplace(
       const Eigen::MatrixXf& E_in,
@@ -633,61 +612,16 @@ public:
   // Standardized prediction helper (zero-copy when input is already standardized FP32)
   Eigen::MatrixXd predict_standardized(const Eigen::Ref<const Eigen::MatrixXf>& X_norm) const {
     int B = static_cast<int>(X_norm.rows());
+    if (B <= 0) return Eigen::MatrixXd(0, output_dim);
     Eigen::MatrixXf E = embedder.forward_nocache(X_norm);
-    Eigen::MatrixXf H0, A1, H1, A2, H2, A3, H3, Out;
-    H0.resize(B, E.cols());
-    A1.resize(B, hidden_dim);
-    H1.resize(B, hidden_dim);
-    A2.resize(B, hidden_dim);
-    H2.resize(B, hidden_dim);
-    A3.resize(B, hidden_dim);
-    H3.resize(B, hidden_dim);
-    Out.resize(B, output_dim);
+    Eigen::MatrixXf H0(B, E.cols()), A1(B, hidden_dim), H1(B, hidden_dim);
+    Eigen::MatrixXf A2(B, hidden_dim), H2(B, hidden_dim), A3(B, hidden_dim), H3(B, hidden_dim);
+    Eigen::MatrixXf Out(B, output_dim);
     forward_mlp(E, B, H0, A1, H1, A2, H2, A3, H3, Out);
 
-    if (task == "regression") {
-      double ys = (std::isfinite(y_std) && y_std > 1e-8) ? y_std : 1.0;
-      double ym = std::isfinite(y_mean) ? y_mean : 0.0;
-      Eigen::MatrixXd result(B, 1);
-      for (int i = 0; i < B; ++i) {
-        double z = std::clamp(static_cast<double>(Out(i, 0)), -50.0, 50.0);
-        result(i, 0) = z * ys + ym;
-      }
-      return result;
-    } else if (task == "classification") {
-      Eigen::MatrixXd result(B, 1);
-      for (int i = 0; i < B; ++i) {
-        double z = std::clamp(static_cast<double>(Out(i, 0)), -30.0, 30.0);
-        result(i, 0) = 1.0 / (1.0 + std::exp(-z));
-      }
-      return result;
-    } else {
-      Eigen::MatrixXd probs(B, output_dim);
-      for (int i = 0; i < B; ++i) {
-        double max_val = static_cast<double>(Out(i, 0));
-        for (int c = 1; c < output_dim; ++c) {
-          double v = static_cast<double>(Out(i, c));
-          if (v > max_val) max_val = v;
-        }
-        double sum_exp = 0.0;
-        for (int c = 0; c < output_dim; ++c) {
-          double ep = std::exp(static_cast<double>(Out(i, c)) - max_val);
-          probs(i, c) = ep;
-          sum_exp += ep;
-        }
-        if (sum_exp > 0.0) {
-          double inv_sum = 1.0 / sum_exp;
-          for (int c = 0; c < output_dim; ++c) {
-            probs(i, c) *= inv_sum;
-          }
-        } else {
-          for (int c = 0; c < output_dim; ++c) {
-            probs(i, c) = 0.0;
-          }
-        }
-      }
-      return probs;
-    }
+    Eigen::MatrixXd result(B, output_dim);
+    logits_to_preds(Out, B, task, output_dim, y_mean, y_std, result);
+    return result;
   }
 
   // Full prediction on test data
@@ -707,10 +641,12 @@ public:
   }
 
   // Compute feature importances via Mean Occlusion in PBLD Embedding Space using pre-allocated workspace
+  // and incremental delta-A1 updates across features.
   std::vector<double> compute_importances(
       const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& X_eval,
       const std::vector<double>& y_eval,
-      FeatureImportanceWorkspace& ws) const {
+      FeatureImportanceWorkspace& ws,
+      int threads = 1) const {
 
     int D = n_features;
     std::vector<double> imp(D, 1.0 / std::max(1, D));
@@ -721,79 +657,104 @@ public:
 
     int embed_dim = embedder.total_out_dim();
     int d_proj = embedder.d_proj;
+    int k_freq = embedder.k_freq;
+    int block_width = 1 + d_proj;
+
+    int omp_nt = evofe::clamp_omp_threads(threads);
+    int n_t_imp = (omp_nt > 1 && D >= 2 && N_eval >= 64) ? std::min(omp_nt, D) : 1;
+    int need_z_bufs = 1;
+#ifdef _OPENMP
+    need_z_bufs = std::max(1, omp_get_max_threads());
+#endif
+    int need_tls = std::max(need_z_bufs, n_t_imp);
 
     if (ws.E_base.rows() < N_eval || ws.E_base.cols() < embed_dim ||
-        ws.E_zero.rows() < D || ws.E_zero.cols() < (1 + d_proj) ||
-        ws.base_preds.rows() < N_eval || ws.base_preds.cols() < output_dim) {
-      ws.allocate(N_eval, D, output_dim, hidden_dim, embed_dim, d_proj, embedder.k_freq, 1);
+        ws.A1_base.rows() < N_eval || ws.A1_base.cols() < hidden_dim ||
+        ws.E_zero.rows() < block_width || ws.E_zero.cols() < D ||
+        ws.base_preds.rows() < N_eval || ws.base_preds.cols() < output_dim ||
+        static_cast<int>(ws.thread_Z_buf.size()) < need_z_bufs ||
+        static_cast<int>(ws.imp_tls.size()) < need_tls) {
+      ws.allocate(N_eval, D, output_dim, hidden_dim, embed_dim, d_proj, k_freq, need_tls);
     }
 
-    auto compute_loss = [&](const Eigen::MatrixXd& preds) -> double {
-      if (task == "regression") {
-        double sum_sq = 0.0;
-        for (int i = 0; i < N_eval; ++i) {
-          double diff = preds(i, 0) - y_eval[i];
-          sum_sq += diff * diff;
-        }
-        return sum_sq / N_eval;
-      } else if (task == "classification") {
-        double ll = 0.0;
-        for (int i = 0; i < N_eval; ++i) {
-          double p = std::clamp(preds(i, 0), 1e-15, 1.0 - 1e-15);
-          double y = (y_eval[i] > 0.0) ? 1.0 : 0.0;
-          ll -= (y * std::log(p) + (1.0 - y) * std::log(1.0 - p));
-        }
-        return ll / N_eval;
-      } else {
-        double ll = 0.0;
-        for (int i = 0; i < N_eval; ++i) {
-          int c = static_cast<int>(y_eval[i]);
-          double p = 1e-15;
-          if (c >= 0 && c < output_dim) {
-            p = std::clamp(preds(i, c), 1e-15, 1.0);
-          }
-          ll -= std::log(p);
-        }
-        return ll / N_eval;
-      }
-    };
-
-    // 1. Precompute base embedding into ws.E_base
+    // 1. Precompute base embedding -> H0 -> A1_base and baseline predictions
     embedder.forward_nocache(X_eval, ws.E_base, ws.thread_Z_buf);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (embed_dim >= 4 && static_cast<size_t>(N_eval) * static_cast<size_t>(embed_dim) >= 32768u)
+#endif
+    for (int c = 0; c < embed_dim; ++c) {
+      float sc = front_scale.val(0, c);
+      const float* e_col = ws.E_base.col(c).data();
+      float* h0_col = ws.H0.col(c).data();
+      for (int r = 0; r < N_eval; ++r) {
+        h0_col[r] = e_col[r] * sc;
+      }
+    }
+    float inv_sqrt_w1 = 1.0f / std::sqrt(static_cast<float>(std::max(1, embed_dim)));
+    gemm_f32(false, false, N_eval, hidden_dim, embed_dim, ws.H0, W1.val, ws.A1_base, inv_sqrt_w1);
+    auto& buf0 = ws.imp_tls[0];
+    forward_from_a1(ws.A1_base, N_eval, buf0.H1, buf0.A2, buf0.H2, buf0.A3, buf0.H3, buf0.Out);
+    logits_to_preds(buf0.Out, N_eval, task, output_dim, y_mean, y_std, ws.base_preds);
+    double base_loss = evofe::nn::compute_occlusion_loss(ws.base_preds, y_eval.data(), N_eval, output_dim, task);
 
-    // Evaluate baseline predictions directly into ws.base_preds
-    forward_predict_inplace(ws.E_base, N_eval, ws, ws.base_preds);
-    double base_loss = compute_loss(ws.base_preds);
-
-    // 2. Precompute zero-feature embedding for all features into contiguous ws.E_zero
+    // 2. Precompute zero-feature embedding for all features into contiguous ws.E_zero ((1 + d_proj) x D)
+    std::vector<float> cos_b(std::max(1, k_freq));
     for (int j = 0; j < D; ++j) {
-      ws.E_zero(j, 0) = 0.0f;
-      ws.E_zero.row(j).tail(d_proj).noalias() =
-          embedder.b_phase.val.row(j).array().cos().matrix() * embedder.W_proj[j].val;
-      ws.E_zero.row(j).tail(d_proj) += embedder.beta_proj.val.row(j);
+      ws.E_zero(0, j) = 0.0f;
+      evofe::nn::vcos_f32(k_freq, embedder.b_phase.val.col(j).data(), cos_b.data());
+      for (int c = 0; c < d_proj; ++c) {
+        float dot = 0.0f;
+        const float* w_col = embedder.W_proj[j].val.col(c).data();
+        for (int k = 0; k < k_freq; ++k) {
+          dot += cos_b[k] * w_col[k];
+        }
+        ws.E_zero(1 + c, j) = dot + embedder.beta_proj.val(c, j);
+      }
     }
 
-    // 3. Occlusion in embedding space: copy E_base once into E_occ
-    ws.E_occ.topRows(N_eval) = ws.E_base.topRows(N_eval);
+    // 3. Incremental delta-A1 occlusion across features (parallelized across features)
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_t_imp) if (n_t_imp > 1)
+#endif
+    {
+#if defined(_OPENMP)
+      int tid = omp_get_thread_num();
+#else
+      int tid = 0;
+#endif
+      auto& buf = ws.imp_tls[tid];
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+      for (int j = 0; j < D; ++j) {
+        int out_col_start = j * block_width;
+        for (int u = 0; u < block_width; ++u) {
+          float hz_u = ws.E_zero(u, j) * front_scale.val(0, out_col_start + u);
+          const float* h0_col = ws.H0.col(out_col_start + u).data();
+          float* d_col = buf.Delta_H0.col(u).data();
+          for (int i = 0; i < N_eval; ++i) {
+            d_col[i] = hz_u - h0_col[i];
+          }
+        }
 
-    int block_width = 1 + d_proj;
-    for (int j = 0; j < D; ++j) {
-      int out_col_start = j * block_width;
+        if (buf.A1.rows() == N_eval && ws.A1_base.rows() == N_eval) {
+          std::memcpy(buf.A1.data(), ws.A1_base.data(),
+                      static_cast<size_t>(N_eval) * static_cast<size_t>(hidden_dim) * sizeof(float));
+        } else {
+          buf.A1.topRows(N_eval).noalias() = ws.A1_base.topRows(N_eval);
+        }
+        gemm_f32_raw(false, false, N_eval, hidden_dim, block_width,
+                     buf.Delta_H0.data(), static_cast<int>(buf.Delta_H0.outerStride()),
+                     W1.val.data() + out_col_start, static_cast<int>(W1.val.outerStride()),
+                     buf.A1.data(), static_cast<int>(buf.A1.outerStride()),
+                     inv_sqrt_w1, 1.0f);
 
-      // In-place row broadcasting of zero-feature embedding
-      ws.E_occ.block(0, out_col_start, N_eval, block_width).rowwise() = ws.E_zero.row(j);
-
-      // Evaluate occluded predictions in-place into ws.preds
-      forward_predict_inplace(ws.E_occ, N_eval, ws, ws.preds);
-      double loss_occ = compute_loss(ws.preds);
-      double pred_shift = (ws.preds.topRows(N_eval) - ws.base_preds.topRows(N_eval)).cwiseAbs().mean();
-
-      // ZERO-ALLOCATION RESTORE: Restore feature j's slice directly from ws.E_base!
-      ws.E_occ.block(0, out_col_start, N_eval, block_width) =
-          ws.E_base.block(0, out_col_start, N_eval, block_width);
-
-      double delta_loss = std::max(0.0, loss_occ - base_loss) + 0.1 * pred_shift;
-      imp[j] = delta_loss;
+        forward_from_a1(buf.A1, N_eval, buf.H1, buf.A2, buf.H2, buf.A3, buf.H3, buf.Out);
+        logits_to_preds(buf.Out, N_eval, task, output_dim, y_mean, y_std, buf.preds);
+        double loss_occ = evofe::nn::compute_occlusion_loss(buf.preds, y_eval.data(), N_eval, output_dim, task);
+        double pred_shift = (buf.preds.topRows(N_eval) - ws.base_preds.topRows(N_eval)).cwiseAbs().mean();
+        imp[j] = std::max(0.0, loss_occ - base_loss) + 0.1 * pred_shift;
+      }
     }
 
     // 4. Normalize importances to sum to 1.0
@@ -812,7 +773,7 @@ public:
       const Eigen::Ref<const Eigen::MatrixXf, 0, Eigen::OuterStride<>>& X_eval,
       const std::vector<double>& y_eval) const {
     FeatureImportanceWorkspace ws;
-    return compute_importances(X_eval, y_eval, ws);
+    return compute_importances(X_eval, y_eval, ws, 1);
   }
 
   // Fallback overload if called without arguments
@@ -821,16 +782,12 @@ public:
   }
 
   struct StateSnapshot {
-    Eigen::VectorXf scale;
     Eigen::MatrixXf W1;
     Eigen::VectorXf b1;
-    Eigen::VectorXf act1_param;
     Eigen::MatrixXf W2;
     Eigen::VectorXf b2;
-    Eigen::VectorXf act2_param;
     Eigen::MatrixXf W3;
     Eigen::VectorXf b3;
-    Eigen::VectorXf act3_param;
     Eigen::MatrixXf W4;
     Eigen::VectorXf b4;
     // Embedder weights and normalization parameters
@@ -851,9 +808,6 @@ public:
       }
       embedder_beta_proj = m.embedder.beta_proj.val;
       front_scale = m.front_scale.val;
-      if (m.front_scale.val.rows() > 0) {
-        scale = m.front_scale.val.row(0);
-      }
       W1 = m.W1.val;
       if (m.b1.val.rows() > 0) b1 = m.b1.val.row(0);
       W2 = m.W2.val;

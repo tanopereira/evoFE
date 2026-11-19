@@ -527,10 +527,7 @@ List rcpp_tabm_train(NumericMatrix x_train,
   int total_steps = std::max(1, actual_epochs * n_batches);
   int max_epochs = (stop_epoch > 0 && stop_epoch < actual_epochs) ? stop_epoch : actual_epochs;
 
-  int max_omp_threads = 1;
-#if defined(_OPENMP)
-  max_omp_threads = std::max(1, omp_get_max_threads());
-#endif
+  int max_omp_threads = evofe::active_omp_threads();
   int max_bins = model.max_ple_bins();
 
   TabMWorkspace ws;

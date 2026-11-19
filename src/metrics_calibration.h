@@ -69,10 +69,7 @@ inline double compute_ts_refinement_binary_impl(
   if (out_beta) *out_beta = 1.0;
   if (n <= 0) return 0.0;
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = evofe::clamp_omp_threads(threads);
 
   // Outer Calculation 1: Count class frequencies
   int N1 = 0;
@@ -94,7 +91,7 @@ inline double compute_ts_refinement_binary_impl(
   double sum_wz = 0.0;
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:sum_wz) schedule(static) if (n >= 4096)
+#pragma omp parallel for num_threads(n_threads) reduction(+:sum_wz) schedule(static) if (n_threads > 1 && n >= 32768)
 #endif
   for (int i = 0; i < n; ++i) {
     double val;
@@ -123,7 +120,7 @@ inline double compute_ts_refinement_binary_impl(
     double hess_sum = 0.0;
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:grad_sum, hess_sum) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) reduction(+:grad_sum, hess_sum) schedule(static) if (n_threads > 1 && n >= 32768)
 #endif
     for (int i = 0; i < n; ++i) {
       float zi = z[i];
@@ -147,7 +144,7 @@ inline double compute_ts_refinement_binary_impl(
   double unsmoothed_loss = 0.0;
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:unsmoothed_loss) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) reduction(+:unsmoothed_loss) schedule(static) if (n_threads > 1 && n >= 32768)
 #endif
   for (int i = 0; i < n; ++i) {
     double p_T = 1.0 / (1.0 + std::exp(-static_cast<double>(z[i]) * inv_best_temp));
@@ -179,17 +176,17 @@ inline double compute_ts_refinement_multiclass_impl(
   if (out_beta) *out_beta = 1.0;
   if (n <= 0 || c <= 0) return 0.0;
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = evofe::clamp_omp_threads(threads);
 
   // Outer Calculation 1: Count class frequencies
   std::vector<int> N_vec(c, 0);
   for (int i = 0; i < n; ++i) {
-    int y = static_cast<int>(y_true_0_ptr[i]);
-    if (y >= 0 && y < c) {
-      N_vec[y]++;
+    double yv = static_cast<double>(y_true_0_ptr[i]);
+    if (std::isfinite(yv)) {
+      int y = static_cast<int>(yv);
+      if (y >= 0 && y < c) {
+        N_vec[y]++;
+      }
     }
   }
 
@@ -217,36 +214,47 @@ inline double compute_ts_refinement_multiclass_impl(
   // ez2_bar - ez_bar^2 never suffers shift cancellation on near-uniform probabilities.
   std::vector<float> Z(static_cast<size_t>(n) * c);
   double sum_sz = 0.0;
+  const size_t total_nc = static_cast<size_t>(n) * static_cast<size_t>(c);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:sum_sz) schedule(static) if (n >= 1024)
+#pragma omp parallel num_threads(n_threads) reduction(+:sum_sz) if (n_threads > 1 && total_nc >= 32768u)
 #endif
-  for (int i = 0; i < n; ++i) {
-    float* __restrict__ z_row = &Z[static_cast<size_t>(i) * c];
-    int k = static_cast<int>(y_true_0_ptr[i]);
-    if (k < 0) k = 0;
-    if (k >= c) k = c - 1;
-    const double* __restrict__ s_row = &S[k * c];
-
-    double row_max = -35.0;
-    for (int j = 0; j < c; ++j) {
-      double raw = y_pred_colmajor_ptr[static_cast<size_t>(j) * n + i];
-      double val = is_logits ? raw : std::log(std::clamp(raw, 1e-15, 1.0 - 1e-15));
-      if (std::isnan(val) || !std::isfinite(val)) val = 0.0;
-      val = std::clamp(val, -35.0, 35.0);
-      if (j == 0 || val > row_max) row_max = val;
+  {
+    double row_buf_s[64];
+    std::vector<double> row_buf_v;
+    double* __restrict__ row_buf = row_buf_s;
+    if (c > 64) {
+      row_buf_v.resize(c);
+      row_buf = row_buf_v.data();
     }
 
-    double dot = 0.0;
-    for (int j = 0; j < c; ++j) {
-      double raw = y_pred_colmajor_ptr[static_cast<size_t>(j) * n + i];
-      double val = is_logits ? raw : std::log(std::clamp(raw, 1e-15, 1.0 - 1e-15));
-      if (std::isnan(val) || !std::isfinite(val)) val = 0.0;
-      double z_centered = std::clamp(val, -35.0, 35.0) - row_max;
-      z_row[j] = static_cast<float>(z_centered);
-      dot += s_row[j] * z_centered;
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+    for (int i = 0; i < n; ++i) {
+      float* __restrict__ z_row = &Z[static_cast<size_t>(i) * c];
+      double yv = static_cast<double>(y_true_0_ptr[i]);
+      int k = std::isfinite(yv) ? std::clamp(static_cast<int>(yv), 0, c - 1) : 0;
+      const double* __restrict__ s_row = &S[k * c];
+
+      double row_max = -35.0;
+      for (int j = 0; j < c; ++j) {
+        double raw = y_pred_colmajor_ptr[static_cast<size_t>(j) * n + i];
+        double val = is_logits ? raw : std::log(std::clamp(raw, 1e-15, 1.0 - 1e-15));
+        if (std::isnan(val) || !std::isfinite(val)) val = 0.0;
+        val = std::clamp(val, -35.0, 35.0);
+        row_buf[j] = val;
+        if (j == 0 || val > row_max) row_max = val;
+      }
+
+      double dot = 0.0;
+      for (int j = 0; j < c; ++j) {
+        double z_centered = row_buf[j] - row_max;
+        z_row[j] = static_cast<float>(z_centered);
+        dot += s_row[j] * z_centered;
+      }
+      sum_sz += dot;
     }
-    sum_sz += dot;
   }
 
   const double inv_n = 1.0 / static_cast<double>(n);
@@ -262,7 +270,7 @@ inline double compute_ts_refinement_multiclass_impl(
     double hess_sum = 0.0;
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:grad_sum, hess_sum) schedule(static) if (n >= 1024)
+#pragma omp parallel for num_threads(n_threads) reduction(+:grad_sum, hess_sum) schedule(static) if (n_threads > 1 && total_nc >= 32768u)
 #endif
     for (int i = 0; i < n; ++i) {
       const float* __restrict__ z_row = &Z[static_cast<size_t>(i) * c];
@@ -295,13 +303,12 @@ inline double compute_ts_refinement_multiclass_impl(
   double unsmoothed_loss = 0.0;
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:unsmoothed_loss) schedule(static) if (n >= 1024)
+#pragma omp parallel for num_threads(n_threads) reduction(+:unsmoothed_loss) schedule(static) if (n_threads > 1 && total_nc >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     const float* __restrict__ z_row = &Z[static_cast<size_t>(i) * c];
-    int k = static_cast<int>(y_true_0_ptr[i]);
-    if (k < 0) k = 0;
-    if (k >= c) k = c - 1;
+    double yv = static_cast<double>(y_true_0_ptr[i]);
+    int k = std::isfinite(yv) ? std::clamp(static_cast<int>(yv), 0, c - 1) : 0;
 
     double sum_exp = 0.0;
     for (int j = 0; j < c; ++j) {
@@ -363,10 +370,10 @@ inline double compute_calibrated_rmse_impl(
     }
   }
 
-  double sd_true = std::sqrt(var_yt / (count - 1));
+  double sd_true = std::sqrt(var_yt / static_cast<double>(count));
   if (sd_true < 1e-9 || !std::isfinite(sd_true)) return 0.0;
 
-  double sd_pred = std::sqrt(var_yp / (count - 1));
+  double sd_pred = std::sqrt(var_yp / static_cast<double>(count));
   if (sd_pred < 1e-9 || !std::isfinite(sd_pred)) {
     // Constant prediction: sqrt(mean((y_true - mean(y_pred))^2))
     double sum_sq = 0.0;
@@ -396,16 +403,28 @@ inline double compute_calibrated_rmse_impl(
   }
 
   double r = cov / denom;
-  double r2 = std::clamp(r * r, 0.0, 1.0);
   double b = cov / var_yp;
-  if (std::isfinite(b) && b > 0.0) {
+  if (std::isfinite(b) && b > 0.0 && std::isfinite(mean_yt - b * mean_yp)) {
     if (out_b) *out_b = b;
     if (out_a) *out_a = mean_yt - b * mean_yp;
-  } else if (std::isfinite(mean_yt - mean_yp)) {
+    double r2 = std::clamp(r * r, 0.0, 1.0);
+    return sd_true * std::sqrt(1.0 - r2);
+  }
+  if (std::isfinite(mean_yt - mean_yp)) {
     if (out_b) *out_b = 1.0;
     if (out_a) *out_a = mean_yt - mean_yp;
+    return std::sqrt(std::max(0.0, (var_yt + var_yp - 2.0 * cov) / static_cast<double>(count)));
   }
-  return sd_true * std::sqrt(1.0 - r2);
+  double sum_sq = 0.0;
+  for (int i = 0; i < n; ++i) {
+    double yt = y_true_ptr[i];
+    double yp = y_pred_ptr[i];
+    if (std::isfinite(yt) && std::isfinite(yp)) {
+      double d = yt - yp;
+      sum_sq += d * d;
+    }
+  }
+  return std::sqrt(sum_sq / static_cast<double>(count));
 }
 
 // Calibrated MAE: MAE after optimal L1 linear calibration a + b * y_pred
@@ -498,9 +517,8 @@ inline double compute_calibrated_mae_impl(
     return sum_ae / valid_n;
   };
 
-  double span = 4.0 * std::max(1.0, std::abs(b_ols));
-  double b_low = b_ols - span;
-  double b_high = b_ols + span;
+  double b_low = 0.0;
+  double b_high = std::max(0.0, b_ols) + 4.0 * std::max(1.0, std::abs(b_ols));
 
   double best_b = brent_minimize(eval_b, b_low, b_high, 1e-5);
   double min_mae = eval_b(best_b);
@@ -516,9 +534,10 @@ inline double compute_calibrated_mae_impl(
   if (min_mae < raw_mae && std::isfinite(best_b) && best_b > 0.0 && std::isfinite(best_a)) {
     if (out_a) *out_a = best_a;
     if (out_b) *out_b = best_b;
+    return min_mae;
   }
 
-  return std::min(min_mae, raw_mae);
+  return raw_mae;
 }
 
 } // namespace evofe

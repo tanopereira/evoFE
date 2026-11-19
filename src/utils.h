@@ -3,8 +3,26 @@
 
 #include <cmath>
 #include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace evofe {
+
+// Active OpenMP max thread count (1 when OpenMP is disabled)
+inline int active_omp_threads() {
+#if defined(_OPENMP)
+  return std::max(1, omp_get_max_threads());
+#else
+  return 1;
+#endif
+}
+
+// Clamp requested OpenMP thread count to [1, omp_get_max_threads()]
+inline int clamp_omp_threads(int threads) {
+  int n_threads = (threads > 0) ? threads : 1;
+  return std::min(n_threads, active_omp_threads());
+}
 
 // 1D Brent minimization on interval [a, b]
 template <typename Func>

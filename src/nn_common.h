@@ -7,6 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
+#include "utils.h"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -28,6 +31,8 @@
 
 namespace evofe {
 namespace nn {
+
+using evofe::clamp_omp_threads;
 
 // Fast SIMD-vectorizable IEEE-754 + 5th-degree minimax polynomial expf (relative error < 2e-7, NaN-safe)
 static inline float fast_expf(float x) noexcept {
@@ -135,6 +140,85 @@ inline void syrk_lower_f32(bool trans, int N, int K,
 #endif
 }
 
+// Symmetric rank-k update into lower triangle of ColMajor FP64 N x N matrix C:
+// C := alpha * op(A) * op(A)^T + beta * C, where op(A) is N x K.
+inline void syrk_lower_f64(bool trans, int N, int K,
+                           const double* A, int lda,
+                           double* C, int ldc,
+                           double alpha = 1.0, double beta = 0.0) {
+  if (N <= 0 || K <= 0) return;
+#if defined(__APPLE__)
+  cblas_dsyrk(CblasColMajor, CblasLower,
+              trans ? CblasTrans : CblasNoTrans,
+              N, K, alpha, A, lda, beta, C, ldc);
+#else
+  using ConstMatMap = Eigen::Map<const Eigen::MatrixXd, 0, Eigen::OuterStride<>>;
+  using MatMap = Eigen::Map<Eigen::MatrixXd, 0, Eigen::OuterStride<>>;
+  ConstMatMap A_map(A, trans ? K : N, trans ? N : K, Eigen::OuterStride<>(lda));
+  MatMap C_map(C, N, N, Eigen::OuterStride<>(ldc));
+  if (beta == 0.0) {
+    C_map.triangularView<Eigen::Lower>().setZero();
+  } else if (beta != 1.0) {
+    C_map.triangularView<Eigen::Lower>() *= beta;
+  }
+  if (trans) {
+    C_map.selfadjointView<Eigen::Lower>().rankUpdate(A_map.transpose(), alpha);
+  } else {
+    C_map.selfadjointView<Eigen::Lower>().rankUpdate(A_map, alpha);
+  }
+#endif
+}
+
+// Raw-pointer ColMajor FP64 GEMM wrapper: dispatches to Apple Accelerate cblas_dgemm$NEWLAPACK
+// on macOS, with Eigen fallback elsewhere.
+inline void gemm_f64_raw(bool transA, bool transB, int M, int N, int K,
+                         const double* A, int lda,
+                         const double* B, int ldb,
+                         double* C, int ldc,
+                         double alpha = 1.0, double beta = 0.0) {
+  if (M <= 0 || N <= 0 || K <= 0) return;
+#if defined(__APPLE__)
+  cblas_dgemm(CblasColMajor,
+              transA ? CblasTrans : CblasNoTrans,
+              transB ? CblasTrans : CblasNoTrans,
+              M, N, K, alpha,
+              A, lda,
+              B, ldb,
+              beta,
+              C, ldc);
+#else
+  using ConstMatMap = Eigen::Map<const Eigen::MatrixXd, 0, Eigen::OuterStride<>>;
+  using MatMap = Eigen::Map<Eigen::MatrixXd, 0, Eigen::OuterStride<>>;
+  ConstMatMap A_map(A, transA ? K : M, transA ? M : K, Eigen::OuterStride<>(lda));
+  ConstMatMap B_map(B, transB ? N : K, transB ? K : N, Eigen::OuterStride<>(ldb));
+  MatMap C_map(C, M, N, Eigen::OuterStride<>(ldc));
+  if (beta == 0.0) {
+    if (!transA && !transB) {
+      C_map.noalias() = (A_map * B_map) * alpha;
+    } else if (!transA && transB) {
+      C_map.noalias() = (A_map * B_map.transpose()) * alpha;
+    } else if (transA && !transB) {
+      C_map.noalias() = (A_map.transpose() * B_map) * alpha;
+    } else {
+      C_map.noalias() = (A_map.transpose() * B_map.transpose()) * alpha;
+    }
+  } else {
+    if (beta != 1.0) {
+      C_map *= beta;
+    }
+    if (!transA && !transB) {
+      C_map.noalias() += (A_map * B_map) * alpha;
+    } else if (!transA && transB) {
+      C_map.noalias() += (A_map * B_map.transpose()) * alpha;
+    } else if (transA && !transB) {
+      C_map.noalias() += (A_map.transpose() * B_map) * alpha;
+    } else {
+      C_map.noalias() += (A_map.transpose() * B_map.transpose()) * alpha;
+    }
+  }
+#endif
+}
+
 // Vectorized FP32 math wrappers (Apple Accelerate vForce on macOS, scalar fallback elsewhere)
 inline void vcos_f32(int n, const float* in, float* out) noexcept {
   if (n <= 0) return;
@@ -172,9 +256,7 @@ inline void vexp_f32(int n, const float* in, float* out) noexcept {
 // Supported FP32 neural network activations
 enum class ActType : int {
   SELU = 0,
-  Mish = 1,
-  ReLU = 2,
-  SiLU = 3
+  Mish = 1
 };
 
 namespace detail {
@@ -187,19 +269,13 @@ template <ActType Act>
 static inline float eval_act_scalar(float z) noexcept {
   if constexpr (Act == ActType::SELU) {
     return (z > 0.0f) ? (SELU_LAMBDA * z) : (SELU_LAMBDA_ALPHA * (fast_expf(z) - 1.0f));
-  } else if constexpr (Act == ActType::Mish) {
+  } else {
     if (z > 20.0f) return z;
     if (z < -20.0f) return z * fast_expf(z);
     float ez = fast_expf(z);
     float w = 1.0f + ez;
     float tsp = 1.0f - 2.0f / (w * w + 1.0f);
     return z * tsp;
-  } else if constexpr (Act == ActType::ReLU) {
-    return (z > 0.0f) ? z : 0.0f;
-  } else {
-    if (z > 20.0f) return z;
-    if (z < -20.0f) return z * fast_expf(z);
-    return z / (1.0f + fast_expf(-z));
   }
 }
 
@@ -207,7 +283,7 @@ template <ActType Act>
 static inline float eval_act_grad_scalar(float a) noexcept {
   if constexpr (Act == ActType::SELU) {
     return (a > 0.0f) ? SELU_LAMBDA : (SELU_LAMBDA_ALPHA * fast_expf(a));
-  } else if constexpr (Act == ActType::Mish) {
+  } else {
     if (a > 20.0f) return 1.0f;
     if (a < -20.0f) return fast_expf(a) * (1.0f + a);
     float ea = fast_expf(a);
@@ -215,20 +291,13 @@ static inline float eval_act_grad_scalar(float a) noexcept {
     float tsp = 1.0f - 2.0f / (w * w + 1.0f);
     float sig = ea / w;
     return tsp + a * sig * (1.0f - tsp * tsp);
-  } else if constexpr (Act == ActType::ReLU) {
-    return (a > 0.0f) ? 1.0f : 0.0f;
-  } else {
-    if (a > 20.0f) return 1.0f;
-    if (a < -20.0f) return fast_expf(a) * (1.0f + a);
-    float sig = 1.0f / (1.0f + fast_expf(-a));
-    return sig * (1.0f + a * (1.0f - sig));
   }
 }
 
-template <ActType Act, bool HasBias>
-inline void apply_activation_impl(const Eigen::Ref<const Eigen::MatrixXf>& in,
-                                  const float* b_data,
-                                  Eigen::Ref<Eigen::MatrixXf> out) {
+template <ActType Act>
+inline void apply_activation_with_bias_impl(const Eigen::Ref<const Eigen::MatrixXf>& in,
+                                            const float* b_data,
+                                            Eigen::Ref<Eigen::MatrixXf> out) {
   int R = static_cast<int>(in.rows());
   int C = static_cast<int>(in.cols());
   int in_stride = static_cast<int>(in.outerStride());
@@ -236,45 +305,41 @@ inline void apply_activation_impl(const Eigen::Ref<const Eigen::MatrixXf>& in,
   const float* in_data = in.data();
   float* out_data = out.data();
   const size_t total = static_cast<size_t>(R) * static_cast<size_t>(C);
-  constexpr size_t omp_min_elems =
-      (Act == ActType::ReLU) ? 65536u :
-      ((Act == ActType::SELU) ? 32768u : 16384u);
-  constexpr int omp_min_cols =
-      (Act == ActType::ReLU || Act == ActType::SELU) ? 4 : 2;
+  constexpr size_t omp_min_elems = (Act == ActType::SELU) ? 32768u : 16384u;
+  constexpr int omp_min_cols = (Act == ActType::SELU) ? 4 : 2;
 
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (C >= omp_min_cols && total >= omp_min_elems)
 #endif
   for (int c = 0; c < C; ++c) {
-    float b = HasBias ? b_data[c] : 0.0f;
+    float b = b_data[c];
     const float* in_col = in_data + c * in_stride;
     float* out_col = out_data + c * out_stride;
     for (int r = 0; r < R; ++r) {
-      float z = HasBias ? (in_col[r] + b) : in_col[r];
-      out_col[r] = eval_act_scalar<Act>(z);
+      out_col[r] = eval_act_scalar<Act>(in_col[r] + b);
     }
   }
 }
 
-template <ActType Act, bool HasBias, bool AccumBias>
-inline void apply_activation_grad_impl(const Eigen::Ref<const Eigen::MatrixXf>& act_in,
-                                       const float* b_data,
-                                       Eigen::Ref<Eigen::MatrixXf> delta,
-                                       float* gb_data,
-                                       const Eigen::Ref<const Eigen::MatrixXf>* act_out) {
+template <ActType Act>
+inline void apply_activation_grad_accum_bias_impl(const Eigen::Ref<const Eigen::MatrixXf>& act_in,
+                                                  const float* b_data,
+                                                  Eigen::Ref<Eigen::MatrixXf> delta,
+                                                  float* gb_data,
+                                                  const Eigen::Ref<const Eigen::MatrixXf>* act_out) {
   int R = static_cast<int>(delta.rows());
   int C = static_cast<int>(delta.cols());
   int d_stride = static_cast<int>(delta.outerStride());
   float* d_data = delta.data();
   const size_t total = static_cast<size_t>(R) * static_cast<size_t>(C);
 
-  // SELU & ReLU derivatives depend only on forward output H, avoiding expf or pre-activation reads.
-  if constexpr (Act == ActType::SELU || Act == ActType::ReLU) {
+  // SELU derivatives depend only on forward output H, avoiding expf or pre-activation reads.
+  if constexpr (Act == ActType::SELU) {
     if (act_out != nullptr) {
       int h_stride = static_cast<int>(act_out->outerStride());
       const float* h_data = act_out->data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (C >= 4 && total >= (Act == ActType::ReLU ? 65536u : 32768u))
+#pragma omp parallel for schedule(static) if (C >= 4 && total >= 32768u)
 #endif
       for (int c = 0; c < C; ++c) {
         const float* h_col = h_data + c * h_stride;
@@ -282,21 +347,12 @@ inline void apply_activation_grad_impl(const Eigen::Ref<const Eigen::MatrixXf>& 
         float sum = 0.0f;
         for (int r = 0; r < R; ++r) {
           float h = h_col[r];
-          float factor;
-          if constexpr (Act == ActType::SELU) {
-            factor = (h > 0.0f) ? SELU_LAMBDA : (h + SELU_LAMBDA_ALPHA);
-          } else {
-            factor = (h > 0.0f) ? 1.0f : 0.0f;
-          }
+          float factor = (h > 0.0f) ? SELU_LAMBDA : (h + SELU_LAMBDA_ALPHA);
           float d = d_col[r] * factor;
           d_col[r] = d;
-          if constexpr (AccumBias) {
-            sum += d;
-          }
+          sum += d;
         }
-        if constexpr (AccumBias) {
-          gb_data[c] = sum;
-        }
+        gb_data[c] = sum;
       }
       return;
     }
@@ -308,21 +364,17 @@ inline void apply_activation_grad_impl(const Eigen::Ref<const Eigen::MatrixXf>& 
 #pragma omp parallel for schedule(static) if (C >= 2 && total >= 16384u)
 #endif
   for (int c = 0; c < C; ++c) {
-    float b = HasBias ? b_data[c] : 0.0f;
+    float b = b_data[c];
     const float* a_col = a_data + c * a_stride;
     float* d_col = d_data + c * d_stride;
     float sum = 0.0f;
     for (int r = 0; r < R; ++r) {
-      float a = HasBias ? (a_col[r] + b) : a_col[r];
+      float a = a_col[r] + b;
       float d = d_col[r] * eval_act_grad_scalar<Act>(a);
       d_col[r] = d;
-      if constexpr (AccumBias) {
-        sum += d;
-      }
+      sum += d;
     }
-    if constexpr (AccumBias) {
-      gb_data[c] = sum;
-    }
+    gb_data[c] = sum;
   }
 }
 
@@ -356,39 +408,14 @@ inline void adamw_step_impl(float* __restrict__ val_ptr,
 
 } // namespace detail
 
-inline void apply_activation(const Eigen::Ref<const Eigen::MatrixXf>& in,
-                             Eigen::Ref<Eigen::MatrixXf> out,
-                             ActType act) {
-  switch (act) {
-    case ActType::SELU: detail::apply_activation_impl<ActType::SELU, false>(in, nullptr, out); break;
-    case ActType::Mish: detail::apply_activation_impl<ActType::Mish, false>(in, nullptr, out); break;
-    case ActType::ReLU: detail::apply_activation_impl<ActType::ReLU, false>(in, nullptr, out); break;
-    case ActType::SiLU: detail::apply_activation_impl<ActType::SiLU, false>(in, nullptr, out); break;
-  }
-}
-
-inline void apply_activation_grad_inplace(const Eigen::Ref<const Eigen::MatrixXf>& act_in,
-                                          Eigen::Ref<Eigen::MatrixXf> delta,
-                                          ActType act,
-                                          const Eigen::Ref<const Eigen::MatrixXf>* act_out = nullptr) {
-  switch (act) {
-    case ActType::SELU: detail::apply_activation_grad_impl<ActType::SELU, false, false>(act_in, nullptr, delta, nullptr, act_out); break;
-    case ActType::Mish: detail::apply_activation_grad_impl<ActType::Mish, false, false>(act_in, nullptr, delta, nullptr, act_out); break;
-    case ActType::ReLU: detail::apply_activation_grad_impl<ActType::ReLU, false, false>(act_in, nullptr, delta, nullptr, act_out); break;
-    case ActType::SiLU: detail::apply_activation_grad_impl<ActType::SiLU, false, false>(act_in, nullptr, delta, nullptr, act_out); break;
-  }
-}
-
 inline void apply_activation_with_bias(const Eigen::Ref<const Eigen::MatrixXf>& in,
                                        const Eigen::Ref<const Eigen::MatrixXf>& bias,
                                        Eigen::Ref<Eigen::MatrixXf> out,
                                        ActType act) {
   const float* b_data = bias.data();
   switch (act) {
-    case ActType::SELU: detail::apply_activation_impl<ActType::SELU, true>(in, b_data, out); break;
-    case ActType::Mish: detail::apply_activation_impl<ActType::Mish, true>(in, b_data, out); break;
-    case ActType::ReLU: detail::apply_activation_impl<ActType::ReLU, true>(in, b_data, out); break;
-    case ActType::SiLU: detail::apply_activation_impl<ActType::SiLU, true>(in, b_data, out); break;
+    case ActType::SELU: detail::apply_activation_with_bias_impl<ActType::SELU>(in, b_data, out); break;
+    case ActType::Mish: detail::apply_activation_with_bias_impl<ActType::Mish>(in, b_data, out); break;
   }
 }
 
@@ -401,10 +428,8 @@ inline void apply_activation_grad_and_accum_bias(const Eigen::Ref<const Eigen::M
   const float* b_data = bias.data();
   float* gb_data = grad_b.data();
   switch (act) {
-    case ActType::SELU: detail::apply_activation_grad_impl<ActType::SELU, true, true>(act_in, b_data, delta, gb_data, act_out); break;
-    case ActType::Mish: detail::apply_activation_grad_impl<ActType::Mish, true, true>(act_in, b_data, delta, gb_data, act_out); break;
-    case ActType::ReLU: detail::apply_activation_grad_impl<ActType::ReLU, true, true>(act_in, b_data, delta, gb_data, act_out); break;
-    case ActType::SiLU: detail::apply_activation_grad_impl<ActType::SiLU, true, true>(act_in, b_data, delta, gb_data, act_out); break;
+    case ActType::SELU: detail::apply_activation_grad_accum_bias_impl<ActType::SELU>(act_in, b_data, delta, gb_data, act_out); break;
+    case ActType::Mish: detail::apply_activation_grad_accum_bias_impl<ActType::Mish>(act_in, b_data, delta, gb_data, act_out); break;
   }
 }
 
@@ -415,10 +440,6 @@ inline double coslog_schedule(double t, int n_cycles = 4) {
   double scale = std::pow(2.0, n_cycles) - 1.0;
   double u = std::log2(1.0 + scale * t);
   return 0.5 * (1.0 - std::cos(2.0 * M_PI * u));
-}
-
-inline double coslog4_schedule(double t) {
-  return coslog_schedule(t, 4);
 }
 
 // Linear warmup + cosine decay schedule (for AdamW training in TabM)
@@ -490,45 +511,6 @@ struct AdamParam {
   }
 };
 
-// Column statistics container for standardized scaling (non-finite mapped to 0 before mean)
-struct ColumnStats {
-  double mean;
-  double inv_std;
-  double std_val;
-};
-
-// 2-Pass SIMD Reduction Kernel: Computes column mean and sample standard deviation
-// Pass 1: Vectorized sum with fused NaN/Inf replacement (0.0)
-// Pass 2: Vectorized sum of squared differences
-// Variance floor: If s < 1e-5 or !isfinite(s), s is floored to 1.0 and inv_s = 1.0
-// Strictly matching the behavior of rcpp_realmlp.cpp:353
-inline ColumnStats compute_column_stats(const double* __restrict__ col, int N) {
-  if (N <= 0) return { 0.0, 1.0, 1.0 };
-
-  double sum = 0.0;
-  for (int i = 0; i < N; ++i) {
-    double v = col[i];
-    sum += std::isfinite(v) ? v : 0.0;
-  }
-  double mean = sum / N;
-
-  double sum_sq = 0.0;
-  for (int i = 0; i < N; ++i) {
-    double v = col[i];
-    double clean_v = std::isfinite(v) ? v : 0.0;
-    double diff = clean_v - mean;
-    sum_sq += diff * diff;
-  }
-  double var = sum_sq / std::max(1, N - 1);
-  double s = std::sqrt(var);
-
-  if (s < 1e-5 || !std::isfinite(s)) {
-    s = 1.0;
-  }
-  double inv_s = 1.0 / s;
-  return { mean, inv_s, s };
-}
-
 // Column statistics for NA-mean-imputation: ignores non-finite values in mean,
 // then computes exact post-imputation sample SD (zero squared diff on imputed entries).
 struct FiniteColumnStats {
@@ -569,26 +551,8 @@ inline FiniteColumnStats compute_finite_column_stats(const double* __restrict__ 
   return { mean, sd, inv_s, n_fin };
 }
 
-// Single-Pass Fused Column Standardization:
-// Centers, multiplies by precomputed inv_std, and clamps in-place into output buffer
-inline void fuse_standardize_column(
-    const double* __restrict__ src,
-    double* __restrict__ dst,
-    int N,
-    double mean,
-    double inv_std,
-    double clamp_min = -30.0,
-    double clamp_max = 30.0) {
-  for (int i = 0; i < N; ++i) {
-    double v = src[i];
-    double clean_v = std::isfinite(v) ? v : 0.0;
-    double z = (clean_v - mean) * inv_std;
-    dst[i] = std::clamp(z, clamp_min, clamp_max);
-  }
-}
-
 // Single-Pass Fused Matrix Standardization into FP32 (float):
-// Computes standardization in FP64 for numerical accuracy against near-zero variance columns,
+// Imputes non-finite entries to column mean (z = 0.0f), standardizes in FP64,
 // clamps to [-30, 30], and stores directly as FP32 for AMX/SIMD acceleration.
 inline void fuse_standardize_matrix_f32(
     const double* __restrict__ src,
@@ -610,9 +574,9 @@ inline void fuse_standardize_matrix_f32(
 
     for (int i = 0; i < N; ++i) {
       double v = src_col[i];
-      double clean_v = std::isfinite(v) ? v : 0.0;
-      double z = (clean_v - m) * inv_s;
-      dst_col[i] = static_cast<float>(std::clamp(z, -30.0, 30.0));
+      dst_col[i] = std::isfinite(v)
+          ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+          : 0.0f;
     }
   }
 }
@@ -642,13 +606,50 @@ inline Eigen::MatrixXf fuse_standardize_matrix_f32(
       double inv_s = x_inv_std(j);
       for (int i = 0; i < B; ++i) {
         double v = X(i, j);
-        double clean_v = std::isfinite(v) ? v : 0.0;
-        double z = (clean_v - m) * inv_s;
-        X_norm(i, j) = static_cast<float>(std::clamp(z, -30.0, 30.0));
+        X_norm(i, j) = std::isfinite(v)
+            ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+            : 0.0f;
       }
     }
   }
   return X_norm;
+}
+
+// Shared loss evaluator for embedding/feature occlusion importance (RealMLP & TabM).
+inline double compute_occlusion_loss(const Eigen::MatrixXd& preds,
+                                     const double* y_eval,
+                                     int N_eval,
+                                     int output_dim,
+                                     const std::string& task) {
+  if (N_eval <= 0) return 0.0;
+  if (task == "regression") {
+    double ss = 0.0;
+    for (int i = 0; i < N_eval; ++i) {
+      double d = preds(i, 0) - y_eval[i];
+      ss += d * d;
+    }
+    return ss / static_cast<double>(N_eval);
+  }
+  if (task == "classification") {
+    double ll = 0.0;
+    for (int i = 0; i < N_eval; ++i) {
+      double p = std::clamp(preds(i, 0), 1e-15, 1.0 - 1e-15);
+      double y = (y_eval[i] > 0.0) ? 1.0 : 0.0;
+      ll -= (y * std::log(p) + (1.0 - y) * std::log(1.0 - p));
+    }
+    return ll / static_cast<double>(N_eval);
+  }
+  double ll = 0.0;
+  for (int i = 0; i < N_eval; ++i) {
+    double yv = y_eval[i];
+    int c = std::isfinite(yv) ? static_cast<int>(yv) : -1;
+    double p = 1e-15;
+    if (c >= 0 && c < output_dim) {
+      p = std::clamp(preds(i, c), 1e-15, 1.0);
+    }
+    ll -= std::log(p);
+  }
+  return ll / static_cast<double>(N_eval);
 }
 
 } // namespace nn

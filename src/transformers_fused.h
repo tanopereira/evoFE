@@ -13,6 +13,27 @@
 
 namespace evofe {
 
+// Two-pass division-free mean and sum-of-squared-deviations helper
+inline void compute_mean_and_m2(const double* y, int m, double& out_mean, double& out_m2) noexcept {
+  if (m <= 0) {
+    out_mean = 0.0;
+    out_m2 = 0.0;
+    return;
+  }
+  double sum = 0.0;
+  for (int i = 0; i < m; ++i) {
+    sum += y[i];
+  }
+  double mean = sum / static_cast<double>(m);
+  double m2 = 0.0;
+  for (int i = 0; i < m; ++i) {
+    double d = y[i] - mean;
+    m2 += d * d;
+  }
+  out_mean = mean;
+  out_m2 = m2;
+}
+
 // Row-wise minimum across k columns of length n
 inline void fused_row_min_impl(
     const std::vector<const double*>& ptrs,
@@ -21,13 +42,10 @@ inline void fused_row_min_impl(
     double* out_ptr,
     int threads = 1) {
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     double m = std::numeric_limits<double>::infinity();
@@ -51,13 +69,10 @@ inline void fused_row_max_impl(
     double* out_ptr,
     int threads = 1) {
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     double m = -std::numeric_limits<double>::infinity();
@@ -73,6 +88,45 @@ inline void fused_row_max_impl(
   }
 }
 
+// Row-wise sample standard deviation across k columns of length n (non-finite -> 0.0, matching row_sd)
+inline void fused_row_sd_impl(
+    const std::vector<const double*>& ptrs,
+    int k,
+    int n,
+    double* out_ptr,
+    int threads = 1) {
+
+  if (n <= 0) return;
+  if (k < 2) {
+    std::fill(out_ptr, out_ptr + n, 0.0);
+    return;
+  }
+
+  int n_threads = clamp_omp_threads(threads);
+  const double inv_k = 1.0 / static_cast<double>(k);
+  const double inv_km1 = 1.0 / static_cast<double>(k - 1);
+
+#if defined(_OPENMP)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
+#endif
+  for (int i = 0; i < n; ++i) {
+    double r0 = ptrs[0][i];
+    double ref = std::isfinite(r0) ? r0 : 0.0;
+    double s1 = 0.0;
+    double s2 = 0.0;
+    for (int j = 1; j < k; ++j) {
+      double v = ptrs[j][i];
+      double cv = std::isfinite(v) ? v : 0.0;
+      double d = cv - ref;
+      s1 += d;
+      s2 += d * d;
+    }
+    double var = (s2 - (s1 * s1) * inv_k) * inv_km1;
+    double sd = (var > 0.0 && std::isfinite(var)) ? std::sqrt(var) : 0.0;
+    out_ptr[i] = std::isfinite(sd) ? sd : 0.0;
+  }
+}
+
 // Geometric mean across k columns of length n: exp( (1/k) * sum(log(max(val, eps))) )
 inline void fused_geometric_mean_impl(
     const std::vector<const double*>& ptrs,
@@ -82,13 +136,10 @@ inline void fused_geometric_mean_impl(
     double* out_ptr,
     int threads = 1) {
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     double sum_log = 0.0;
@@ -114,13 +165,10 @@ inline void fused_harmonic_mean_impl(
     double* out_ptr,
     int threads = 1) {
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     double sum_recip = 0.0;
@@ -146,13 +194,10 @@ inline void fused_pythagorean_imbalance_impl(
     double* out_ptr,
     int threads = 1) {
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     double sum_arith = 0.0;
@@ -185,13 +230,10 @@ inline void fused_relative_rating_impl(
     double* out_ptr,
     int threads = 1) {
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
     double primary = ptrs[0][i];
@@ -274,24 +316,25 @@ inline void fit_yeo_johnson_impl(
   }
 
   const double mean_signed_log = sum_signed_log / static_cast<double>(m);
+  std::vector<double> y_buf(m);
 
-  auto nll_fn = [&](double lam) -> double {
+  auto eval_yj_vec = [&](double lam, double& w_mean, double& w_m2) {
     const bool pos_is_log = (std::abs(lam) <= 1e-6);
     const double inv_lam = pos_is_log ? 1.0 : (1.0 / lam);
     const double two_m_lam = 2.0 - lam;
     const bool neg_is_log = (std::abs(two_m_lam) <= 1e-6);
     const double inv_two_m_lam = neg_is_log ? 1.0 : (1.0 / two_m_lam);
-
-    double w_mean = 0.0;
-    double w_m2 = 0.0;
     for (int i = 0; i < m; ++i) {
-      double y = eval_yj_from_log1p(
+      y_buf[i] = eval_yj_from_log1p(
           sub_x[i], sub_log_xp1[i], lam,
           pos_is_log, inv_lam, two_m_lam, neg_is_log, inv_two_m_lam);
-      double delta = y - w_mean;
-      w_mean += delta / static_cast<double>(i + 1);
-      w_m2 += delta * (y - w_mean);
     }
+    compute_mean_and_m2(y_buf.data(), m, w_mean, w_m2);
+  };
+
+  auto nll_fn = [&](double lam) -> double {
+    double w_mean = 0.0, w_m2 = 0.0;
+    eval_yj_vec(lam, w_mean, w_m2);
     double var = w_m2 / static_cast<double>(m);
     if (var <= 1e-30 || !std::isfinite(var)) return 1e30;
     return 0.5 * std::log(var) - (lam - 1.0) * mean_signed_log;
@@ -299,22 +342,8 @@ inline void fit_yeo_johnson_impl(
 
   out_lambda = brent_minimize(nll_fn, -2.0, 2.0, 1e-5, 50);
 
-  const bool pos_is_log = (std::abs(out_lambda) <= 1e-6);
-  const double inv_lam = pos_is_log ? 1.0 : (1.0 / out_lambda);
-  const double two_m_lam = 2.0 - out_lambda;
-  const bool neg_is_log = (std::abs(two_m_lam) <= 1e-6);
-  const double inv_two_m_lam = neg_is_log ? 1.0 : (1.0 / two_m_lam);
-
-  double w_mean = 0.0;
-  double w_m2 = 0.0;
-  for (int i = 0; i < m; ++i) {
-    double y = eval_yj_from_log1p(
-        sub_x[i], sub_log_xp1[i], out_lambda,
-        pos_is_log, inv_lam, two_m_lam, neg_is_log, inv_two_m_lam);
-    double delta = y - w_mean;
-    w_mean += delta / static_cast<double>(i + 1);
-    w_m2 += delta * (y - w_mean);
-  }
+  double w_mean = 0.0, w_m2 = 0.0;
+  eval_yj_vec(out_lambda, w_mean, w_m2);
   out_mean = std::isfinite(w_mean) ? w_mean : 0.0;
   double sd_val = std::sqrt(w_m2 / static_cast<double>(m - 1));
   out_sd = (std::isfinite(sd_val) && sd_val > 1e-12) ? sd_val : 1.0;
@@ -329,10 +358,7 @@ inline void apply_yeo_johnson_impl(
     double sd,
     double* out_ptr,
     int threads = 1) {
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
   const double inv_sd = (std::isfinite(sd) && sd > 1e-12) ? (1.0 / sd) : 1.0;
   const bool pos_is_log = (std::abs(lambda) <= 1e-6);
@@ -342,7 +368,7 @@ inline void apply_yeo_johnson_impl(
   const double inv_two_m_lam = neg_is_log ? 1.0 : (1.0 / two_m_lam);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && n >= 32768)
 #endif
   for (int i = 0; i < n; ++i) {
     double val = x[i];
@@ -424,20 +450,21 @@ inline void fit_box_cox_impl(
   }
 
   const double mean_log_u = sum_log_u / static_cast<double>(m);
+  std::vector<double> y_buf(m);
 
-  auto nll_fn = [&](double lam) -> double {
+  auto eval_bc_vec = [&](double lam, double& w_mean, double& w_m2) {
     const bool is_log = (std::abs(lam) <= 1e-6);
     const double inv_lam = is_log ? 1.0 : (1.0 / lam);
-
-    double w_mean = 0.0;
-    double w_m2 = 0.0;
     for (int i = 0; i < m; ++i) {
       double lu = sub_log_u[i];
-      double y = is_log ? lu : (std::expm1(lam * lu) * inv_lam);
-      double delta = y - w_mean;
-      w_mean += delta / static_cast<double>(i + 1);
-      w_m2 += delta * (y - w_mean);
+      y_buf[i] = is_log ? lu : (std::expm1(lam * lu) * inv_lam);
     }
+    compute_mean_and_m2(y_buf.data(), m, w_mean, w_m2);
+  };
+
+  auto nll_fn = [&](double lam) -> double {
+    double w_mean = 0.0, w_m2 = 0.0;
+    eval_bc_vec(lam, w_mean, w_m2);
     double var = w_m2 / static_cast<double>(m);
     if (var <= 1e-30 || !std::isfinite(var)) return 1e30;
     return 0.5 * std::log(var) - (lam - 1.0) * mean_log_u;
@@ -445,17 +472,8 @@ inline void fit_box_cox_impl(
 
   out_lambda = brent_minimize(nll_fn, -2.0, 2.0, 1e-5, 50);
 
-  const bool is_log = (std::abs(out_lambda) <= 1e-6);
-  const double inv_lam = is_log ? 1.0 : (1.0 / out_lambda);
-  double w_mean = 0.0;
-  double w_m2 = 0.0;
-  for (int i = 0; i < m; ++i) {
-    double lu = sub_log_u[i];
-    double y = is_log ? lu : (std::expm1(out_lambda * lu) * inv_lam);
-    double delta = y - w_mean;
-    w_mean += delta / static_cast<double>(i + 1);
-    w_m2 += delta * (y - w_mean);
-  }
+  double w_mean = 0.0, w_m2 = 0.0;
+  eval_bc_vec(out_lambda, w_mean, w_m2);
   out_mean = std::isfinite(w_mean) ? w_mean : 0.0;
   double sd_val = std::sqrt(w_m2 / static_cast<double>(m - 1));
   out_sd = (std::isfinite(sd_val) && sd_val > 1e-12) ? sd_val : 1.0;
@@ -471,17 +489,14 @@ inline void apply_box_cox_impl(
     double sd,
     double* out_ptr,
     int threads = 1) {
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = clamp_omp_threads(threads);
 
   const double inv_sd = (std::isfinite(sd) && sd > 1e-12) ? (1.0 / sd) : 1.0;
   const bool is_log = (std::abs(lambda) <= 1e-6);
   const double inv_lam = is_log ? 1.0 : (1.0 / lambda);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (n >= 2048)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && n >= 32768)
 #endif
   for (int i = 0; i < n; ++i) {
     double val = x[i];

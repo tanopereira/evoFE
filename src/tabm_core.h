@@ -472,7 +472,6 @@ struct TabMWorkspace {
     Eigen::MatrixXf delta_b;                     // max_B x max(d_block, D_in)
     std::vector<float> col_ge;                   // max_B single-col grad_E reduction buffer (L1 resident)
     double loss_sum = 0.0;
-    float max_g = 0.0f;
     bool has_work = false;
   };
 
@@ -487,9 +486,6 @@ struct TabMWorkspace {
   int n_cat = 0;
   int d_emb = 0;
   int max_threads = 1;
-  int b_out_pad_stride = 32;
-  int r_in_pad_stride = 32;
-  int b_blk_pad_stride = 32;
 
   // Epoch-shuffled contiguous training buffers (eliminates per-batch random row gather)
   Eigen::MatrixXf X_num_shuf;   // N_train x n_num (when num_emb != "pwl")
@@ -506,19 +502,15 @@ struct TabMWorkspace {
   std::vector<std::vector<Eigen::MatrixXf>> H_k;
   std::vector<Eigen::MatrixXf> Out_k;       // K x (max_B x out_dim)
   std::vector<Eigen::MatrixXf> grad_Out_k;  // K x (max_B x out_dim)
-  std::vector<Eigen::MatrixXf> P_k;         // K x (max_B x out_dim) for multiclass
 
   // Thread-local backward scratch (cache-line aligned, eliminates 128B false sharing)
   std::vector<ThreadScratch> tls;
 
   // Weight gradients (contiguous, matching TabMModel parameter shapes)
-  Eigen::MatrixXf grad_R_in;               // D_in x K
-  std::vector<float> grad_R_in_pad;        // K * r_in_pad_stride
+  Eigen::MatrixXf grad_R_in;                   // D_in x K
   std::vector<Eigen::MatrixXf> grad_b_blocks;  // n_blocks x (d_block x K)
-  std::vector<std::vector<float>> grad_b_blocks_pad;
-  Eigen::MatrixXf grad_W_out;              // d_block x (K * out_dim)
-  Eigen::MatrixXf grad_b_out;              // out_dim x K
-  std::vector<float> grad_b_out_pad;       // K * b_out_pad_stride
+  Eigen::MatrixXf grad_W_out;                  // d_block x (K * out_dim)
+  Eigen::MatrixXf grad_b_out;                  // out_dim x K
 
   // Per-feature PLE & categorical scratch buffers (parallel safe per feature index)
   std::vector<Eigen::MatrixXf> ple_grad_W;  // n_bins x d_emb
@@ -586,7 +578,6 @@ struct TabMWorkspace {
     H_k.resize(K);
     Out_k.resize(K);
     grad_Out_k.resize(K);
-    P_k.resize(K);
     for (int k = 0; k < K; ++k) {
       H_k[k].resize(n_blocks + 1);
       H_k[k][0].resize(max_B, D_in);
@@ -595,32 +586,18 @@ struct TabMWorkspace {
       }
       Out_k[k].resize(max_B, out_dim);
       grad_Out_k[k].resize(max_B, out_dim);
-      if (out_dim > 1) {
-        P_k[k].resize(max_B, out_dim);
-      }
     }
 
     tls.clear();
     ensure_tls(max_threads);
 
     grad_R_in.resize(D_in, K);
-    r_in_pad_stride = ((D_in + 31) / 32) * 32;
-    grad_R_in_pad.assign(static_cast<size_t>(K) * static_cast<size_t>(r_in_pad_stride), 0.0f);
-
     grad_b_blocks.resize(n_blocks);
-    b_blk_pad_stride = ((d_block + 31) / 32) * 32;
-    grad_b_blocks_pad.resize(n_blocks);
     for (int l = 0; l < n_blocks; ++l) {
       grad_b_blocks[l].resize(d_block, K);
-      if (d_block < 32 || (d_block & 31) != 0) {
-        grad_b_blocks_pad[l].assign(static_cast<size_t>(K) * static_cast<size_t>(b_blk_pad_stride), 0.0f);
-      }
     }
-
     grad_W_out.resize(d_block, K * out_dim);
     grad_b_out.resize(out_dim, K);
-    b_out_pad_stride = ((out_dim + 31) / 32) * 32;
-    grad_b_out_pad.assign(static_cast<size_t>(K) * static_cast<size_t>(b_out_pad_stride), 0.0f);
 
     ple_grad_W.resize(ple_feats.size());
     ple_grad_b.resize(ple_feats.size());
@@ -670,6 +647,7 @@ struct TabMInferWorkspace {
   Eigen::MatrixXf bin_frac_chunk;
   std::vector<Eigen::MatrixXf> W_eff;  // K x (D_in x d_block): diag(R_in[:, k]) * W_0
   std::vector<InferThreadScratch> tls;
+  std::vector<const double*> src_ptrs; // Reused per-chunk pointer array (no inner-loop allocs)
   Eigen::MatrixXd preds;
   std::vector<std::pair<double, int>> auc_pairs;  // Lazily allocated only if metric requires AUC/PR-AUC
 
@@ -684,6 +662,7 @@ struct TabMInferWorkspace {
       tls[t].preds_acc.resize(static_cast<size_t>(chunk_cap) * static_cast<size_t>(out_dim));
       if (out_dim > 1) tls[t].soft_exps.resize(out_dim);
     }
+    src_ptrs.resize(n_threads);
     max_threads = n_threads;
   }
 
@@ -1046,7 +1025,7 @@ struct TabMModel {
                           BinT* b_base, int b_lda, float* f_base, int f_lda) const {
     int n_num = static_cast<int>(num_col_indices.size());
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_num >= 2 && cur_B * n_num >= 16384)
+#pragma omp parallel for schedule(static) if (n_num >= 2 && static_cast<size_t>(cur_B) * static_cast<size_t>(n_num) >= 16384u)
 #endif
     for (int j = 0; j < n_num; ++j) {
       const PLEFeature& pf = ple_features[j];
@@ -1152,7 +1131,7 @@ struct TabMModel {
     int n_cat = static_cast<int>(cat_col_indices.size());
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_num >= 2 && cur_B * n_num >= 16384)
+#pragma omp parallel for schedule(static) if (n_num >= 2 && static_cast<size_t>(cur_B) * static_cast<size_t>(n_num) >= 16384u)
 #endif
     for (int j = 0; j < n_num; ++j) {
       const double* col_ptr = x_raw_ptr + static_cast<size_t>(num_col_indices[j]) * static_cast<size_t>(N_total) + start_row;
@@ -1168,7 +1147,7 @@ struct TabMModel {
     }
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_cat >= 2 && cur_B * n_cat >= 16384)
+#pragma omp parallel for schedule(static) if (n_cat >= 2 && static_cast<size_t>(cur_B) * static_cast<size_t>(n_cat) >= 16384u)
 #endif
     for (int c = 0; c < n_cat; ++c) {
       int card = cat_cardinalities[c];
@@ -1229,7 +1208,7 @@ struct TabMModel {
                           float* e_base, int e_stride) const {
     int n_num = static_cast<int>(num_col_indices.size());
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_num >= 2 && cur_B * n_num * d_embedding >= 65536)
+#pragma omp parallel for schedule(static) if (n_num >= 2 && static_cast<size_t>(cur_B) * static_cast<size_t>(n_num) * static_cast<size_t>(d_embedding) >= 65536u)
 #endif
     for (int j = 0; j < n_num; ++j) {
       forward_ple_single_col_t<BinT>(j, b_base, b_lda, f_base, f_lda, row_offset, cur_B, e_base, e_stride);
@@ -1240,7 +1219,7 @@ struct TabMModel {
                                     const PLEBinMatrix* B_ptr,
                                     const float* f_ptr, int f_lda,
                                     const int* x_cat_ptr, int x_cat_lda,
-                                    int row_offset, int cur_B,
+                                    int ple_row_offset, int data_row_offset, int cur_B,
                                     Eigen::MatrixXf& E_out) const {
     if (has_dummy_in) {
       E_out.block(0, 0, cur_B, 1).setZero();
@@ -1254,63 +1233,31 @@ struct TabMModel {
 
     if (num_emb == "pwl" && n_num > 0 && B_ptr != nullptr && !B_ptr->empty() && f_ptr != nullptr) {
       if (B_ptr->elem_bytes == 1) {
-        forward_ple_cols_t<uint8_t>(B_ptr->u8.data(), B_ptr->lda(), f_ptr, f_lda, row_offset, cur_B, e_base, e_stride);
+        forward_ple_cols_t<uint8_t>(B_ptr->u8.data(), B_ptr->lda(), f_ptr, f_lda, ple_row_offset, cur_B, e_base, e_stride);
       } else if (B_ptr->elem_bytes == 2) {
-        forward_ple_cols_t<uint16_t>(B_ptr->u16.data(), B_ptr->lda(), f_ptr, f_lda, row_offset, cur_B, e_base, e_stride);
+        forward_ple_cols_t<uint16_t>(B_ptr->u16.data(), B_ptr->lda(), f_ptr, f_lda, ple_row_offset, cur_B, e_base, e_stride);
       } else {
-        forward_ple_cols_t<int32_t>(B_ptr->i32.data(), B_ptr->lda(), f_ptr, f_lda, row_offset, cur_B, e_base, e_stride);
+        forward_ple_cols_t<int32_t>(B_ptr->i32.data(), B_ptr->lda(), f_ptr, f_lda, ple_row_offset, cur_B, e_base, e_stride);
       }
     } else if (n_num > 0 && x_num_ptr != nullptr) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_num >= 2 && cur_B * n_num >= 65536)
+#pragma omp parallel for schedule(static) if (n_num >= 2 && static_cast<size_t>(cur_B) * static_cast<size_t>(n_num) >= 65536u)
 #endif
       for (int j = 0; j < n_num; ++j) {
         std::memcpy(e_base + static_cast<size_t>(j) * static_cast<size_t>(e_stride),
-                    x_num_ptr + static_cast<size_t>(j) * static_cast<size_t>(x_num_lda) + row_offset,
+                    x_num_ptr + static_cast<size_t>(j) * static_cast<size_t>(x_num_lda) + data_row_offset,
                     static_cast<size_t>(cur_B) * sizeof(float));
       }
     }
 
     if (n_cat > 0 && x_cat_ptr != nullptr) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_cat >= 2 && cur_B * n_cat * d_embedding >= 65536)
+#pragma omp parallel for schedule(static) if (n_cat >= 2 && static_cast<size_t>(cur_B) * static_cast<size_t>(n_cat) * static_cast<size_t>(d_embedding) >= 65536u)
 #endif
       for (int c = 0; c < n_cat; ++c) {
-        forward_cat_single_col(c, x_cat_ptr, x_cat_lda, row_offset, cur_B, e_base, e_stride);
+        forward_cat_single_col(c, x_cat_ptr, x_cat_lda, data_row_offset, cur_B, e_base, e_stride);
       }
     }
-  }
-
-  void forward_embeddings(const Eigen::MatrixXf& X_num, const Eigen::MatrixXi& X_cat, int cur_B,
-                          Eigen::MatrixXf& E_out,
-                          PLEBinMatrix* bin_idx_cache = nullptr,
-                          Eigen::MatrixXf* bin_frac_cache = nullptr) const {
-    if (has_dummy_in) {
-      E_out.block(0, 0, cur_B, 1).setZero();
-      return;
-    }
-    int n_num = static_cast<int>(num_col_indices.size());
-    int n_cat = static_cast<int>(cat_col_indices.size());
-    PLEBinMatrix tmp_b;
-    Eigen::MatrixXf tmp_f;
-    PLEBinMatrix* b_buf = bin_idx_cache;
-    Eigen::MatrixXf* f_buf = bin_frac_cache;
-    if (num_emb == "pwl" && n_num > 0) {
-      if (b_buf == nullptr || f_buf == nullptr) {
-        tmp_b.resize(cur_B, n_num, max_ple_bins());
-        tmp_f.resize(cur_B, n_num);
-        b_buf = &tmp_b;
-        f_buf = &tmp_f;
-      }
-      encode_ple_chunk(X_num.data(), static_cast<int>(X_num.outerStride()), 0, cur_B, *b_buf, *f_buf);
-    }
-    forward_embeddings_prebinned(
-      (n_num > 0) ? X_num.data() : nullptr, (n_num > 0) ? static_cast<int>(X_num.outerStride()) : 0,
-      (b_buf != nullptr && n_num > 0) ? b_buf : nullptr,
-      (f_buf != nullptr && n_num > 0) ? f_buf->data() : nullptr, (f_buf != nullptr && n_num > 0) ? static_cast<int>(f_buf->outerStride()) : 0,
-      (n_cat > 0) ? X_cat.data() : nullptr, (n_cat > 0) ? static_cast<int>(X_cat.outerStride()) : 0,
-      0, cur_B, E_out
-    );
   }
 
   // Output head forward for a single member k: H_last (cur_B x d_block) -> Out_k (cur_B x output_dim)
@@ -1408,7 +1355,7 @@ struct TabMModel {
     int w0_stride = static_cast<int>(W0.outerStride());
     const float* w0_data = W0.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_ensemble >= 2 && k_ensemble * D_in * d_block >= 32768)
+#pragma omp parallel for schedule(static) if (k_ensemble >= 2 && static_cast<size_t>(k_ensemble) * static_cast<size_t>(D_in) * static_cast<size_t>(d_block) >= 32768u)
 #endif
     for (int k = 0; k < k_ensemble; ++k) {
       if (W_eff[k].rows() != D_in || W_eff[k].cols() != d_block) {
@@ -1497,7 +1444,7 @@ struct TabMModel {
 
   // Finalize per-thread accumulated member predictions into preds_dst[start_row .. start_row + cur_B)
   inline void finalize_preds_rows(int cur_B, int start_row,
-                                  const std::vector<const double*>& src_ptrs,
+                                  const double* const* src_ptrs,
                                   int n_srcs,
                                   Eigen::MatrixXd& preds_dst) const noexcept {
     double inv_K = 1.0 / static_cast<double>(k_ensemble);
@@ -1536,10 +1483,7 @@ struct TabMModel {
   void eval_chunk_w_eff(const Eigen::MatrixXf& E_chunk, int cur_B, int start_row,
                         TabMInferWorkspace& ws) const {
     int K = k_ensemble;
-    int omp_nt = 1;
-#if defined(_OPENMP)
-    omp_nt = std::max(1, omp_get_max_threads());
-#endif
+    int omp_nt = evofe::active_omp_threads();
     bool use_omp = (omp_nt > 1 && K >= 2);
     int n_threads = use_omp ? std::min(omp_nt, K) : 1;
     ws.ensure_tls(n_threads);
@@ -1572,9 +1516,8 @@ struct TabMModel {
       }
     }
 
-    std::vector<const double*> src_ptrs(n_threads);
-    for (int t = 0; t < n_threads; ++t) src_ptrs[t] = ws.tls[t].preds_acc.data();
-    finalize_preds_rows(cur_B, start_row, src_ptrs, n_threads, ws.preds);
+    for (int t = 0; t < n_threads; ++t) ws.src_ptrs[t] = ws.tls[t].preds_acc.data();
+    finalize_preds_rows(cur_B, start_row, ws.src_ptrs.data(), n_threads, ws.preds);
   }
 
   void predict_raw_chunked(const double* x_raw_ptr, int N_total, int n_cols_in, TabMInferWorkspace& ws) const {
@@ -1587,10 +1530,7 @@ struct TabMModel {
     }
     int n_num = static_cast<int>(num_col_indices.size());
     int n_cat = static_cast<int>(cat_col_indices.size());
-    int omp_nt = 1;
-#if defined(_OPENMP)
-    omp_nt = std::max(1, omp_get_max_threads());
-#endif
+    int omp_nt = evofe::active_omp_threads();
     if (ws.chunk_cap <= 0 || ws.K != k_ensemble || ws.D_in != D_in ||
         ws.d_block != d_block || ws.n_blocks != n_blocks || ws.out_dim != output_dim ||
         ws.preds.rows() != N_total || ws.preds.cols() != output_dim) {
@@ -1611,7 +1551,7 @@ struct TabMModel {
         n_num > 0 ? &ws.bin_idx_chunk : nullptr,
         n_num > 0 ? ws.bin_frac_chunk.data() : nullptr, n_num > 0 ? static_cast<int>(ws.bin_frac_chunk.outerStride()) : 0,
         n_cat > 0 ? ws.X_cat_chunk.data() : nullptr, n_cat > 0 ? static_cast<int>(ws.X_cat_chunk.outerStride()) : 0,
-        0, cur_B, ws.E_chunk
+        0, 0, cur_B, ws.E_chunk
       );
       eval_chunk_w_eff(ws.E_chunk, cur_B, start, ws);
     }
@@ -1627,10 +1567,7 @@ struct TabMModel {
     }
     int n_num = static_cast<int>(num_col_indices.size());
     int n_cat = static_cast<int>(cat_col_indices.size());
-    int omp_nt = 1;
-#if defined(_OPENMP)
-    omp_nt = std::max(1, omp_get_max_threads());
-#endif
+    int omp_nt = evofe::active_omp_threads();
     if (ws.chunk_cap <= 0 || ws.K != k_ensemble || ws.D_in != D_in ||
         ws.d_block != d_block || ws.n_blocks != n_blocks || ws.out_dim != output_dim ||
         ws.preds.rows() != N_total || ws.preds.cols() != output_dim) {
@@ -1654,7 +1591,7 @@ struct TabMModel {
           n_num > 0 ? B_pre : nullptr,
           n_num > 0 ? F_pre->data() : nullptr, n_num > 0 ? static_cast<int>(F_pre->outerStride()) : 0,
           x_cat_ptr, x_cat_lda,
-          start, cur_B, ws.E_chunk
+          start, start, cur_B, ws.E_chunk
         );
       } else {
         if (num_emb == "pwl" && n_num > 0) {
@@ -1665,7 +1602,7 @@ struct TabMModel {
           n_num > 0 ? &ws.bin_idx_chunk : nullptr,
           n_num > 0 ? ws.bin_frac_chunk.data() : nullptr, n_num > 0 ? static_cast<int>(ws.bin_frac_chunk.outerStride()) : 0,
           x_cat_ptr, x_cat_lda,
-          start, cur_B, ws.E_chunk
+          0, start, cur_B, ws.E_chunk
         );
       }
       eval_chunk_w_eff(ws.E_chunk, cur_B, start, ws);
@@ -1854,18 +1791,17 @@ struct TabMModel {
     int total_emb_cols = n_num + n_cat;
 
     bool do_drop = (dropout > 0.0);
-    float keep_prob = static_cast<float>(1.0 - dropout);
-    float inv_keep = do_drop ? (1.0f / keep_prob) : 1.0f;
-    uint32_t drop_thresh8 = static_cast<uint32_t>(std::clamp(1.0 - dropout, 0.0, 1.0) * 256.0);
+    uint32_t drop_thresh8 = do_drop
+        ? static_cast<uint32_t>(std::clamp<long>(std::lround((1.0 - dropout) * 256.0), 1L, 256L))
+        : 256u;
+    if (drop_thresh8 >= 256u) do_drop = false;
+    float inv_keep = do_drop ? (256.0f / static_cast<float>(drop_thresh8)) : 1.0f;
 
     double inv_KB = 1.0 / static_cast<double>(cur_KB);
     float inv_KB_f = static_cast<float>(inv_KB);
     float two_inv_KB = 2.0f * inv_KB_f;
 
-    int omp_nt = 1;
-#if defined(_OPENMP)
-    omp_nt = std::max(1, omp_get_max_threads());
-#endif
+    int omp_nt = evofe::active_omp_threads();
     bool use_omp = (omp_nt > 1 && (K >= 2 || total_emb_cols >= 2));
     int n_threads = use_omp ? omp_nt : 1;
     ws.ensure_tls(n_threads);
@@ -1886,7 +1822,6 @@ struct TabMModel {
     const int e_stride = static_cast<int>(ws.E_batch.outerStride());
     const float* y_data = ws.Y_shuf.data() + start;
     const int y_stride = static_cast<int>(ws.Y_shuf.outerStride());
-    const bool use_b_blk_pad = (d_block < 32 || (d_block & 31) != 0);
 
     const BinT* b_base = nullptr;
     int b_lda = 0;
@@ -1959,7 +1894,6 @@ struct TabMModel {
       // 2-3. Forward MLP & Loss per member k
       TabMWorkspace::ThreadScratch& ts = ws.tls[tid];
       double k_loss_acc = 0.0;
-      float k_max_g_acc = 0.0f;
       ts.has_work = false;
 
 #if defined(_OPENMP)
@@ -1978,10 +1912,9 @@ struct TabMModel {
           for (int i = 0; i < cur_B; ++i) {
             float diff = out_ptr[i] - y_data[i];
             k_loss += static_cast<double>(diff) * static_cast<double>(diff);
-            float gv = two_inv_KB * diff;
-            g_ptr[i] = gv;
-            float ag = std::abs(gv);
-            if (ag > k_max_g_acc) k_max_g_acc = ag;
+            // Per-sample gradient clipping (batch-size invariant; Huber bound at |diff| = 10 SD)
+            float clamped_diff = std::clamp(diff, -10.0f, 10.0f);
+            g_ptr[i] = two_inv_KB * clamped_diff;
           }
           k_loss_acc += k_loss;
         } else if (task == "classification") {
@@ -1992,18 +1925,13 @@ struct TabMModel {
             float ez = evofe::nn::fast_expf(-az);
             float p = (z >= 0.0f) ? (1.0f / (1.0f + ez)) : (ez / (1.0f + ez));
             float y = y_data[i];
-            float gv = inv_KB_f * (p - y);
-            g_ptr[i] = gv;
-            float ag = std::abs(gv);
-            if (ag > k_max_g_acc) k_max_g_acc = ag;
+            g_ptr[i] = inv_KB_f * (p - y);
             float pos_z = (z > 0.0f) ? z : 0.0f;
             k_loss += static_cast<double>(pos_z - y * z + std::log1pf(ez));
           }
           k_loss_acc += k_loss;
         } else {
           double k_loss = 0.0;
-          float* p_ptr = ws.P_k[k].data();
-          int p_stride = static_cast<int>(ws.P_k[k].outerStride());
           float unif = 1.0f / static_cast<float>(output_dim);
           for (int i = 0; i < cur_B; ++i) {
             float max_v = out_ptr[i];
@@ -2014,20 +1942,17 @@ struct TabMModel {
             float sum_e = 0.0f;
             for (int c = 0; c < output_dim; ++c) {
               float ep = evofe::nn::fast_expf(out_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)] - max_v);
-              p_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(p_stride)] = ep;
+              g_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(g_stride)] = ep;
               sum_e += ep;
             }
             float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
             for (int c = 0; c < output_dim; ++c) {
-              float pr = (sum_e > 0.0f) ? (p_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(p_stride)] * inv_sum) : unif;
+              float pr = (sum_e > 0.0f) ? (g_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(g_stride)] * inv_sum) : unif;
               float yc = y_data[i + static_cast<size_t>(c) * static_cast<size_t>(y_stride)];
               if (yc > 0.0f) {
                 k_loss -= static_cast<double>(yc) * std::log(std::max(1e-15, static_cast<double>(pr)));
               }
-              float gv = inv_KB_f * (pr - yc);
-              g_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(g_stride)] = gv;
-              float ag = std::abs(gv);
-              if (ag > k_max_g_acc) k_max_g_acc = ag;
+              g_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(g_stride)] = inv_KB_f * (pr - yc);
             }
           }
           k_loss_acc += k_loss;
@@ -2035,17 +1960,11 @@ struct TabMModel {
       }
 
       ts.loss_sum = k_loss_acc;
-      ts.max_g = k_max_g_acc;
 
 #if defined(_OPENMP)
 #pragma omp barrier
 #endif
 
-      float local_global_max = 0.0f;
-      for (int t = 0; t < n_threads; ++t) {
-        if (ws.tls[t].max_g > local_global_max) local_global_max = ws.tls[t].max_g;
-      }
-      float clip_scale = (std::isfinite(local_global_max) && local_global_max > 10.0f) ? (10.0f / local_global_max) : 1.0f;
 #if defined(_OPENMP)
 #pragma omp single nowait
 #endif
@@ -2066,12 +1985,6 @@ struct TabMModel {
       for (int k = 0; k < K; ++k) {
         float* g_ptr = ws.grad_Out_k[k].data();
         int g_stride = static_cast<int>(ws.grad_Out_k[k].outerStride());
-        if (clip_scale != 1.0f) {
-          for (int c = 0; c < output_dim; ++c) {
-            float* gc = g_ptr + static_cast<size_t>(c) * static_cast<size_t>(g_stride);
-            for (int i = 0; i < cur_B; ++i) gc[i] *= clip_scale;
-          }
-        }
 
         const Eigen::MatrixXf& H_last = ws.H_k[k][n_blocks];
         int hlast_stride = static_cast<int>(H_last.outerStride());
@@ -2081,7 +1994,7 @@ struct TabMModel {
 
         const float* w_k = W_out.val.data() + static_cast<size_t>(k) * static_cast<size_t>(output_dim) * static_cast<size_t>(d_block);
         float* gw_k = ws.grad_W_out.data() + static_cast<size_t>(k) * static_cast<size_t>(output_dim) * static_cast<size_t>(d_block);
-        float* gb_k_pad = ws.grad_b_out_pad.data() + static_cast<size_t>(k) * static_cast<size_t>(ws.b_out_pad_stride);
+        float* gb_k = ws.grad_b_out.col(k).data();
 
         if (output_dim == 1) {
           float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
@@ -2091,7 +2004,7 @@ struct TabMModel {
           }
           float bsum = (b0 + b1) + (b2 + b3);
           for (; i < cur_B; ++i) bsum += g_ptr[i];
-          gb_k_pad[0] = bsum;
+          gb_k[0] = bsum;
 
           for (int d = 0; d < d_block; ++d) {
             float wd = w_k[d];
@@ -2148,7 +2061,7 @@ struct TabMModel {
             }
             float bsum = (b0 + b1) + (b2 + b3);
             for (; i < cur_B; ++i) bsum += gc[i];
-            gb_k_pad[c] = bsum;
+            gb_k[c] = bsum;
           }
           gemm_f32_raw(false, true, cur_B, d_block, output_dim,
                        g_ptr, g_stride,
@@ -2165,9 +2078,7 @@ struct TabMModel {
           dcur_stride = static_cast<int>(delta_cur->outerStride());
           dcur_data = delta_cur->data();
 
-          float* gb_dst = use_b_blk_pad
-              ? (ws.grad_b_blocks_pad[l].data() + static_cast<size_t>(k) * static_cast<size_t>(ws.b_blk_pad_stride))
-              : ws.grad_b_blocks[l].col(k).data();
+          float* gb_dst = ws.grad_b_blocks[l].col(k).data();
           apply_relu_dropout_bwd_k(H_out_l.data(), static_cast<int>(H_out_l.outerStride()),
                                    dcur_data, dcur_stride, gb_dst,
                                    cur_B, blk.d_out, inv_keep);
@@ -2192,7 +2103,7 @@ struct TabMModel {
         float* ge_tls_data = ts.grad_E.data();
         int ge_tls_stride = static_cast<int>(ts.grad_E.outerStride());
         const float* r_col = R_in.val.col(k).data();
-        float* gr_dst = ws.grad_R_in_pad.data() + static_cast<size_t>(k) * static_cast<size_t>(ws.r_in_pad_stride);
+        float* gr_dst = ws.grad_R_in.col(k).data();
 
         const int ge_start = (UsePwl || has_dummy_in) ? 0 : (n_cat > 0 ? D_num_rep : D_in);
         for (int d = 0; d < ge_start; ++d) {
@@ -2363,21 +2274,6 @@ struct TabMModel {
 #pragma omp single nowait
 #endif
       {
-        for (int k = 0; k < K; ++k) {
-          std::memcpy(ws.grad_R_in.col(k).data(),
-                      ws.grad_R_in_pad.data() + static_cast<size_t>(k) * static_cast<size_t>(ws.r_in_pad_stride),
-                      static_cast<size_t>(D_in) * sizeof(float));
-          std::memcpy(ws.grad_b_out.col(k).data(),
-                      ws.grad_b_out_pad.data() + static_cast<size_t>(k) * static_cast<size_t>(ws.b_out_pad_stride),
-                      static_cast<size_t>(output_dim) * sizeof(float));
-          if (use_b_blk_pad) {
-            for (int l = 0; l < n_blocks; ++l) {
-              std::memcpy(ws.grad_b_blocks[l].col(k).data(),
-                          ws.grad_b_blocks_pad[l].data() + static_cast<size_t>(k) * static_cast<size_t>(ws.b_blk_pad_stride),
-                          static_cast<size_t>(d_block) * sizeof(float));
-            }
-          }
-        }
         R_in.update_serial(ws.grad_R_in, cur_lr, beta1, beta2, eps, b1_corr, b2_corr, 0.0);
         for (int l = 0; l < n_blocks; ++l) {
           blocks[l].b.update_serial(ws.grad_b_blocks[l], cur_lr, beta1, beta2, eps, b1_corr, b2_corr, 0.0);
@@ -2450,7 +2346,7 @@ struct TabMModel {
         xn_ptr, xn_lda,
         n_num > 0 ? B_pre : nullptr,
         n_num > 0 ? F_pre->data() : nullptr, n_num > 0 ? static_cast<int>(F_pre->outerStride()) : 0,
-        xc_ptr, xc_lda, 0, N_eval, E_base
+        xc_ptr, xc_lda, 0, 0, N_eval, E_base
       );
     } else {
       PLEBinMatrix tmp_b;
@@ -2465,7 +2361,7 @@ struct TabMModel {
         (num_emb == "pwl" && n_num > 0) ? &tmp_b : nullptr,
         (num_emb == "pwl" && n_num > 0) ? tmp_f.data() : nullptr,
         (num_emb == "pwl" && n_num > 0) ? static_cast<int>(tmp_f.outerStride()) : 0,
-        xc_ptr, xc_lda, 0, N_eval, E_base
+        xc_ptr, xc_lda, 0, 0, N_eval, E_base
       );
     }
 
@@ -2477,10 +2373,7 @@ struct TabMModel {
       A1_base[k].resize(N_eval, d_block);
     }
 
-    int omp_nt = 1;
-#if defined(_OPENMP)
-    omp_nt = std::max(1, omp_get_max_threads());
-#endif
+    int omp_nt = evofe::active_omp_threads();
     int n_t_base = (omp_nt > 1 && K >= 2) ? std::min(omp_nt, K) : 1;
     std::vector<std::vector<double>> base_accs(n_t_base, std::vector<double>(static_cast<size_t>(N_eval) * static_cast<size_t>(output_dim), 0.0));
 
@@ -2517,39 +2410,9 @@ struct TabMModel {
     Eigen::MatrixXd base_preds(N_eval, output_dim);
     std::vector<const double*> base_ptrs(n_t_base);
     for (int t = 0; t < n_t_base; ++t) base_ptrs[t] = base_accs[t].data();
-    finalize_preds_rows(N_eval, 0, base_ptrs, n_t_base, base_preds);
+    finalize_preds_rows(N_eval, 0, base_ptrs.data(), n_t_base, base_preds);
 
-    auto eval_loss = [&](const Eigen::MatrixXd& preds) -> double {
-      if (task == "regression") {
-        double ss = 0.0;
-        for (int i = 0; i < N_eval; ++i) {
-          double d = preds(i, 0) - y_eval[i];
-          ss += d * d;
-        }
-        return ss / N_eval;
-      } else if (task == "classification") {
-        double ll = 0.0;
-        for (int i = 0; i < N_eval; ++i) {
-          double p = std::clamp(preds(i, 0), 1e-15, 1.0 - 1e-15);
-          double y = (y_eval[i] > 0.0) ? 1.0 : 0.0;
-          ll -= (y * std::log(p) + (1.0 - y) * std::log(1.0 - p));
-        }
-        return ll / N_eval;
-      } else {
-        double ll = 0.0;
-        for (int i = 0; i < N_eval; ++i) {
-          int c = static_cast<int>(y_eval[i]);
-          double p = 1e-15;
-          if (c >= 0 && c < output_dim) {
-            p = std::clamp(preds(i, c), 1e-15, 1.0);
-          }
-          ll -= std::log(p);
-        }
-        return ll / N_eval;
-      }
-    };
-
-    double base_loss = eval_loss(base_preds);
+    double base_loss = evofe::nn::compute_occlusion_loss(base_preds, y_eval, N_eval, output_dim, task);
 
     struct SliceTask {
       int orig_col;
@@ -2592,7 +2455,6 @@ struct TabMModel {
       std::vector<double> acc(static_cast<size_t>(N_eval) * static_cast<size_t>(output_dim), 0.0);
       Eigen::MatrixXd occ_preds(N_eval, output_dim);
       const double* acc_ptr = acc.data();
-      std::vector<const double*> one_ptr(1, acc_ptr);
       float* exps_p = (output_dim > 1) ? exps.data() : nullptr;
 
 #if defined(_OPENMP)
@@ -2623,8 +2485,8 @@ struct TabMModel {
           forward_from_a1_member(k, N_eval, &H_a, &H_b, Out_buf, acc.data(), exps_p);
         }
 
-        finalize_preds_rows(N_eval, 0, one_ptr, 1, occ_preds);
-        double occ_loss = eval_loss(occ_preds);
+        finalize_preds_rows(N_eval, 0, &acc_ptr, 1, occ_preds);
+        double occ_loss = evofe::nn::compute_occlusion_loss(occ_preds, y_eval, N_eval, output_dim, task);
         double pred_shift = (occ_preds - base_preds).cwiseAbs().mean();
         imp[slices[s].orig_col] = std::max(0.0, occ_loss - base_loss) + 0.1 * pred_shift;
       }

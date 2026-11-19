@@ -9,6 +9,7 @@
 
 using namespace Rcpp;
 using evofe::nn::ThreadGuard;
+using evofe::nn::BlasThreadGuard;
 using evofe::nn::compute_finite_column_stats;
 using evofe::nn::compute_val_metric;
 using evofe::nn::copy_eigen_fast;
@@ -232,6 +233,10 @@ List rcpp_rff_train(
   int N_val = 0;
   if (has_x_val) {
     xv_holder = NumericMatrix(x_val.get());
+    if (xv_holder.ncol() != D) {
+      stop("Number of columns in 'x_val' (%d) does not match ncol(x_train) (%d).",
+           xv_holder.ncol(), D);
+    }
     N_val = xv_holder.nrow();
     if (has_y_val) {
       yv_holder = NumericVector(y_val.get());
@@ -250,6 +255,9 @@ List rcpp_rff_train(
   model.x_inv_std.resize(D);
   const double* x_tr_raw = x_train.begin();
 
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (D >= 2 && static_cast<size_t>(N) * static_cast<size_t>(D) >= 32768u)
+#endif
   for (int j = 0; j < D; ++j) {
     const auto st = compute_finite_column_stats(x_tr_raw + static_cast<size_t>(j) * N, N);
     model.x_mean(j) = st.mean;
@@ -328,10 +336,12 @@ List rcpp_rff_train(
     }
   }
 
-  // Fast permutation-free importances on up to 1000 rows
+  // Fast seeded random-subsample occlusion importances on up to 1000 rows (prefer validation rows)
   std::vector<double> importances;
   if (compute_importances) {
-    importances = model.compute_importances(X_tr_f32, N, off_tr_ptr, ws);
+    const int omp_imp = evofe::clamp_omp_threads(threads);
+    BlasThreadGuard blas_st(omp_imp > 1 ? 1 : 0);
+    importances = model.compute_importances(X_tr_f32, N, off_tr_ptr, val_ctx, seed, ws, threads);
   }
 
   return List::create(
@@ -363,6 +373,10 @@ NumericMatrix rcpp_rff_predict(
   RFFModel model = list_to_rff_model(model_state);
 
   const int N_new = x_new.nrow();
+  if (x_new.ncol() != model.d_in) {
+    stop("Number of columns in 'x_new' (%d) does not match model d_in (%d).",
+         x_new.ncol(), model.d_in);
+  }
   NumericVector off_holder;
   const double* off_ptr = resolve_offset_ptr(
       offset_new, off_holder, N_new, model.out_dim, "offset_new");

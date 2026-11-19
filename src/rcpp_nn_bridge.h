@@ -94,13 +94,6 @@ struct BlasThreadGuard {
   BlasThreadGuard& operator=(const BlasThreadGuard&) = delete;
 };
 
-// Scoped RAII guard to force single-threaded BLAS (OpenBLAS & Apple Accelerate)
-// while leaving OpenMP / Eigen thread settings untouched.
-struct BlasSingleThreadGuard : BlasThreadGuard {
-  explicit BlasSingleThreadGuard(bool active = true)
-    : BlasThreadGuard(active ? 1 : 0) {}
-};
-
 // RAII ThreadGuard to ensure CRAN-compliant thread restoration across OpenMP, Eigen, OpenBLAS, and Apple Accelerate
 struct ThreadGuard {
   int old_omp = -1;
@@ -134,11 +127,6 @@ struct ThreadGuard {
   ThreadGuard(const ThreadGuard&) = delete;
   ThreadGuard& operator=(const ThreadGuard&) = delete;
 };
-
-// Zero-copy Eigen::Map from R NumericMatrix (column-major compatible)
-inline Eigen::Map<Eigen::MatrixXd> map_eigen(Rcpp::NumericMatrix& mat) {
-  return Eigen::Map<Eigen::MatrixXd>(mat.begin(), mat.nrow(), mat.ncol());
-}
 
 // Direct copy without sanitization (for model weights — casts R double to FP32)
 inline Eigen::MatrixXf copy_eigen_fast(const Rcpp::NumericMatrix& mat) {
@@ -252,7 +240,8 @@ inline long long count_multiclass_correct(
         best_c = c;
       }
     }
-    if (best_c == static_cast<int>(y_v_ptr[i])) correct++;
+    double yv = y_v_ptr[i];
+    if (std::isfinite(yv) && best_c == static_cast<int>(yv)) correct++;
   }
   return correct;
 }
@@ -273,10 +262,7 @@ inline MetricResult compute_val_metric(
   std::string m = metric_req;
   std::transform(m.begin(), m.end(), m.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = evofe::clamp_omp_threads(threads);
   const double* __restrict__ p0 = val_preds.data();
 
   if (task == "regression") {
@@ -555,8 +541,8 @@ inline MetricResult compute_val_metric(
       fp_arr = fp_v.data();
       fn_arr = fn_v.data();
     }
-    if (n_threads > 1 && N_val >= 65536) {
 #if defined(_OPENMP)
+    if (n_threads > 1 && N_val >= 65536) {
 #pragma omp parallel num_threads(n_threads)
       {
         std::vector<int> l_tp(out_dim, 0), l_fp(out_dim, 0), l_fn(out_dim, 0);
@@ -571,7 +557,8 @@ inline MetricResult compute_val_metric(
               best_c = c;
             }
           }
-          int tc = std::clamp(static_cast<int>(y_v_ptr[i]), 0, out_dim - 1);
+          double yv = y_v_ptr[i];
+          int tc = std::isfinite(yv) ? std::clamp(static_cast<int>(yv), 0, out_dim - 1) : 0;
           if (best_c == tc) {
             l_tp[tc]++;
           } else {
@@ -588,8 +575,9 @@ inline MetricResult compute_val_metric(
           }
         }
       }
+    } else
 #endif
-    } else {
+    {
       for (int i = 0; i < N_val; ++i) {
         int best_c = 0;
         double max_p = p0[i];
@@ -600,7 +588,8 @@ inline MetricResult compute_val_metric(
             best_c = c;
           }
         }
-        int tc = std::clamp(static_cast<int>(y_v_ptr[i]), 0, out_dim - 1);
+        double yv = y_v_ptr[i];
+        int tc = std::isfinite(yv) ? std::clamp(static_cast<int>(yv), 0, out_dim - 1) : 0;
         if (best_c == tc) {
           tp_arr[tc]++;
         } else {
@@ -656,7 +645,8 @@ inline MetricResult compute_val_metric(
 #pragma omp parallel for num_threads(n_threads) reduction(+:ll_sum) schedule(static) if (n_threads > 1 && N_val >= 32768)
 #endif
   for (int i = 0; i < N_val; ++i) {
-    int true_c = static_cast<int>(y_v_ptr[i]);
+    double yv = y_v_ptr[i];
+    int true_c = std::isfinite(yv) ? static_cast<int>(yv) : -1;
     double p = 1e-15;
     if (true_c >= 0 && true_c < out_dim) {
       p = std::clamp(p0[static_cast<size_t>(true_c) * stride + i], 1e-15, 1.0);

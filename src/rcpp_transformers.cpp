@@ -12,23 +12,33 @@ using namespace Rcpp;
 
 namespace {
 
-inline std::vector<const double*> extract_pointers(List cols, int& n, int& k) {
-  k = cols.size();
-  if (k == 0) {
-    n = 0;
-    return {};
-  }
+// Retain coerced NumericVector handles so raw double* pointers remain GC-safe for the full call.
+struct ColumnView {
+  int n = 0;
+  int k = 0;
+  std::vector<NumericVector> owners;
+  std::vector<const double*> ptrs;
+};
+
+inline ColumnView extract_pointers(List cols) {
+  ColumnView view;
+  view.k = cols.size();
+  if (view.k == 0) return view;
+  view.owners.reserve(view.k);
+  view.ptrs.resize(view.k);
   NumericVector col0 = cols[0];
-  n = col0.size();
-  std::vector<const double*> ptrs(k);
-  for (int j = 0; j < k; ++j) {
+  view.n = col0.size();
+  view.owners.push_back(col0);
+  view.ptrs[0] = view.owners[0].begin();
+  for (int j = 1; j < view.k; ++j) {
     NumericVector c_j = cols[j];
-    if (c_j.size() != n) {
+    if (c_j.size() != view.n) {
       stop("All input columns must have identical length.");
     }
-    ptrs[j] = c_j.begin();
+    view.owners.push_back(c_j);
+    view.ptrs[j] = view.owners[j].begin();
   }
-  return ptrs;
+  return view;
 }
 
 } // anonymous namespace
@@ -37,11 +47,10 @@ inline std::vector<const double*> extract_pointers(List cols, int& n, int& k) {
 //' @keywords internal
 // [[Rcpp::export]]
 NumericVector rcpp_fused_row_min(List cols, int threads = 1) {
-  int n = 0, k = 0;
-  auto ptrs = extract_pointers(cols, n, k);
-  if (n == 0 || k == 0) return NumericVector(0);
-  NumericVector out(n);
-  evofe::fused_row_min_impl(ptrs, k, n, out.begin(), threads);
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_row_min_impl(view.ptrs, view.k, view.n, out.begin(), threads);
   return out;
 }
 
@@ -49,11 +58,21 @@ NumericVector rcpp_fused_row_min(List cols, int threads = 1) {
 //' @keywords internal
 // [[Rcpp::export]]
 NumericVector rcpp_fused_row_max(List cols, int threads = 1) {
-  int n = 0, k = 0;
-  auto ptrs = extract_pointers(cols, n, k);
-  if (n == 0 || k == 0) return NumericVector(0);
-  NumericVector out(n);
-  evofe::fused_row_max_impl(ptrs, k, n, out.begin(), threads);
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_row_max_impl(view.ptrs, view.k, view.n, out.begin(), threads);
+  return out;
+}
+
+//' Fast C++ Row-wise Sample Standard Deviation
+//' @keywords internal
+// [[Rcpp::export]]
+NumericVector rcpp_fused_row_sd(List cols, int threads = 1) {
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_row_sd_impl(view.ptrs, view.k, view.n, out.begin(), threads);
   return out;
 }
 
@@ -61,11 +80,10 @@ NumericVector rcpp_fused_row_max(List cols, int threads = 1) {
 //' @keywords internal
 // [[Rcpp::export]]
 NumericVector rcpp_fused_geometric_mean(List cols, double eps = 1e-6, int threads = 1) {
-  int n = 0, k = 0;
-  auto ptrs = extract_pointers(cols, n, k);
-  if (n == 0 || k == 0) return NumericVector(0);
-  NumericVector out(n);
-  evofe::fused_geometric_mean_impl(ptrs, k, n, eps, out.begin(), threads);
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_geometric_mean_impl(view.ptrs, view.k, view.n, eps, out.begin(), threads);
   return out;
 }
 
@@ -73,11 +91,10 @@ NumericVector rcpp_fused_geometric_mean(List cols, double eps = 1e-6, int thread
 //' @keywords internal
 // [[Rcpp::export]]
 NumericVector rcpp_fused_harmonic_mean(List cols, double eps = 1e-6, int threads = 1) {
-  int n = 0, k = 0;
-  auto ptrs = extract_pointers(cols, n, k);
-  if (n == 0 || k == 0) return NumericVector(0);
-  NumericVector out(n);
-  evofe::fused_harmonic_mean_impl(ptrs, k, n, eps, out.begin(), threads);
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_harmonic_mean_impl(view.ptrs, view.k, view.n, eps, out.begin(), threads);
   return out;
 }
 
@@ -85,11 +102,10 @@ NumericVector rcpp_fused_harmonic_mean(List cols, double eps = 1e-6, int threads
 //' @keywords internal
 // [[Rcpp::export]]
 NumericVector rcpp_fused_pythagorean_imbalance(List cols, double eps = 1e-6, int threads = 1) {
-  int n = 0, k = 0;
-  auto ptrs = extract_pointers(cols, n, k);
-  if (n == 0 || k == 0) return NumericVector(0);
-  NumericVector out(n);
-  evofe::fused_pythagorean_imbalance_impl(ptrs, k, n, eps, out.begin(), threads);
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_pythagorean_imbalance_impl(view.ptrs, view.k, view.n, eps, out.begin(), threads);
   return out;
 }
 
@@ -97,11 +113,10 @@ NumericVector rcpp_fused_pythagorean_imbalance(List cols, double eps = 1e-6, int
 //' @keywords internal
 // [[Rcpp::export]]
 NumericVector rcpp_fused_relative_rating(List cols, int threads = 1) {
-  int n = 0, k = 0;
-  auto ptrs = extract_pointers(cols, n, k);
-  if (n == 0 || k == 0) return NumericVector(0);
-  NumericVector out(n);
-  evofe::fused_relative_rating_impl(ptrs, k, n, out.begin(), threads);
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_relative_rating_impl(view.ptrs, view.k, view.n, out.begin(), threads);
   return out;
 }
 
@@ -124,7 +139,7 @@ List rcpp_fit_yeo_johnson(NumericVector x) {
 NumericVector rcpp_apply_yeo_johnson(NumericVector x, double lambda, double mean, double sd, int threads = 1) {
   int n = x.size();
   if (n == 0) return NumericVector(0);
-  NumericVector out(n);
+  NumericVector out(no_init(n));
   evofe::apply_yeo_johnson_impl(x.begin(), n, lambda, mean, sd, out.begin(), threads);
   return out;
 }
@@ -149,7 +164,7 @@ List rcpp_fit_box_cox(NumericVector x) {
 NumericVector rcpp_apply_box_cox(NumericVector x, double lambda, double shift, double mean, double sd, int threads = 1) {
   int n = x.size();
   if (n == 0) return NumericVector(0);
-  NumericVector out(n);
+  NumericVector out(no_init(n));
   evofe::apply_box_cox_impl(x.begin(), n, lambda, shift, mean, sd, out.begin(), threads);
   return out;
 }
@@ -162,7 +177,7 @@ SEXP rcpp_sanitize_numeric_vec(SEXP x) {
   R_xlen_t n = Rf_xlength(x);
   if (n == 0) return x;
   const double MAX_FLOAT = 3.402823e38;
-  double* ptr = REAL(x);
+  const double* ptr = REAL_RO(x);
 
   // Fast scan to first non-finite (non-NA) or out-of-range value
   R_xlen_t first_bad = -1;
@@ -177,7 +192,7 @@ SEXP rcpp_sanitize_numeric_vec(SEXP x) {
     return x; // Already 100% clean: zero allocation, zero copy
   }
 
-  SEXP out = MAYBE_REFERENCED(x) ? PROTECT(Rf_duplicate(x)) : x;
+  SEXP out = (MAYBE_REFERENCED(x) || ALTREP(x)) ? PROTECT(Rf_duplicate(x)) : x;
   double* out_ptr = REAL(out);
   for (R_xlen_t i = first_bad; i < n; ++i) {
     double v = out_ptr[i];
@@ -195,10 +210,7 @@ SEXP rcpp_sanitize_numeric_vec(SEXP x) {
 SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
   if (Rf_isNull(x)) return R_NilValue;
   const double MAX_FLOAT = 3.402823e38;
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = evofe::clamp_omp_threads(threads);
 
   // Case 1: Input is already a matrix (double, integer, or logical)
   if (Rf_isMatrix(x)) {
@@ -246,7 +258,10 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
         }
         if (all_clean) {
           if (!MAYBE_REFERENCED(x) && !ALTREP(x)) {
-            Rf_setAttrib(x, Rf_install("sanitized"), Rf_ScalarLogical(1));
+            SEXP sym_sanitized = Rf_install("sanitized");
+            SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
+            Rf_setAttrib(x, sym_sanitized, lgl_true);
+            UNPROTECT(1);
           }
           return x;
         }
@@ -263,7 +278,7 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
         std::memcpy(dst, src, copy_prefix * sizeof(double));
       }
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if ((total - copy_prefix) >= 16384)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && (total - copy_prefix) >= 32768u)
 #endif
       for (size_t i = copy_prefix; i < total; ++i) {
         double v = src[i];
@@ -272,7 +287,7 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
     } else {
       const int* src = (type == LGLSXP) ? LOGICAL(x) : INTEGER(x);
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (total >= 16384)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && total >= 32768u)
 #endif
       for (size_t i = 0; i < total; ++i) {
         int v = src[i];
@@ -284,11 +299,15 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
     if (!Rf_isNull(dn)) {
       Rf_setAttrib(out, R_DimNamesSymbol, dn);
     }
-    SEXP cat_schema = Rf_getAttrib(x, Rf_install("cat_schema"));
+    SEXP sym_cat_schema = Rf_install("cat_schema");
+    SEXP cat_schema = Rf_getAttrib(x, sym_cat_schema);
     if (!Rf_isNull(cat_schema)) {
-      Rf_setAttrib(out, Rf_install("cat_schema"), cat_schema);
+      Rf_setAttrib(out, sym_cat_schema, cat_schema);
     }
-    Rf_setAttrib(out, Rf_install("sanitized"), Rf_ScalarLogical(1));
+    SEXP sym_sanitized = Rf_install("sanitized");
+    SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
+    Rf_setAttrib(out, sym_sanitized, lgl_true);
+    UNPROTECT(1);
     return out;
   }
 
@@ -342,7 +361,7 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
     size_t total = static_cast<size_t>(n) * static_cast<size_t>(p);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (total >= 16384 && p >= 2)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && total >= 32768u && p >= 2)
 #endif
     for (int j = 0; j < p; ++j) {
       double* col_dst = dst_base + static_cast<size_t>(j) * static_cast<size_t>(n);
@@ -387,15 +406,20 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
         SET_VECTOR_ELT(cs_levels, k, lvls);
         cs_cards[k] = Rf_length(lvls);
       }
+      cs_levels.attr("names") = cs_names;
       List cat_schema = List::create(
         _["cols"] = cs_cols,
         _["names"] = cs_names,
         _["levels"] = cs_levels,
         _["cardinalities"] = cs_cards
       );
-      Rf_setAttrib(out, Rf_install("cat_schema"), cat_schema);
+      SEXP sym_cat_schema = Rf_install("cat_schema");
+      Rf_setAttrib(out, sym_cat_schema, cat_schema);
     }
-    Rf_setAttrib(out, Rf_install("sanitized"), Rf_ScalarLogical(1));
+    SEXP sym_sanitized = Rf_install("sanitized");
+    SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
+    Rf_setAttrib(out, sym_sanitized, lgl_true);
+    UNPROTECT(1);
     return out;
   }
 
@@ -437,10 +461,7 @@ List rcpp_impute_and_col_stats(NumericMatrix x,
     }
   }
 
-  int n_threads = (threads > 0) ? threads : 1;
-#if defined(_OPENMP)
-  n_threads = std::min(n_threads, omp_get_max_threads());
-#endif
+  int n_threads = evofe::clamp_omp_threads(threads);
 
   const double* src_base = x.begin();
   double* means_ptr = col_means.begin();
@@ -449,7 +470,7 @@ List rcpp_impute_and_col_stats(NumericMatrix x,
   size_t total = static_cast<size_t>(N) * static_cast<size_t>(p);
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (p >= 2 && total >= 4096)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && p >= 2 && total >= 32768u)
 #endif
   for (int j = 0; j < p; ++j) {
     const double* src_col = src_base + static_cast<size_t>(j) * static_cast<size_t>(N);
@@ -536,7 +557,7 @@ List rcpp_impute_and_col_stats(NumericMatrix x,
   double* dst_base = out.begin();
 
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) schedule(static) if (p >= 2 && total >= 4096)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && p >= 2 && total >= 32768u)
 #endif
   for (int j = 0; j < p; ++j) {
     const double* src_col = src_base + static_cast<size_t>(j) * static_cast<size_t>(N);
