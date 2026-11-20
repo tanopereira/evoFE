@@ -480,7 +480,8 @@ confirm_top_k_candidates <- function(confirm_top_k, best_ind, pop = NULL,
   seen_keys <- character(0)
   finalists <- list()
   for (cand in valid_pool) {
-    k_str <- individual_to_cache_key(cand)
+    ev_c <- if (!is.null(cand$evaluator)) cand$evaluator else evaluator_main
+    k_str <- paste0(ev_c, "::", individual_to_cache_key(cand))
     if (!(k_str %in% seen_keys)) {
       seen_keys <- c(seen_keys, k_str)
       finalists[[length(finalists) + 1L]] <- cand

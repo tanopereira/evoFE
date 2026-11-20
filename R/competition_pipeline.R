@@ -707,7 +707,9 @@
   all_num_cols <- setdiff(available_cols[vapply(view_dt[, available_cols, with = FALSE], is.numeric, logical(1L))], all_dt_cols)
   all_cat_cols <- setdiff(available_cols, c(all_num_cols, all_dt_cols))
 
-  .eval_view_cols <- function(cols, base_ev, ev_fast_evolve_args, seed_genes_ev = NULL, need_imp = FALSE) {
+  .eval_view_cols <- function(cols, base_ev, ev_fast_evolve_args, seed_genes_ev = NULL, need_imp = FALSE,
+                              eval_fold_ids = fold_ids, eval_shared_folds = shared_folds,
+                              eval_v_folds = v_folds, eval_state_cache = view_state_cache) {
     active_seed_genes <- if (!is.null(seed_genes_ev) && length(seed_genes_ev) > 0L) {
       normalize_seed_genes(seed_genes_ev, cols)
     } else {
@@ -727,13 +729,13 @@
       data = view_dt,
       target_col = target_col,
       task = task,
-      cv_folds = v_folds,
+      cv_folds = eval_v_folds,
       evaluation_strategy = "cv",
       evaluator = base_ev,
-      fold_ids = fold_ids,
-      shared_folds = shared_folds,
+      fold_ids = eval_fold_ids,
+      shared_folds = eval_shared_folds,
       shared_full = shared_full,
-      state_cache = view_state_cache,
+      state_cache = eval_state_cache,
       threads = threads,
       metric = metric,
       verbose = FALSE,
@@ -757,7 +759,63 @@
       evaluated$fitness
     }
     if (!is.finite(score)) score <- -Inf
-    list(cols = cols, score = score, importances = evaluated$importances, n_cols = length(cols))
+    list(
+      cols = cols,
+      score = score,
+      fold_metrics = evaluated$fold_metrics,
+      importances = evaluated$importances,
+      n_cols = length(cols)
+    )
+  }
+
+  .pick_parsimonious_view <- function(cands_list) {
+    if (length(cands_list) == 1L) return(cands_list[[1L]])
+    ord_n <- order(vapply(cands_list, function(c) c$n_cols, integer(1)))
+    ordered <- cands_list[ord_n]
+    best_c <- ordered[[1L]]
+    for (k in seq_along(ordered)[-1L]) {
+      cand <- ordered[[k]]
+      if (!is.finite(best_c$score)) {
+        if (is.finite(cand$score) || cand$n_cols < best_c$n_cols) best_c <- cand
+        next
+      }
+      if (!is.finite(cand$score)) next
+      margin <- 1e-12
+      if (cand$n_cols > best_c$n_cols && !is.null(cand$fold_metrics) && !is.null(best_c$fold_metrics) &&
+          length(cand$fold_metrics) == length(best_c$fold_metrics)) {
+        d <- cand$fold_metrics - best_c$fold_metrics
+        fin <- is.finite(d)
+        if (sum(fin) >= 2L) {
+          se_pair <- stats::sd(d[fin]) / sqrt(sum(fin))
+          if (is.finite(se_pair) && se_pair > 0) {
+            margin <- max(1e-12, 0.25 * se_pair)
+          }
+        }
+      }
+      if (cand$score > best_c$score + margin) {
+        best_c <- cand
+      }
+    }
+    best_c
+  }
+
+  # Independent 2-fold split for unbiased importance ranking (avoids in-sample view optimism)
+  fold_ids_imp <- NULL
+  shared_folds_imp <- NULL
+  imp_state_cache <- NULL
+  v_folds_imp <- 2L
+  if (!identical(cv_strategy, "time") && nrow(view_dt) >= 12L) {
+    f_imp_cand <- with_seed(seed + 317L, {
+      .build_cv_folds(
+        view_dt, v_folds_imp, cv_strategy, time_col, group_col,
+        target_col = target_col, task = task
+      )
+    })
+    if (length(unique(f_imp_cand)) >= 2L) {
+      fold_ids_imp <- f_imp_cand
+      shared_folds_imp <- .build_shared_folds(view_dt, fold_ids_imp)
+      imp_state_cache <- new.env(hash = TRUE, parent = view_state_cache)
+    }
   }
 
   views_list <- vector("list", length(active_evaluators))
@@ -774,74 +832,118 @@
     ev_seed_genes <- if (!is.null(sup_seed_genes)) sup_seed_genes[[ev]] else NULL
     ev_req_cols <- if (!is.null(sup_input_cols)) intersect(sup_input_cols[[ev]], available_cols) else character(0)
 
-    res_mega <- .eval_view_cols(available_cols, base_ev, ev_fast_evolve_args, seed_genes_ev = ev_seed_genes, need_imp = TRUE)
-
     own_cols <- unique(c(.extract_recipe_view_cols(ev, stage2_recipes, scout_ens, available_cols), ev_req_cols))
+    use_indep_imp <- !is.null(fold_ids_imp) && length(available_cols) > max(length(own_cols), 3L)
+
+    res_mega <- .eval_view_cols(
+      available_cols, base_ev, ev_fast_evolve_args,
+      seed_genes_ev = ev_seed_genes, need_imp = !use_indep_imp
+    )
+
     res_own <- if (setequal(own_cols, available_cols)) {
-      list(cols = available_cols, score = res_mega$score, n_cols = length(available_cols))
+      list(
+        cols = available_cols,
+        score = res_mega$score,
+        fold_metrics = res_mega$fold_metrics,
+        n_cols = length(available_cols)
+      )
     } else {
       .eval_view_cols(own_cols, base_ev, ev_fast_evolve_args, seed_genes_ev = ev_seed_genes, need_imp = FALSE)
     }
 
+    imp_rank <- if (use_indep_imp) {
+      .eval_view_cols(
+        available_cols, base_ev, ev_fast_evolve_args,
+        seed_genes_ev = ev_seed_genes, need_imp = TRUE,
+        eval_fold_ids = fold_ids_imp, eval_shared_folds = shared_folds_imp,
+        eval_v_folds = v_folds_imp, eval_state_cache = imp_state_cache
+      )$importances
+    } else {
+      res_mega$importances
+    }
+    if (use_indep_imp && (is.null(imp_rank) || length(imp_rank) == 0L)) {
+      imp_rank <- .eval_view_cols(
+        available_cols, base_ev, ev_fast_evolve_args,
+        seed_genes_ev = ev_seed_genes, need_imp = TRUE
+      )$importances
+    }
+
     res_pruned <- NULL
-    imp <- res_mega$importances
-    if (!is.null(imp) && length(imp) > 0L) {
-      imp <- imp[intersect(names(imp), available_cols)]
+    if (!is.null(imp_rank) && length(imp_rank) > 0L) {
+      imp <- imp_rank[intersect(names(imp_rank), available_cols)]
       imp <- imp[is.finite(imp)]
       if (length(imp) > 0L) {
         imp_pos <- pmax(imp, 0)
         imp_sum <- sum(imp_pos)
-        rel_imp <- if (imp_sum > 0) imp_pos / imp_sum else imp
-        imp_thresh <- getOption("evoFE.importance_threshold", 0.002)
-        eff_thresh <- max(imp_thresh, 0.10 / length(available_cols))
-        pruned_cols <- names(rel_imp)[rel_imp >= eff_thresh]
-        min_keep <- min(length(own_cols), length(available_cols))
-        if (length(pruned_cols) < min_keep) {
-          ord <- names(sort(rel_imp, decreasing = TRUE))
-          pruned_cols <- ord[seq_len(min(min_keep, length(ord)))]
-        }
-        pruned_cols <- intersect(available_cols, unique(c(pruned_cols, ev_req_cols)))
-        if (length(pruned_cols) > 0L && length(pruned_cols) < length(available_cols)) {
-          if (setequal(pruned_cols, own_cols)) {
-            res_pruned <- list(cols = own_cols, score = res_own$score, n_cols = length(own_cols))
-          } else {
-            res_pruned <- .eval_view_cols(pruned_cols, base_ev, ev_fast_evolve_args, seed_genes_ev = ev_seed_genes, need_imp = FALSE)
+        if (imp_sum > 0) {
+          rel_imp <- imp_pos / imp_sum
+          rel_sorted <- sort(rel_imp, decreasing = TRUE)
+          cum_imp <- cumsum(rel_sorted)
+          min_keep <- max(2L, min(5L, length(own_cols), length(available_cols)))
+          idx95 <- which(cum_imp >= 0.95)[1L]
+          n95 <- if (is.na(idx95)) length(rel_sorted) else max(min_keep, idx95)
+          idx85 <- which(cum_imp >= 0.85)[1L]
+          n85 <- if (is.na(idx85)) length(rel_sorted) else max(min_keep, idx85)
+
+          cand_sets <- list(
+            names(rel_sorted)[seq_len(min(n95, length(rel_sorted)))],
+            names(rel_sorted)[seq_len(min(n85, length(rel_sorted)))]
+          )
+          cross_cols <- setdiff(available_cols, own_cols)
+          if (length(cross_cols) > 0L) {
+            rel_cross <- rel_imp[intersect(cross_cols, names(rel_imp))]
+            rel_cross <- sort(rel_cross[rel_cross > 0], decreasing = TRUE)
+            if (length(rel_cross) > 0L) {
+              n_cross <- min(length(rel_cross), max(3L, min(15L, as.integer(floor(0.25 * length(cross_cols))))))
+              cand_sets[[length(cand_sets) + 1L]] <- c(own_cols, names(rel_cross)[seq_len(n_cross)])
+            }
+          }
+
+          pruned_cands <- list()
+          seen_keys <- character(0)
+          for (raw_set in cand_sets) {
+            pcols <- intersect(available_cols, unique(c(raw_set, ev_req_cols)))
+            if (length(pcols) == 0L || setequal(pcols, available_cols) || setequal(pcols, own_cols)) next
+            pkey <- paste(sort(pcols), collapse = "\r")
+            if (pkey %in% seen_keys) next
+            seen_keys <- c(seen_keys, pkey)
+            eval_p <- .eval_view_cols(pcols, base_ev, ev_fast_evolve_args, seed_genes_ev = ev_seed_genes, need_imp = FALSE)
+            pruned_cands[[length(pruned_cands) + 1L]] <- list(
+              type = "mega_pruned",
+              cols = eval_p$cols,
+              score = eval_p$score,
+              fold_metrics = eval_p$fold_metrics,
+              n_cols = eval_p$n_cols
+            )
+          }
+          if (length(pruned_cands) > 0L) {
+            res_pruned <- .pick_parsimonious_view(pruned_cands)
           }
         }
       }
     }
 
     candidates <- list(
-      own = list(type = "own", cols = own_cols, score = res_own$score, n_cols = length(own_cols)),
-      mega = list(type = "mega", cols = available_cols, score = res_mega$score, n_cols = length(available_cols))
+      own = list(
+        type = "own",
+        cols = own_cols,
+        score = res_own$score,
+        fold_metrics = res_own$fold_metrics,
+        n_cols = length(own_cols)
+      ),
+      mega = list(
+        type = "mega",
+        cols = available_cols,
+        score = res_mega$score,
+        fold_metrics = res_mega$fold_metrics,
+        n_cols = length(available_cols)
+      )
     )
     if (!is.null(res_pruned)) {
-      candidates$mega_pruned <- list(
-        type = "mega_pruned",
-        cols = res_pruned$cols,
-        score = res_pruned$score,
-        n_cols = res_pruned$n_cols
-      )
+      candidates$mega_pruned <- res_pruned
     }
 
-    best_cand <- candidates[[1L]]
-    for (nm in names(candidates)[-1L]) {
-      cand <- candidates[[nm]]
-      is_better <- if (!is.finite(best_cand$score)) {
-        is.finite(cand$score) || cand$n_cols < best_cand$n_cols
-      } else if (!is.finite(cand$score)) {
-        FALSE
-      } else if (cand$score > best_cand$score + 1e-12) {
-        TRUE
-      } else if (abs(cand$score - best_cand$score) <= 1e-12 && cand$n_cols < best_cand$n_cols) {
-        TRUE
-      } else {
-        FALSE
-      }
-      if (is_better) {
-        best_cand <- cand
-      }
-    }
+    best_cand <- .pick_parsimonious_view(candidates)
 
     views_list[[ev]] <- list(
       evaluator = ev,
@@ -1162,7 +1264,8 @@ run_competition_pipeline <- function(
 
   old_red <- getOption("evoFE.redundancy_cor_threshold")
   old_imp <- getOption("evoFE.importance_threshold")
-  options(evoFE.redundancy_cor_threshold = 0.99, evoFE.importance_threshold = 0.002)
+  if (is.null(old_red)) options(evoFE.redundancy_cor_threshold = 0.99)
+  if (is.null(old_imp)) options(evoFE.importance_threshold = 0.002)
   on.exit(options(evoFE.redundancy_cor_threshold = old_red, evoFE.importance_threshold = old_imp), add = TRUE)
 
   y_vec <- train[[target_col]]
@@ -1178,7 +1281,8 @@ run_competition_pipeline <- function(
   resolved_ens_metric <- if (!is.null(ensemble_metric)) {
     validate_metric(ensemble_metric, resolved_task)
     canonical_metric_name(ensemble_metric, resolved_task)
-  } else if (isTRUE(rank_average) && !metric_is_rank_invariant(resolved_metric, resolved_task) && resolved_task == "classification") {
+  } else if (isTRUE(rank_average) && !metric_is_rank_invariant(resolved_metric, resolved_task) &&
+             resolved_task %in% c("classification", "multiclass")) {
     "auc"
   } else {
     resolved_metric

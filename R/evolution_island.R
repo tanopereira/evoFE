@@ -29,10 +29,18 @@ initialize_island_populations <- function(islands, pop_size, numeric_cols, categ
     # INVARIANT: set.seed is called ONLY here in the island evolution lifecycle.
     if (!is.null(seed)) set.seed(seed + 1000L * j)
     trans_j <- if (is.list(allowed_transformers)) allowed_transformers[[j]] else allowed_transformers
+    imp_j <- if (length(island_baseline_inds) >= j && !is.null(island_baseline_inds[[j]]) &&
+                 length(island_baseline_inds[[j]]$importances) > 0L) {
+      island_baseline_inds[[j]]$importances
+    } else if (!is.null(baseline_ind)) {
+      baseline_ind$importances
+    } else {
+      NULL
+    }
     pop_list[[j]] <- initialize_population(
       pop_size, numeric_cols, categorical_cols,
       datetime_cols = datetime_cols,
-      initial_genes = 2, task = task, importances = baseline_ind$importances,
+      initial_genes = 2, task = task, importances = imp_j,
       allowed_transformers = trans_j,
       mask_temp_factor = mask_temp_factor,
       mask_raw_at_init = mask_raw_at_init,

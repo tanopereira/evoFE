@@ -1,3 +1,66 @@
+#' Smooth Quantile-Interpolation Mapper with Exponential Tail Extrapolation
+#'
+#' Maps test-time predictions to strictly monotone (0, 1) percentile scores using
+#' at most \code{max_knots} quantile knots and exponential tails beyond \code{[min, max]}.
+#'
+#' @keywords internal
+#' @noRd
+.make_smooth_rank_mapper <- function(vp, max_knots = 2048L) {
+  v <- sort(as.numeric(vp[is.finite(vp)]))
+  n <- length(v)
+  if (n == 0L) {
+    return(function(x) rep(0.5, length(x)))
+  }
+  if (n == 1L) {
+    v0 <- v[1L]
+    return(function(x) {
+      d <- as.numeric(x) - v0
+      out <- 0.5 + 0.49 * tanh(d)
+      out[!is.finite(out)] <- 0.5
+      out
+    })
+  }
+  probs_all <- (seq_len(n) - 0.5) / n
+  u_x <- unique(v)
+  if (length(u_x) == 1L) {
+    v0 <- u_x[1L]
+    return(function(x) {
+      d <- as.numeric(x) - v0
+      out <- 0.5 + 0.49 * tanh(d)
+      out[!is.finite(out)] <- 0.5
+      out
+    })
+  }
+  m_u <- match(v, u_x)
+  u_p <- as.numeric(tapply(probs_all, m_u, mean))
+  if (length(u_x) > max_knots) {
+    keep <- unique(as.integer(round(seq.int(1L, length(u_x), length.out = max_knots))))
+    u_x <- u_x[keep]
+    u_p <- u_p[keep]
+  }
+  x_min <- u_x[1L]
+  x_max <- u_x[length(u_x)]
+  y_min <- u_p[1L]
+  y_max <- u_p[length(u_p)]
+  iqr_s <- max(1e-8, stats::IQR(v, na.rm = TRUE), (x_max - x_min) * 0.1)
+  rm(v, probs_all, m_u)
+  force(u_x); force(u_p); force(x_min); force(x_max); force(y_min); force(y_max); force(iqr_s)
+  function(new_p) {
+    xp <- as.numeric(new_p)
+    out <- stats::approx(x = u_x, y = u_p, xout = xp, method = "linear", rule = 2L, ties = "ordered")$y
+    lo <- is.finite(xp) & (xp < x_min)
+    if (any(lo)) {
+      out[lo] <- y_min * exp(-((x_min - xp[lo]) / iqr_s))
+    }
+    hi <- is.finite(xp) & (xp > x_max)
+    if (any(hi)) {
+      out[hi] <- 1.0 - (1.0 - y_max) * exp(-((xp[hi] - x_max) / iqr_s))
+    }
+    out[!is.finite(xp)] <- 0.5
+    out
+  }
+}
+
 #' Caruana, Stacked, and Equal-Weight Island Ensembling
 #'
 #' Performs ensemble selection over the validation/out-of-fold predictions from evolved
@@ -222,7 +285,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   # evaluating that metric on uniform percentile ranks is mathematically meaningless.
   # Automatically switch the ensembling evaluation metric to AUC for classification so that
   # the reported ensemble fitness reflects the true rank-concordance (AUC).
-  if (isTRUE(rank_average) && !metric_is_rank_invariant(metric, task) && task == "classification") {
+  if (isTRUE(rank_average) && !metric_is_rank_invariant(metric, task) && task %in% c("classification", "multiclass")) {
     metric <- "auc"
   }
   eff_space <- .resolve_stack_space(stack_space, task, metric, rank_average)
@@ -483,19 +546,9 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       seed = seed,
       num_class = num_class,
       rank_average = rank_average,
+      stack_space = eff_space,
       verbose = verbose
     )
-    if (identical(eff_space, "logit") && task %in% c("classification", "multiclass")) {
-      preds_for_blend <- if (isTRUE(rank_average)) lapply(val_preds_list, rank_transform_predictions) else val_preds_list
-      ens_preds <- .blend_ensemble_preds(preds_for_blend, selection_res$weights, stack_space = eff_space)
-      if (!is.null(ens_preds)) {
-        selection_res$final_fitness <- if (task == "multiclass") {
-          compute_metric(y_val, ens_preds, task, metric, num_class, threads = threads)
-        } else {
-          compute_metric(y_val, ens_preds, task, metric, threads = threads)
-        }
-      }
-    }
   } else if (method == "stack") {
     if (!requireNamespace("glmnet", quietly = TRUE)) {
       stop("Package 'glmnet' is required for method = \"stack\". ",
@@ -571,7 +624,10 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   # Apples-to-apples comparison: ensemble fitness is an unpenalized validation
   # metric, so compare against the island's raw (unpenalized) validation score
   # evaluated under the same ensembling metric.
-  single_best_fitness <- if (!is.null(y_val) && length(val_preds_list) > 0L) {
+  vp_row_counts <- vapply(val_preds_list, function(p) {
+    if (is.matrix(p)) nrow(p) else length(p)
+  }, integer(1))
+  single_best_fitness <- if (!is.null(y_val) && length(val_preds_list) > 0L && all(vp_row_counts == length(y_val))) {
     max(vapply(val_preds_list, function(vp) {
       if (is.null(vp) || length(vp) == 0L) return(-Inf)
       mask <- if (is.matrix(vp)) !is.na(vp[, 1]) & !is.na(y_val) else !is.na(vp) & !is.na(y_val)
@@ -851,7 +907,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     }
   }
 
-  # Compute validation ECDFs per island for calibrated test-time rank transformation
+  # Compute smooth quantile-interpolation mappers per island for calibrated test-time rank transformation
   rank_ecdfs <- NULL
   if (isTRUE(rank_average)) {
     rank_ecdfs <- list()
@@ -860,33 +916,14 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       vp <- val_preds_list[[i]]
       ecdf_item <- if (is.matrix(vp)) {
         lapply(seq_len(ncol(vp)), function(j) {
-          stats::ecdf(vp[!is.na(vp[, j]), j])
+          .make_smooth_rank_mapper(vp[, j])
         })
       } else {
-        stats::ecdf(vp[!is.na(vp)])
+        .make_smooth_rank_mapper(vp)
       }
-      if (!is.null(nm)) rank_ecdfs[[as.character(nm)]] <- ecdf_item
-      rank_ecdfs[[as.character(i)]] <- ecdf_item
+      key_nm <- if (!is.null(nm) && nzchar(nm)) as.character(nm) else as.character(i)
+      rank_ecdfs[[key_nm]] <- ecdf_item
     }
-  }
-
-  calibrator <- NULL
-  if (isTRUE(train_models) && !isTRUE(rank_average) && is.character(metric) && length(metric) == 1L &&
-      metric %in% c("ts_refinement", "cal_rmse", "cal_mae", "f1", "mcc", "balanced_accuracy", "accuracy", "qwk") &&
-      length(active_names) > 0) {
-    ens_val_preds <- .blend_ensemble_preds(
-      val_preds_list[active_names],
-      weights[active_names],
-      stack_space = eff_space
-    )
-    calibrator <- fit_post_calibrator(
-      y_true = y_val,
-      y_pred = ens_val_preds,
-      task = task,
-      metric = metric,
-      num_class = num_class,
-      threads = threads
-    )
   }
 
   res_blender <- NULL
@@ -911,10 +948,38 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       residual_blender = residual_blender,
       fold_partition = stored_folds,
       active_cat_schemas = if (length(active_cat_schemas) > 0L) active_cat_schemas else NULL,
+      base_oof = selection_res$pooled_preds,
+      rank_average = rank_average,
       seed = seed,
       threads = threads,
       verbose = verbose
     )
+  }
+
+  calibrator <- NULL
+  if (isTRUE(train_models) && !isTRUE(rank_average) && is.character(metric) && length(metric) == 1L &&
+      metric %in% c("ts_refinement", "cal_rmse", "cal_mae", "f1", "mcc", "balanced_accuracy", "accuracy", "qwk") &&
+      length(active_names) > 0) {
+    ens_val_preds <- if (!is.null(res_blender) && !is.null(res_blender$oof_preds)) {
+      res_blender$oof_preds
+    } else {
+      .blend_ensemble_preds(
+        val_preds_list[active_names],
+        weights[active_names],
+        stack_space = eff_space
+      )
+    }
+    calibrator <- fit_post_calibrator(
+      y_true = y_val,
+      y_pred = ens_val_preds,
+      task = task,
+      metric = metric,
+      num_class = num_class,
+      threads = threads
+    )
+  }
+  if (!is.null(res_blender)) {
+    res_blender$oof_preds <- NULL
   }
 
   structure(

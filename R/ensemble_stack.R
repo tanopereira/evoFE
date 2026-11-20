@@ -209,9 +209,20 @@
       if (is.null(cls_coefs)) return(NULL)
       mat <- do.call(cbind, lapply(cls_coefs, function(m) as.numeric(m)[-1]))
       mat <- pmax(mat, 0)
-      vapply(seq_len(n_candidates), function(j) {
-        sum(mat[col_start[j]:col_end[j], , drop = FALSE]) / ncol(mat)
+      k_cls <- ncol(mat)
+      diag_w <- vapply(seq_len(n_candidates), function(j) {
+        cols_j <- col_start[j]:col_end[j]
+        k_use <- min(length(cols_j), k_cls)
+        if (k_use == 0L) return(0.0)
+        sum(vapply(seq_len(k_use), function(k) mat[cols_j[k], k], numeric(1))) / k_use
       }, numeric(1))
+      if (sum(diag_w) > 0) {
+        diag_w
+      } else {
+        vapply(seq_len(n_candidates), function(j) {
+          sum(mat[col_start[j]:col_end[j], , drop = FALSE]) / k_cls
+        }, numeric(1))
+      }
     } else {
       cf <- tryCatch(as.numeric(glmnet::coef.glmnet(fit, s = "lambda.min"))[-1], error = function(e) NULL)
       if (is.null(cf)) return(NULL)
@@ -290,7 +301,7 @@
             y = y_tr,
             family = fam,
             alpha = alpha,
-            standardize = FALSE,
+            standardize = TRUE,
             lambda = 0.01
           )
           if (fam != "multinomial") d_args$lower.limits <- 0
@@ -310,7 +321,7 @@
       y = y_tr,
       family = fam,
       alpha = alpha,
-      standardize = FALSE,
+      standardize = TRUE,
       foldid = make_foldid(y_tr, nf)
     )
     if (fam != "multinomial") args$lower.limits <- 0
@@ -323,7 +334,7 @@
           y = y_tr,
           family = fam,
           alpha = alpha,
-          standardize = FALSE,
+          standardize = TRUE,
           lambda = 0.01
         )
         if (fam != "multinomial") fb_args$lower.limits <- 0
@@ -332,9 +343,150 @@
     })
   }
 
+  cm <- if (is.character(metric) && length(metric) == 1L) canonical_metric_name(metric, task) else NULL
+  use_metric_opt <- is.function(metric) || is.null(cm) ||
+    !((task == "regression" && cm %in% c("rmse", "r2", "cal_rmse")) ||
+      (task %in% c("classification", "multiclass") && cm %in% c("logloss", "ts_refinement")))
+
+  fit_metric_weights <- function(rows) {
+    y_sub <- if (is.matrix(y_true)) y_true[rows, , drop = FALSE] else y_true[rows]
+    raw_sub <- lapply(val_preds_list, function(p) {
+      if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows]
+    })
+    work_sub <- lapply(preds_for_fit, function(p) {
+      if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows]
+    })
+    valid_sub <- !is.na(y_sub)
+    for (pv in work_sub) {
+      valid_sub <- valid_sub & (if (is.matrix(pv)) apply(is.finite(pv), 1L, all) else is.finite(pv))
+    }
+    if (!any(valid_sub)) {
+      return(fallback_weights(rows))
+    }
+    if (!all(valid_sub)) {
+      y_clean <- if (is.matrix(y_sub)) y_sub[valid_sub, , drop = FALSE] else y_sub[valid_sub]
+      raw_clean <- lapply(raw_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub])
+      work_clean <- lapply(work_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub])
+    } else {
+      y_clean <- y_sub
+      raw_clean <- raw_sub
+      work_clean <- work_sub
+    }
+
+    w0 <- tryCatch({
+      caruana_select(
+        y_true = y_clean,
+        val_preds_list = raw_clean,
+        task = task,
+        metric = metric,
+        rounds = 25L,
+        patience = 10L,
+        bag_samples = FALSE,
+        seed = if (!is.null(seed)) seed + length(rows) else NULL,
+        num_class = num_class,
+        rank_average = FALSE,
+        stack_space = resolved_space,
+        verbose = FALSE
+      )$weights
+    }, error = function(e) fallback_weights(rows))
+    w0 <- pmax(as.numeric(w0), 0.0)
+    if (!any(is.finite(w0)) || sum(w0) <= 0) w0 <- rep(1.0 / n_candidates, n_candidates)
+    w0 <- w0 / sum(w0)
+
+    use_logit_fit <- identical(resolved_space, "logit") && task %in% c("classification", "multiclass")
+    is_mat_sub <- is.matrix(work_clean[[1L]])
+    work_mat <- if (!is_mat_sub) do.call(cbind, work_clean) else NULL
+    eval_w <- function(w) {
+      pred <- if (!is_mat_sub) {
+        z <- as.numeric(work_mat %*% w)
+        if (use_logit_fit) .logit_to_prob(z) else z
+      } else {
+        out_m <- matrix(0.0, nrow = nrow(work_clean[[1L]]), ncol = ncol(work_clean[[1L]]))
+        for (j in seq_len(n_candidates)) {
+          if (w[j] > 0) out_m <- out_m + w[j] * work_clean[[j]]
+        }
+        colnames(out_m) <- colnames(work_clean[[1L]])
+        if (use_logit_fit) {
+          .logit_to_prob(out_m)
+        } else {
+          rs <- rowSums(out_m)
+          pos <- is.finite(rs) & rs > 0
+          if (any(pos)) out_m[pos, ] <- out_m[pos, , drop = FALSE] / rs[pos]
+          out_m
+        }
+      }
+      sc <- tryCatch(
+        if (is_mat_sub) compute_metric(y_clean, pred, task = task, metric = metric, num_class = num_class)
+        else compute_metric(y_clean, pred, task = task, metric = metric),
+        error = function(e) -Inf
+      )
+      if (length(sc) != 1L || !is.finite(sc)) -Inf else sc
+    }
+
+    s0 <- eval_w(w0)
+    w_uni <- rep(1.0 / n_candidates, n_candidates)
+    s_uni <- eval_w(w_uni)
+    if (s_uni > s0) {
+      w_best <- w_uni
+      s_best <- s_uni
+    } else {
+      w_best <- w0
+      s_best <- s0
+    }
+
+    if (n_candidates >= 2L) {
+      u0 <- log(pmax(w_best, 1e-3))
+      opt <- tryCatch(
+        stats::optim(
+          par = u0,
+          fn = function(u) {
+            um <- u - max(u)
+            w <- exp(um)
+            w <- w / sum(w)
+            sc <- eval_w(w)
+            if (is.finite(sc)) -sc else 1e12
+          },
+          method = "Nelder-Mead",
+          control = list(maxit = min(150L, 30L * n_candidates))
+        ),
+        error = function(e) NULL
+      )
+      if (!is.null(opt) && is.finite(opt$value)) {
+        u_opt <- opt$par - max(opt$par)
+        w_opt <- exp(u_opt)
+        w_opt <- w_opt / sum(w_opt)
+        s_opt <- eval_w(w_opt)
+        if (is.finite(s_opt) && s_opt > s_best + 1e-12) {
+          w_best <- w_opt
+          s_best <- s_opt
+        }
+      }
+    }
+
+    if (any(w_best < 1e-4) && any(w_best >= 1e-4)) {
+      w_sp <- ifelse(w_best < 1e-4, 0.0, w_best)
+      w_sp <- w_sp / sum(w_sp)
+      s_sp <- eval_w(w_sp)
+      if (is.finite(s_sp) && s_sp >= s_best - 1e-12) {
+        w_best <- w_sp
+      }
+    }
+    stats::setNames(w_best, candidate_names)
+  }
+
+  fit_weights_fold <- function(rows) {
+    if (use_metric_opt) {
+      return(fit_metric_weights(rows))
+    }
+    fit <- fit_net(rows)
+    w <- aggregate_weights(fit)
+    if (is.null(w)) fallback_weights(rows) else w
+  }
+
   if (verbose) {
-    message(sprintf("  Stacking %d island models with non-negative elastic net (alpha = %.2f), nested over %d folds...",
-                    n_candidates, alpha, length(nest_folds)))
+    opt_label <- if (use_metric_opt) sprintf("metric-aware simplex (%s)", if (is.function(metric)) "custom" else metric) else sprintf("non-negative elastic net (alpha = %.2f)", alpha)
+    message(sprintf("  Stacking %d island models with %s, nested over %d folds...",
+                    n_candidates, opt_label, length(nest_folds)))
   }
 
   # Honest nested evaluation of the deployed procedure (scalar weights + weighted blending)
@@ -347,11 +499,7 @@
     te <- which(folds == f)
     tr <- which(folds != f)
 
-    w_f <- local({
-      fit <- fit_net(tr)
-      w <- aggregate_weights(fit)
-      if (is.null(w)) fallback_weights(tr) else w
-    })
+    w_f <- fit_weights_fold(tr)
 
     is_mat <- is.matrix(val_preds_list[[1]])
     preds_te <- blend_with(w_f, te)
@@ -379,11 +527,7 @@
   stack_cv_fitness <- eval_fitness(pooled_y, pooled_preds)
 
   # Final weights on all level-2 rows
-  final_w <- local({
-    fit <- fit_net(seq_len(n_obs))
-    w <- aggregate_weights(fit)
-    if (is.null(w)) fallback_weights(seq_len(n_obs)) else w
-  })
+  final_w <- fit_weights_fold(seq_len(n_obs))
   final_fitness <- eval_fitness(y_true, blend_with(final_w))
 
   if (verbose) {
@@ -394,7 +538,8 @@
     weights = final_w,
     history = NULL,
     final_fitness = final_fitness,
-    stack_cv_fitness = stack_cv_fitness
+    stack_cv_fitness = stack_cv_fitness,
+    pooled_preds = pooled_preds
   )
 }
 
@@ -420,6 +565,12 @@
 
   for (name in names(active_recipes)) {
     ind_i <- active_recipes[[name]]
+    if (is.null(fit_spec) && length(ind_i$genes) > 0L) {
+      t_flags <- .classify_tainted_genes(ind_i$genes)$tainted
+      if (any(t_flags)) {
+        ind_i$genes <- ind_i$genes[!t_flags]
+      }
+    }
     dt_i <- shallow_copy_dt(out_dt)
     res_i <- apply_individual(
       ind_i, dt_i, val_data = NULL, target_col = NULL,
@@ -535,15 +686,23 @@
                                   residual_blender = c("none", "lm", "spline_lm"),
                                   fold_partition = NULL,
                                   active_cat_schemas = NULL,
+                                  base_oof = NULL,
+                                  rank_average = FALSE,
                                   seed = NULL, threads = NULL, verbose = FALSE) {
   residual_blender <- match.arg(residual_blender)
   if (identical(residual_blender, "none")) return(NULL)
+  if (isTRUE(rank_average) && task %in% c("classification", "multiclass")) return(NULL)
   if (!requireNamespace("glmnet", quietly = TRUE)) {
     warning("Package 'glmnet' is required for residual_blender; skipping.")
     return(NULL)
   }
 
-  base_oof <- .blend_ensemble_preds(val_preds_list, weights, stack_space = stack_space)
+  n_y <- length(y_true)
+  use_provided_oof <- !is.null(base_oof) &&
+    (if (is.matrix(base_oof)) nrow(base_oof) == n_y && !any(!is.finite(base_oof)) else length(base_oof) == n_y && !any(!is.finite(base_oof)))
+  if (!use_provided_oof) {
+    base_oof <- .blend_ensemble_preds(val_preds_list, weights, stack_space = stack_space)
+  }
   if (is.null(base_oof)) return(NULL)
 
   fam <- switch(task,
@@ -656,7 +815,8 @@
       stack_space = stack_space,
       mode = residual_blender,
       base_score = base_score,
-      blender_score = blend_score
+      blender_score = blend_score,
+      oof_preds = oof_pred
     ),
     class = "evo_residual_blender"
   )

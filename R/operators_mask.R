@@ -29,7 +29,8 @@ sample_gene_inputs <- function(cols, n, importances = numeric(0), temperature = 
   if (has_imps) {
     vals <- importances[cols]
     vals[is.na(vals) | !is.finite(vals)] <- 0.0
-    weights <- exp(vals / temperature)
+    eff_temp <- max(1e-6, temperature / max(1.0, length(cols)))
+    weights <- exp((vals - max(vals)) / eff_temp)
     if (sum(weights) == 0 || any(is.na(weights))) {
       weights <- NULL
     }
@@ -53,12 +54,13 @@ recalculate_mask <- function(ind, importances = numeric(0), temperature = 1.0, v
   total_avail <- length(all_num) + length(all_cat) + length(all_date)
   if (total_avail == 0) return(ind)
   threshold <- 1.0 / total_avail
-  
+  eff_temp <- max(1e-6, temperature * threshold)
+
   sample_sigmoid <- function(cols) {
     if (length(cols) == 0) return(character(0))
     vals <- importances[cols]
     vals[is.na(vals) | !is.finite(vals)] <- 0.0
-    probs <- 1.0 / (1.0 + exp(-(vals - threshold) / temperature))
+    probs <- 1.0 / (1.0 + exp(-(vals - threshold) / eff_temp))
     keep <- stats::runif(length(cols)) < probs
     cols[keep]
   }
@@ -155,15 +157,13 @@ toggle_raw_feature <- function(ind, importances = numeric(0), temperature = 1.0,
     }
     
     if (op == "deactivate") {
-      weights <- sapply(active_cols, function(c) {
-        val <- if (c %in% names(importances)) importances[[c]] else 0.0
-        if (is.na(val) || !is.finite(val)) val <- 0.0
-        exp(-val / temperature)
-      })
-      
+      vals <- if (length(importances) > 0) importances[active_cols] else numeric(length(active_cols))
+      vals[is.na(vals) | !is.finite(vals)] <- 0.0
+      eff_temp <- max(1e-6, temperature / max(1.0, total_avail))
+      weights <- exp(-(vals - min(vals)) / eff_temp)
       weights[is.na(weights) | !is.finite(weights)] <- 0
       if (sum(weights) == 0) weights <- rep(1, length(weights))
-      
+
       col_to_deactivate <- sample(active_cols, 1, prob = weights)
       
       if (col_to_deactivate %in% active_num) {

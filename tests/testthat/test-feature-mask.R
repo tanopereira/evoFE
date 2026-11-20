@@ -226,23 +226,39 @@ test_that("toggle_raw_feature supports multi-column toggling via geometric distr
   }
 })
 
-test_that("multivariate sampling uses with-replacement and deduplication, concentrating on active columns", {
+test_that("multivariate sampling uses without-replacement and concentrates on active columns", {
   set.seed(42)
   cols <- paste0("col", 1:50)
   ind <- create_individual(numeric_cols = c("col1", "col2"), all_numeric_cols = cols)
-  
+
   imps <- rep(0.0, 50)
   names(imps) <- cols
   imps["col1"] <- 100.0
   imps["col2"] <- 100.0
-  
+
   ind_mut <- mutate(ind, force_add = TRUE, allowed_transformers = "pca", importances = imps, temperature = 0.01)
-  
+
   expect_gt(length(ind_mut$genes), 0)
   gene <- ind_mut$genes[[1]]
   expect_equal(gene$transformer_name, "pca")
   expect_equal(length(gene$input_cols), length(unique(gene$input_cols)))
-  expect_equal(sort(gene$input_cols), c("col1", "col2"))
+  expect_gte(length(gene$input_cols), 2L)
+  expect_true(all(c("col1", "col2") %in% gene$input_cols))
+
+  # With 10 active high-importance cols and 40 inactive zero-importance cols,
+  # total inactive weight stays capped (~5%) so sampled inputs stay concentrated on active cols.
+  active10 <- cols[1:10]
+  ind10 <- create_individual(numeric_cols = active10, all_numeric_cols = cols)
+  imps10 <- rep(0.0, 50)
+  names(imps10) <- cols
+  imps10[active10] <- 100.0
+  early_draws <- character(0)
+  for (i in 1:20) {
+    m <- mutate(ind10, force_add = TRUE, allowed_transformers = "pca", importances = imps10, temperature = 0.01)
+    ic <- m$genes[[1]]$input_cols
+    early_draws <- c(early_draws, ic[seq_len(min(length(ic), length(active10)))])
+  }
+  expect_gt(mean(early_draws %in% active10), 0.85)
 })
 
 test_that("apply_individual restores raw features to safety floor if all genes are pruned", {

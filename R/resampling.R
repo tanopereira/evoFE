@@ -421,133 +421,64 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     ))
   }
 
-  if (n_tr > 50000L || n_te > 50000L) {
+  is_sub <- (n_tr > 50000L || n_te > 50000L)
+  if (is_sub) {
     n_tr_sub <- min(n_tr, 50000L)
     n_te_sub <- min(n_te, 50000L)
     tr_sub_idx <- if (n_tr > n_tr_sub) as.integer(round(seq.int(1, n_tr, length.out = n_tr_sub))) else seq_len(n_tr)
     te_sub_idx <- if (n_te > n_te_sub) as.integer(round(seq.int(1, n_te, length.out = n_te_sub))) else seq_len(n_te)
-    tr_sub <- data.table::as.data.table(train_data)[tr_sub_idx, shared_cols, with = FALSE]
-    te_sub <- data.table::as.data.table(test_data)[te_sub_idx, shared_cols, with = FALSE]
-    n_sub_tr <- nrow(tr_sub)
-    n_sub_te <- nrow(te_sub)
-    n_tot <- n_sub_tr + n_sub_te
-    is_test <- c(rep(0.0, n_sub_tr), rep(1.0, n_sub_te))
-    x_list <- vector("list", length(shared_cols))
-    names(x_list) <- shared_cols
-    col_specs <- vector("list", length(shared_cols))
-    names(col_specs) <- shared_cols
-    feat_aucs <- numeric(length(shared_cols))
-    names(feat_aucs) <- shared_cols
-
-    for (col in shared_cols) {
-      v_tr <- tr_sub[[col]]
-      v_te <- te_sub[[col]]
-      is_num_col <- is.numeric(v_tr) || is.numeric(v_te) || inherits(v_tr, c("Date", "POSIXt"))
-      if (is_num_col) {
-        vec <- c(as.numeric(v_tr), as.numeric(v_te))
-        cat_keys <- NULL
-        cat_props <- NULL
-      } else {
-        c_all <- c(as.character(v_tr), as.character(v_te))
-        c_all[is.na(c_all)] <- ".NA"
-        u_c <- unique(c_all)
-        m_c <- match(c_all, u_c)
-        cnt_c <- tabulate(m_c, nbins = length(u_c))
-        cat_keys <- u_c
-        cat_props <- as.numeric(cnt_c) / n_tot
-        vec <- cat_props[m_c]
-      }
-      fin <- is.finite(vec)
-      mu <- if (any(fin)) mean(vec[fin]) else 0.0
-      vec[!fin] <- mu
-      s <- stats::sd(vec)
-      if (is.na(s) || s < 1e-12) {
-        x_list[[col]] <- rep(0.0, n_tot)
-        feat_aucs[[col]] <- 0.5
-        col_specs[[col]] <- list(active = FALSE)
-      } else {
-        z <- pmin(pmax((vec - mu) / s, -10.0), 10.0)
-        x_list[[col]] <- z
-        r_sum <- sum(rank(z, ties.method = "average")[(n_sub_tr + 1L):n_tot])
-        u_stat <- r_sum - (as.numeric(n_sub_te) * (as.numeric(n_sub_te) + 1.0)) / 2.0
-        auc_raw <- u_stat / (as.numeric(n_sub_tr) * as.numeric(n_sub_te))
-        feat_aucs[[col]] <- max(auc_raw, 1.0 - auc_raw)
-        col_specs[[col]] <- list(active = TRUE, is_num = is_num_col, mu = mu, s = s,
-                                 cat_keys = cat_keys, cat_props = cat_props)
-      }
-    }
-    X <- do.call(cbind, x_list)
-    keep_cols <- which(colSums(abs(X)) > 0)
-    if (length(keep_cols) == 0L) {
-      return(list(weights = rep(1.0, n_tr), adversarial_auc = 0.5, feature_auc = feat_aucs, drifting_features = character(0)))
-    }
-    active_cols <- shared_cols[keep_cols]
-    X <- cbind(1.0, X[, keep_cols, drop = FALSE])
-    p_dim <- ncol(X)
-    folds <- stratified_kfold_ids(is_test, k = 3L, task = "classification")
-    oof_pred <- numeric(n_tot)
-    pen_diag <- diag(c(0.0, rep(10.0, p_dim - 1L)), nrow = p_dim, ncol = p_dim)
-    for (f in 1:3) {
-      tr_f <- which(folds != f)
-      va_f <- which(folds == f)
-      X_tr <- X[tr_f, , drop = FALSE]
-      xtx <- crossprod(X_tr) + pen_diag
-      xty <- crossprod(X_tr, is_test[tr_f])
-      beta_f <- tryCatch(solve(xtx, xty), error = function(e) rep(0.0, p_dim))
-      oof_pred[va_f] <- as.numeric(X[va_f, , drop = FALSE] %*% beta_f)
-    }
-    r_all <- rank(oof_pred, ties.method = "average")
-    u_oof <- sum(r_all[(n_sub_tr + 1L):n_tot]) - (as.numeric(n_sub_te) * (as.numeric(n_sub_te) + 1.0)) / 2.0
-    adv_auc <- u_oof / (as.numeric(n_sub_tr) * as.numeric(n_sub_te))
-    if (!is.finite(adv_auc)) adv_auc <- 0.5
-
-    # Fit full-subsample ridge propensity beta and score full train_data in one streaming pass
-    beta_full <- tryCatch(solve(crossprod(X) + pen_diag, crossprod(X, is_test)), error = function(e) rep(0.0, p_dim))
-    lin_score <- rep(beta_full[1L], n_tr)
-    for (k in seq_along(active_cols)) {
-      col <- active_cols[k]
-      sp <- col_specs[[col]]
-      raw_c <- train_data[[col]]
-      if (sp$is_num) {
-        v_full <- as.numeric(raw_c)
-      } else {
-        ch_full <- as.character(raw_c)
-        ch_full[is.na(ch_full)] <- ".NA"
-        v_full <- sp$cat_props[match(ch_full, sp$cat_keys)]
-      }
-      bad_f <- !is.finite(v_full)
-      if (any(bad_f)) v_full[bad_f] <- sp$mu
-      z_full <- pmin(pmax((v_full - sp$mu) / sp$s, -10.0), 10.0)
-      lin_score <- lin_score + beta_full[k + 1L] * z_full
-    }
-    prior_te <- n_sub_te / n_tot
-    p_tr <- pmin(pmax(lin_score, 0.05 * prior_te), 1.0 - 0.05 * (1.0 - prior_te))
-    odds <- (p_tr / (1.0 - p_tr)) * (as.numeric(n_sub_tr) / as.numeric(n_sub_te))
-    weights <- pmin(pmax(odds, 0.2), 5.0)
-    weights <- weights / mean(weights)
-    drifting <- names(feat_aucs)[feat_aucs >= drift_auc_threshold]
-    return(list(weights = weights, adversarial_auc = adv_auc, feature_auc = sort(feat_aucs, decreasing = TRUE), drifting_features = drifting))
+    tr_work <- data.table::as.data.table(train_data)[tr_sub_idx, shared_cols, with = FALSE]
+    te_work <- data.table::as.data.table(test_data)[te_sub_idx, shared_cols, with = FALSE]
+  } else {
+    tr_work <- train_data
+    te_work <- test_data
   }
 
-  n_tot <- n_tr + n_te
-  is_test <- c(rep(0.0, n_tr), rep(1.0, n_te))
+  n_w_tr <- nrow(tr_work)
+  n_w_te <- nrow(te_work)
+  n_tot <- n_w_tr + n_w_te
+  is_test <- c(rep(0.0, n_w_tr), rep(1.0, n_w_te))
+  prior_te <- n_w_te / n_tot
+  folds <- stratified_kfold_ids(is_test, k = 3L, task = "classification")
+  tr_mask_f <- lapply(1:3, function(f) which(folds != f))
+  va_mask_f <- lapply(1:3, function(f) which(folds == f))
+  m_smooth <- 10.0
+
   x_list <- vector("list", length(shared_cols))
   names(x_list) <- shared_cols
+  col_specs <- vector("list", length(shared_cols))
+  names(col_specs) <- shared_cols
   feat_aucs <- numeric(length(shared_cols))
   names(feat_aucs) <- shared_cols
 
   for (col in shared_cols) {
-    v_tr <- train_data[[col]]
-    v_te <- test_data[[col]]
-    if (is.numeric(v_tr) || is.numeric(v_te) || inherits(v_tr, c("Date", "POSIXt"))) {
+    v_tr <- tr_work[[col]]
+    v_te <- te_work[[col]]
+    is_num_col <- is.numeric(v_tr) || is.numeric(v_te) || inherits(v_tr, c("Date", "POSIXt"))
+    if (is_num_col) {
       vec <- c(as.numeric(v_tr), as.numeric(v_te))
+      cat_keys <- NULL
+      cat_rates <- NULL
     } else {
       c_all <- c(as.character(v_tr), as.character(v_te))
       c_all[is.na(c_all)] <- ".NA"
       u_c <- unique(c_all)
       m_c <- match(c_all, u_c)
-      cnt_c <- tabulate(m_c, nbins = length(u_c))
-      vec <- as.numeric(cnt_c[m_c]) / n_tot
+      K_u <- length(u_c)
+      vec <- numeric(n_tot)
+      for (f in 1:3) {
+        tr_f <- tr_mask_f[[f]]
+        va_f <- va_mask_f[[f]]
+        m_tr <- m_c[tr_f]
+        cnt_f <- tabulate(m_tr, nbins = K_u)
+        te_f <- tabulate(m_tr[is_test[tr_f] > 0.5], nbins = K_u)
+        rate_f <- (te_f + m_smooth * prior_te) / (cnt_f + m_smooth)
+        vec[va_f] <- rate_f[m_c[va_f]]
+      }
+      cnt_all <- tabulate(m_c, nbins = K_u)
+      te_all <- tabulate(m_c[is_test > 0.5], nbins = K_u)
+      cat_keys <- u_c
+      cat_rates <- (te_all + m_smooth * prior_te) / (cnt_all + m_smooth)
     }
     fin <- is.finite(vec)
     mu <- if (any(fin)) mean(vec[fin]) else 0.0
@@ -556,14 +487,19 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     if (is.na(s) || s < 1e-12) {
       x_list[[col]] <- rep(0.0, n_tot)
       feat_aucs[[col]] <- 0.5
+      col_specs[[col]] <- list(active = FALSE)
     } else {
       z <- pmin(pmax((vec - mu) / s, -10.0), 10.0)
       x_list[[col]] <- z
       # Mann-Whitney U statistic for single-feature drift AUC
-      r_sum <- sum(rank(z, ties.method = "average")[(n_tr + 1L):n_tot])
-      u_stat <- r_sum - (as.numeric(n_te) * (as.numeric(n_te) + 1.0)) / 2.0
-      auc_raw <- u_stat / (as.numeric(n_tr) * as.numeric(n_te))
+      r_sum <- sum(rank(z, ties.method = "average")[(n_w_tr + 1L):n_tot])
+      u_stat <- r_sum - (as.numeric(n_w_te) * (as.numeric(n_w_te) + 1.0)) / 2.0
+      auc_raw <- u_stat / (as.numeric(n_w_tr) * as.numeric(n_w_te))
       feat_aucs[[col]] <- max(auc_raw, 1.0 - auc_raw)
+      col_specs[[col]] <- list(
+        active = TRUE, is_num = is_num_col, mu = mu, s = s,
+        cat_keys = cat_keys, cat_rates = cat_rates
+      )
     }
   }
 
@@ -577,17 +513,18 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
       drifting_features = character(0)
     ))
   }
+  active_cols <- shared_cols[keep_cols]
   X <- cbind(1.0, X[, keep_cols, drop = FALSE])
   p_dim <- ncol(X)
 
-  # 3-fold stratified OOF ridge propensity scoring
-  folds <- stratified_kfold_ids(is_test, k = 3L, task = "classification")
+  # 3-fold stratified OOF ridge propensity scoring with n-scaled regularization
   oof_pred <- numeric(n_tot)
-  pen_diag <- diag(c(0.0, rep(10.0, p_dim - 1L)), nrow = p_dim, ncol = p_dim)
+  lam <- max(10.0, 0.01 * n_tot)
+  pen_diag <- diag(c(0.0, rep(lam, p_dim - 1L)), nrow = p_dim, ncol = p_dim)
 
   for (f in 1:3) {
-    tr_f <- which(folds != f)
-    va_f <- which(folds == f)
+    tr_f <- tr_mask_f[[f]]
+    va_f <- va_mask_f[[f]]
     X_tr <- X[tr_f, , drop = FALSE]
     y_tr <- is_test[tr_f]
     xtx <- crossprod(X_tr) + pen_diag
@@ -598,14 +535,37 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
 
   # Compute OOF adversarial ROC-AUC
   r_all <- rank(oof_pred, ties.method = "average")
-  u_oof <- sum(r_all[(n_tr + 1L):n_tot]) - (as.numeric(n_te) * (as.numeric(n_te) + 1.0)) / 2.0
-  adv_auc <- u_oof / (as.numeric(n_tr) * as.numeric(n_te))
+  u_oof <- sum(r_all[(n_w_tr + 1L):n_tot]) - (as.numeric(n_w_te) * (as.numeric(n_w_te) + 1.0)) / 2.0
+  adv_auc <- u_oof / (as.numeric(n_w_tr) * as.numeric(n_w_te))
   if (!is.finite(adv_auc)) adv_auc <- 0.5
 
-  # Convert raw linear predictions on train into bounded importance weights p(test|x) / p(train|x)
-  prior_te <- n_te / n_tot
-  p_tr <- pmin(pmax(oof_pred[seq_len(n_tr)], 0.05 * prior_te), 1.0 - 0.05 * (1.0 - prior_te))
-  odds <- (p_tr / (1.0 - p_tr)) * (as.numeric(n_tr) / as.numeric(n_te))
+  # Score full train_data in streaming fashion when subsampled, else reuse OOF scores directly
+  train_scores <- if (is_sub) {
+    beta_full <- tryCatch(solve(crossprod(X) + pen_diag, crossprod(X, is_test)), error = function(e) rep(0.0, p_dim))
+    lin_score <- rep(beta_full[1L], n_tr)
+    for (k in seq_along(active_cols)) {
+      col <- active_cols[k]
+      sp <- col_specs[[col]]
+      raw_c <- train_data[[col]]
+      if (sp$is_num) {
+        v_full <- as.numeric(raw_c)
+      } else {
+        ch_full <- as.character(raw_c)
+        ch_full[is.na(ch_full)] <- ".NA"
+        v_full <- sp$cat_rates[match(ch_full, sp$cat_keys)]
+      }
+      bad_f <- !is.finite(v_full)
+      if (any(bad_f)) v_full[bad_f] <- sp$mu
+      z_full <- pmin(pmax((v_full - sp$mu) / sp$s, -10.0), 10.0)
+      lin_score <- lin_score + beta_full[k + 1L] * z_full
+    }
+    lin_score
+  } else {
+    oof_pred[seq_len(n_w_tr)]
+  }
+
+  p_tr <- pmin(pmax(train_scores, 0.05 * prior_te), 1.0 - 0.05 * (1.0 - prior_te))
+  odds <- (p_tr / (1.0 - p_tr)) * (as.numeric(n_w_tr) / as.numeric(n_w_te))
   weights <- pmin(pmax(odds, 0.2), 5.0)
   weights <- weights / mean(weights)
 
@@ -689,12 +649,145 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
 
     # Rule 2: Group integrity -> sample whole cohorts without splitting groups
     has_group <- (!is.null(group_col) && length(group_col) == 1L && group_col %in% names(data))
-    if (cv_strategy %in% c("group", "stratified_group") || has_group) {
-      if (!has_group) {
-        stop(sprintf("'cv_strategy = \"%s\"' requires 'group_col' to name an existing column in 'data'.", cv_strategy))
+    if (cv_strategy %in% c("group", "stratified_group") && !has_group) {
+      stop(sprintf("'cv_strategy = \"%s\"' requires 'group_col' to name an existing column in 'data'.", cv_strategy))
+    }
+
+    eff_w <- adv_weights
+    if (is.null(eff_w) && !is.null(test_data) && is.data.frame(test_data)) {
+      adv <- compute_adversarial_weights(data, test_data, target_col = target_col)
+      if (is.finite(adv$adversarial_auc) && adv$adversarial_auc >= 0.60) {
+        eff_w <- adv$weights
       }
-      sp <- stratified_split(y, ratio = c(max_rows, n - max_rows), group = data[[group_col]])
-      return(sort(which(sp == "train")))
+    }
+    use_w <- !is.null(eff_w) && is.numeric(eff_w) && length(eff_w) == n &&
+      all(is.finite(eff_w)) && any(eff_w > 0) && stats::sd(eff_w) > 1e-9
+
+    if (cv_strategy %in% c("group", "stratified_group") || has_group) {
+      g_chr <- as.character(data[[group_col]])
+      g_chr[is.na(g_chr)] <- ".NA_GROUP"
+      grp_split <- split(seq_len(n), g_chr)
+      n_grp <- length(grp_split)
+      grp_sz <- lengths(grp_split)
+      grp_w <- if (use_w) {
+        vapply(grp_split, function(rows) mean(pmax(1e-9, eff_w[rows])), numeric(1L))
+      } else {
+        rep(1.0, n_grp)
+      }
+
+      chosen_grp <- logical(n_grp)
+      kept_rows <- 0L
+
+      order_cands <- function(cands) {
+        if (length(cands) <= 1L) return(cands)
+        if (use_w) {
+          cands[sample.int(length(cands), size = length(cands), replace = FALSE, prob = pmax(1e-9, grp_w[cands]))]
+        } else {
+          cands[sample.int(length(cands), size = length(cands), replace = FALSE)]
+        }
+      }
+
+      # Preserve rare minority classes up to min_minority_count using whole groups
+      if (task %in% c("classification", "multiclass") &&
+          is.numeric(min_minority_count) && length(min_minority_count) == 1L &&
+          !is.na(min_minority_count) && min_minority_count > 0) {
+        y_chr <- as.character(y)
+        y_chr[is.na(y_chr)] <- ".NA_STRATUM"
+        u_cls <- unique(y_chr)
+        cls_idx <- match(y_chr, u_cls)
+        cls_cnt <- tabulate(cls_idx, nbins = length(u_cls))
+        min_req <- pmin(cls_cnt, as.integer(min_minority_count))
+        rare_cls_ids <- which((cls_cnt * (max_rows / n)) < min_req)
+        if (length(rare_cls_ids) > 0L) {
+          rare_cls_ids <- rare_cls_ids[order(cls_cnt[rare_cls_ids])]
+          grp_cls_cnt <- matrix(0L, nrow = n_grp, ncol = length(u_cls))
+          for (gi in seq_len(n_grp)) {
+            grp_cls_cnt[gi, ] <- tabulate(cls_idx[grp_split[[gi]]], nbins = length(u_cls))
+          }
+          cur_cnt <- integer(length(u_cls))
+          rare_cap <- as.integer(floor(0.5 * max_rows))
+          for (rc in rare_cls_ids) {
+            if (cur_cnt[rc] >= min_req[rc] || kept_rows >= rare_cap) next
+            rc_cands <- which(!chosen_grp & grp_cls_cnt[, rc] > 0L)
+            if (length(rc_cands) == 0L) next
+            # Order weighted or uniform; prefer groups with target rare class
+            rc_ord <- if (use_w) {
+              rc_cands[sample.int(length(rc_cands), size = length(rc_cands), replace = FALSE,
+                                  prob = pmax(1e-9, grp_w[rc_cands] * grp_cls_cnt[rc_cands, rc]))]
+            } else {
+              order_cands(rc_cands)
+            }
+            for (g in rc_ord) {
+              if (cur_cnt[rc] >= min_req[rc] || kept_rows >= rare_cap) break
+              if (kept_rows == 0L || kept_rows + grp_sz[g] <= max_rows) {
+                chosen_grp[g] <- TRUE
+                kept_rows <- kept_rows + grp_sz[g]
+                cur_cnt <- cur_cnt + grp_cls_cnt[g, ]
+              }
+            }
+          }
+        }
+      }
+
+      # Fill remaining budget across whole groups using dominant group stratum + adversarial weights
+      rem_cands <- which(!chosen_grp)
+      if (length(rem_cands) > 0L && kept_rows < max_rows) {
+        if (task %in% c("classification", "multiclass")) {
+          y_chr <- as.character(y)
+          y_chr[is.na(y_chr)] <- ".NA_STRATUM"
+          grp_st <- vapply(grp_split[rem_cands], function(rows) {
+            tb <- table(y_chr[rows])
+            names(tb)[which.max(tb)]
+          }, character(1L))
+        } else {
+          grp_means <- vapply(grp_split[rem_cands], function(rows) {
+            v <- suppressWarnings(as.numeric(y[rows]))
+            fin <- v[is.finite(v)]
+            if (length(fin) > 0L) mean(fin) else 0.0
+          }, numeric(1L))
+          qs <- unique(stats::quantile(grp_means, probs = seq(0, 1, length.out = 6L), na.rm = TRUE, names = FALSE))
+          grp_st <- if (length(qs) >= 2L) {
+            as.character(cut(grp_means, breaks = qs, include.lowest = TRUE, labels = FALSE))
+          } else {
+            rep("1", length(rem_cands))
+          }
+        }
+        st_levels <- unique(grp_st)
+        st_grps <- lapply(st_levels, function(sl) rem_cands[grp_st == sl])
+        st_rows <- vapply(st_grps, function(gs) sum(grp_sz[gs]), integer(1L))
+        st_quotas <- .hamilton_quota(st_rows, max(0L, max_rows - kept_rows))
+
+        for (si in seq_along(st_grps)) {
+          q_s <- st_quotas[si]
+          if (q_s <= 0L) next
+          ord_g <- order_cands(st_grps[[si]])
+          s_added <- 0L
+          for (g in ord_g) {
+            if (s_added >= q_s) break
+            if (kept_rows == 0L || kept_rows + grp_sz[g] <= max_rows) {
+              chosen_grp[g] <- TRUE
+              kept_rows <- kept_rows + grp_sz[g]
+              s_added <- s_added + grp_sz[g]
+            }
+          }
+        }
+        # Second pass for leftover small groups that fit inside remaining budget
+        if (kept_rows < max_rows) {
+          leftover <- order_cands(which(!chosen_grp))
+          for (g in leftover) {
+            if (kept_rows >= max_rows) break
+            if (kept_rows == 0L || kept_rows + grp_sz[g] <= max_rows) {
+              chosen_grp[g] <- TRUE
+              kept_rows <- kept_rows + grp_sz[g]
+            }
+          }
+        }
+      }
+
+      if (!any(chosen_grp)) {
+        chosen_grp[sample.int(n_grp, 1L, prob = if (use_w) pmax(1e-9, grp_w) else NULL)] <- TRUE
+      }
+      return(sort(unlist(grp_split[chosen_grp], use.names = FALSE)))
     }
 
     # Rule 3 & 4: Stratified / quantile sampling + rare-class floor + adversarial shift weights
@@ -729,16 +822,6 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
         }
       }
     }
-
-    eff_w <- adv_weights
-    if (is.null(eff_w) && !is.null(test_data) && is.data.frame(test_data)) {
-      adv <- compute_adversarial_weights(data, test_data, target_col = target_col)
-      if (is.finite(adv$adversarial_auc) && adv$adversarial_auc >= 0.60) {
-        eff_w <- adv$weights
-      }
-    }
-    use_w <- !is.null(eff_w) && is.numeric(eff_w) && length(eff_w) == n &&
-      all(is.finite(eff_w)) && any(eff_w > 0) && stats::sd(eff_w) > 1e-9
 
     chosen <- vector("list", length(levels_y))
     for (s_idx in seq_along(levels_y)) {

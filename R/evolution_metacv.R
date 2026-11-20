@@ -143,6 +143,10 @@ stitch_metacv_baseline_oof <- function(island_baseline_inds, fold_ids, data, tas
   baseline_ind$fold_sd <- 0.0
   baseline_ind$val_preds <- oof_base_preds
   baseline_ind$evaluator <- evaluator_main
+  agg_imp <- .aggregate_fold_importances(lapply(island_baseline_inds, function(ind) ind$importances))
+  if (length(agg_imp) > 0L) {
+    baseline_ind$importances <- .normalize_importances(agg_imp)
+  }
 
   if (!is.null(fitness_cache)) {
     recipe_str <- individual_to_recipe_string(baseline_ind)

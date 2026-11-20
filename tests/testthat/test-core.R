@@ -3661,4 +3661,152 @@ test_that("Batch 3A: lm categorical OHE, top-K frequency OHE, offset warnings, a
   expect_true(all(is.na(out_missing$c1)))
 })
 
+test_that("Batch 3B: stitch_metacv_baseline_oof, island importances, and scale-invariant softmax work for high-p", {
+  withr::local_seed(301)
+  n <- 30L
+  df <- data.table::data.table(matrix(stats::rnorm(n * 80L), nrow = n, ncol = 80L))
+  colnames(df) <- paste0("x", 1:80)
+  df[, y := rbinom(.N, 1L, 0.5)]
+
+  b1 <- create_individual(numeric_cols = colnames(df)[1:80])
+  b1$fitness <- 0.7; b1$raw_fitness <- 0.7; b1$val_preds <- runif(15L); b1$importances <- c(x1 = 0.9, x2 = 0.1)
+  b2 <- create_individual(numeric_cols = colnames(df)[1:80])
+  b2$fitness <- 0.8; b2$raw_fitness <- 0.8; b2$val_preds <- runif(15L); b2$importances <- c(x1 = 0.7, x3 = 0.3)
+
+  fids <- rep(1:2, each = 15L)
+  stitched <- evoFE:::stitch_metacv_baseline_oof(
+    island_baseline_inds = list(b1, b2),
+    fold_ids = fids, data = df, task = "classification",
+    baseline_ind = create_individual(numeric_cols = colnames(df)[1:80]),
+    islands = 2L
+  )
+  expect_true(length(stitched$importances) > 0L)
+  expect_gt(stitched$importances[["x1"]], stitched$importances[["x2"]])
+
+  # initialize_island_populations forwards island-specific baseline importances (b2 has x3 > 0)
+  pops <- evoFE:::initialize_island_populations(
+    islands = 2L, pop_size = 3L,
+    numeric_cols = paste0("x", 1:10), categorical_cols = character(0),
+    baseline_ind = stitched, island_baseline_inds = list(b1, b2),
+    mask_raw_at_init = FALSE, seed = 42L
+  )
+  expect_identical(pops[[1L]][[1L]], b1)
+  expect_identical(pops[[2L]][[1L]], b2)
+
+  # High-p (p = 80) importance-guided mask and mutation stay sharp rather than collapsing to uniform 1/p
+  high_p_imps <- stats::setNames(c(0.5, 0.5, rep(0.0, 78L)), paste0("x", 1:80))
+  ind_hp <- create_individual(numeric_cols = paste0("x", 1:80))
+  keep_x1 <- mean(replicate(60L, "x1" %in% recalculate_mask(ind_hp, importances = high_p_imps, temperature = 0.5)$numeric_cols))
+  keep_x80 <- mean(replicate(60L, "x80" %in% recalculate_mask(ind_hp, importances = high_p_imps, temperature = 0.5)$numeric_cols))
+  expect_gt(keep_x1, keep_x80 + 0.35)
+
+  pick_x1 <- mean(vapply(seq_len(60L), function(i) {
+    m <- mutate(ind_hp, force_add = TRUE, importances = high_p_imps, temperature = 0.5, allowed_transformers = "log")
+    any(vapply(m$genes, function(g) "x1" %in% g$input_cols, logical(1)))
+  }, logical(1)))
+  expect_gt(pick_x1, 0.40)
+
+  deact_counts <- replicate(80L, {
+    d <- toggle_raw_feature(ind_hp, importances = high_p_imps, temperature = 0.2)
+    setdiff(paste0("x", 1:80), d$numeric_cols)
+  }, simplify = FALSE)
+  expect_lt(mean(vapply(deact_counts, function(x) "x1" %in% x, logical(1))), 0.10)
+})
+
+test_that("Batch 3B: mutate/crossover preserve dependency closures, sibling sync, and prevent self-reference", {
+  withr::local_seed(302)
+
+  # 1. Self-reference blocked for categorical genes on Modify
+  g_c1 <- create_gene("concat", c("c1", "c2"))
+  g_c2 <- create_gene("concat", c(g_c1$output_col, "c3"))
+  ind_cat <- create_individual(list(g_c1, g_c2), categorical_cols = c("c1", "c2", "c3"))
+  for (i in seq_len(25L)) {
+    m_cat <- mutate(ind_cat, raw_toggle_prob = 0.0, recalculate_mask_prob = 0.0)
+    for (g in m_cat$genes) {
+      expect_false(g$output_col %in% g$input_cols)
+    }
+  }
+
+  # 2. Multi-component sibling synchronization + dependent cascade on PCA Modify
+  g_p1 <- create_gene("pca", c("a", "b")); g_p1$params$comp_idx <- 1L; g_p1$output_col <- evo_transformers$pca$name_generator(g_p1)
+  g_p2 <- create_gene("pca", c("a", "b")); g_p2$params$comp_idx <- 2L; g_p2$output_col <- evo_transformers$pca$name_generator(g_p2)
+  g_dep <- create_gene("log", g_p1$output_col)
+  ind_sib <- create_individual(list(g_p1, g_p2, g_dep), numeric_cols = c("a", "b", "d"))
+  # Crossover preserves sibling pairs and dependency closure when g_dep is kept
+  child <- crossover(ind_sib, ind_sib)
+  sib_keys <- vapply(child$genes, evoFE:::.gene_sibling_key, character(1))
+  for (sk in unique(sib_keys)) {
+    if (grepl("^pca\\(", sk)) {
+      expect_equal(sum(sib_keys == sk), 2L)
+    }
+  }
+  out_c <- vapply(child$genes, function(g) g$output_col, character(1))
+  if (g_dep$output_col %in% out_c) {
+    expect_true(g_p1$output_col %in% out_c)
+  }
+
+  # 3. Migrated gene injection resolves chained parent dependencies in bundle
+  g_par <- create_gene("log", "a")
+  g_chd <- create_gene("sqrt", g_par$output_col)
+  ind_rec <- create_individual(list(), numeric_cols = c("a", "b"))
+  injected <- mutate(
+    ind_rec, force_add = TRUE, allowed_transformers = "reciprocal",
+    migrated_genes = list(g_par, g_chd), gene_migration_prob = 1.0
+  )
+  inj_outs <- vapply(injected$genes, function(g) g$output_col, character(1))
+  expect_true(g_par$output_col %in% inj_outs)
+})
+
+test_that("Batch 3B: Stage 3 view parsimony, option preservation, OOF adversarial shift, and grouped subsampling work", {
+  withr::local_seed(303)
+
+  # 1. run_competition_pipeline preserves caller redundancy & importance threshold options
+  n <- 60L
+  tr_opt <- data.table::data.table(x1 = stats::rnorm(n), x2 = stats::rnorm(n), y = rbinom(n, 1L, 0.5))
+  te_opt <- data.table::data.table(x1 = stats::rnorm(20L), x2 = stats::rnorm(20L))
+  withr::with_options(list(evoFE.redundancy_cor_threshold = 0.87, evoFE.importance_threshold = 0.011), {
+    res_p <- run_competition_pipeline(
+      train = tr_opt, test = te_opt, target_col = "y", task = "classification",
+      evaluators = "lm", preset = "fast", tune_stage4 = "none",
+      cv_folds = 2L, seed = 11L, verbose = FALSE
+    )
+    expect_equal(getOption("evoFE.redundancy_cor_threshold"), 0.87)
+    expect_equal(getOption("evoFE.importance_threshold"), 0.011)
+    expect_true(all(res_p$stage3_view_types %in% c("own", "mega", "mega_pruned")))
+  })
+
+  # 2. Disjoint train vs test categories with identical marginal frequency detected by OOF test-rate encoding
+  tr_cat <- data.table::data.table(
+    cat = factor(rep(c("TR1", "TR2"), each = 60L)),
+    num = rep(0.0, 120L)
+  )
+  te_cat <- data.table::data.table(
+    cat = factor(rep(c("TE1", "TE2"), each = 60L)),
+    num = rep(0.0, 120L)
+  )
+  adv_cat <- evoFE:::compute_adversarial_weights(tr_cat, te_cat)
+  expect_gt(adv_cat$adversarial_auc, 0.90)
+  expect_true("cat" %in% adv_cat$drifting_features)
+
+  # 3. subsample_for_discovery preserves minority class & honors adv_weights without splitting groups
+  n_g <- 400L
+  dt_grp <- data.table::data.table(
+    grp = rep(paste0("G", seq_len(80L)), each = 5L),
+    y = c(rep(1L, 30L), rep(0L, n_g - 30L)),
+    x1 = stats::rnorm(n_g)
+  )
+  w_adv <- c(rep(5.0, 200L), rep(0.2, 200L))
+  sub_g <- evoFE:::subsample_for_discovery(
+    dt_grp, target_col = "y", max_rows = 120L, task = "classification",
+    cv_strategy = "stratified_group", group_col = "grp",
+    min_minority_count = 15L, adv_weights = w_adv, seed = 42L
+  )
+  sel_idx <- attr(sub_g, "selected_indices")
+  expect_true(all(table(sub_g$grp) == 5L))
+  expect_equal(length(intersect(unique(sub_g$grp), unique(dt_grp$grp[-sel_idx]))), 0L)
+  expect_gte(sum(sub_g$y == 1L), 15L)
+  expect_gt(mean(sel_idx <= 200L), 0.70)
+})
+
+
 

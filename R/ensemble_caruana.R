@@ -4,7 +4,8 @@
 caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
                            patience = 15, bag_samples = FALSE, bag_bags = 5,
                            sample_ratio = 0.8, seed = NULL,
-                           num_class = NULL, rank_average = FALSE, verbose = FALSE) {
+                           num_class = NULL, rank_average = FALSE,
+                           stack_space = "prob", verbose = FALSE) {
 
   n_candidates <- length(val_preds_list)
   candidate_names <- names(val_preds_list)
@@ -15,15 +16,28 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
     val_preds_list <- lapply(val_preds_list, rank_transform_predictions)
   }
 
+  use_logit <- identical(stack_space, "logit") && task %in% c("classification", "multiclass") && !isTRUE(rank_average)
+  eff_space <- if (use_logit) "logit" else "prob"
+  work_preds_list <- if (use_logit) lapply(val_preds_list, .prob_to_logit) else val_preds_list
+
   eval_fitness <- function(y, p) {
+    if (is.null(p) || length(p) == 0L) return(-Inf)
     if (is.matrix(p)) {
-      mask <- !is.na(p[, 1])
+      mask <- !is.na(p[, 1]) & !is.na(y)
       if (!any(mask)) return(-Inf)
-      compute_metric(y[mask], p[mask, , drop = FALSE], task = task, metric = metric, num_class = num_class)
+      res <- tryCatch(
+        compute_metric(y[mask], p[mask, , drop = FALSE], task = task, metric = metric, num_class = num_class),
+        error = function(e) -Inf
+      )
+      if (is.na(res) || is.nan(res)) -Inf else res
     } else {
-      mask <- !is.na(p)
+      mask <- !is.na(p) & !is.na(y)
       if (!any(mask)) return(-Inf)
-      compute_metric(y[mask], p[mask], task = task, metric = metric)
+      res <- tryCatch(
+        compute_metric(y[mask], p[mask], task = task, metric = metric),
+        error = function(e) -Inf
+      )
+      if (is.na(res) || is.nan(res)) -Inf else res
     }
   }
 
@@ -54,7 +68,12 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
     }
 
     eval_fn <- function(y, p) {
-      compute_metric(y, p, task = task, metric = metric, num_class = num_class)
+      p_eval <- if (use_logit) .logit_to_prob(p) else p
+      res <- tryCatch(
+        compute_metric(y, p_eval, task = task, metric = metric, num_class = num_class),
+        error = function(e) -Inf
+      )
+      if (length(res) != 1L || !is.finite(res)) -Inf else res
     }
 
     init_scores <- vapply(candidate_names, function(nm) eval_fn(y_eval, preds_eval[[nm]]), double(1))
@@ -141,7 +160,7 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
 
   selection_res <- if (!bag_samples || bag_bags <= 1) {
     run_with_seed(seed, function() {
-      run_greedy_trajectory(y_true, val_preds_list, rounds, patience, is_verbose = verbose)
+      run_greedy_trajectory(y_true, work_preds_list, rounds, patience, is_verbose = verbose)
     })
   } else {
     run_with_seed(seed, function() {
@@ -152,7 +171,7 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
       for (b in seq_len(bag_bags)) {
         boot_idx <- sample(seq_len(n_obs), size = max(2L, min(n_obs, round(n_obs * sample_ratio))), replace = TRUE)
         y_boot <- if (is.matrix(y_true)) y_true[boot_idx, , drop = FALSE] else y_true[boot_idx]
-        preds_boot <- lapply(val_preds_list, function(p) {
+        preds_boot <- lapply(work_preds_list, function(p) {
           if (is.matrix(p)) p[boot_idx, , drop = FALSE] else p[boot_idx]
         })
         res_b <- run_greedy_trajectory(y_boot, preds_boot, rounds, patience, is_verbose = FALSE)
@@ -164,13 +183,7 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
   }
 
   final_w <- selection_res$weights
-  final_blend <- NULL
-  for (nm in candidate_names) {
-    w <- final_w[[nm]]
-    if (w <= 0) next
-    p <- val_preds_list[[nm]]
-    final_blend <- if (is.null(final_blend)) w * p else final_blend + w * p
-  }
+  final_blend <- .blend_ensemble_preds(val_preds_list, final_w, stack_space = eff_space)
   final_fitness <- eval_fitness(y_true, final_blend)
 
   list(

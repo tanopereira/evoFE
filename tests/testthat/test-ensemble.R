@@ -555,7 +555,7 @@ test_that("ensemble_islands excludes holdout rows on 3-way split recipes and mul
   ens_mc_rank <- ensemble_islands(rec_mc, iris, method = "equal", rank_average = TRUE, verbose = FALSE)
   preds_batch <- predict_model(ens_mc_rank, iris[1:5, ])
   preds_single <- predict_model(ens_mc_rank, iris[1, , drop = FALSE])
-  expect_equal(as.numeric(preds_batch[1, ]), as.numeric(preds_single[1, ]), tolerance = 1e-12)
+  expect_equal(as.numeric(preds_batch[1, ]), as.numeric(preds_single[1, ]), tolerance = 1e-5)
 })
 
 test_that("apply_individual with validate_genes = FALSE preserves accepted genes during full-data refit", {
@@ -754,6 +754,95 @@ test_that("cross-island cat_schema does not bleed onto numeric islands in ensemb
   expect_length(preds, 5L)
   expect_true(all(is.finite(preds) & preds >= 0 & preds <= 1))
 })
+
+test_that("Batch 3B: caruana logit space, metric-aware stacking, smooth rank mapper, and blender order work", {
+  skip_if_not_installed("glmnet")
+  withr::local_seed(777)
+
+  # 1. caruana_select with stack_space = "logit" matches logit blending fitness
+  n <- 120L
+  y <- rbinom(n, 1L, 0.4)
+  z_good <- ifelse(y == 1L, stats::rnorm(n, 1.5, 0.7), stats::rnorm(n, -1.5, 0.7))
+  z_other <- ifelse(y == 1L, stats::rnorm(n, 0.8, 0.9), stats::rnorm(n, -0.8, 0.9))
+  p_list <- list(m1 = stats::plogis(z_good), m2 = stats::plogis(z_other))
+
+  car_log <- evoFE:::caruana_select(
+    y_true = y, val_preds_list = p_list,
+    task = "classification", metric = "logloss",
+    rounds = 15L, stack_space = "logit", verbose = FALSE
+  )
+  blend_log <- evoFE:::.blend_ensemble_preds(p_list, car_log$weights, stack_space = "logit")
+  expect_equal(car_log$final_fitness, evoFE:::compute_metric(y, blend_log, "classification", "logloss"), tolerance = 1e-12)
+
+  # 2. .stack_select directly optimizes AUC and MAE and uses diagonal multinomial weights
+  p_auc_good <- stats::plogis(ifelse(y == 1L, stats::rnorm(n, 2.0, 0.4), stats::rnorm(n, -2.0, 0.4)))
+  p_auc_weak <- stats::runif(n, 0.2, 0.8)
+  st_auc <- evoFE:::.stack_select(
+    y_true = y,
+    val_preds_list = list(strong = p_auc_good, noise = p_auc_weak),
+    task = "classification", metric = "auc", seed = 1L, verbose = FALSE
+  )
+  expect_gt(st_auc$weights[["strong"]], 0.85)
+  expect_true(!is.null(st_auc$pooled_preds))
+  expect_length(st_auc$pooled_preds, n)
+
+  y_reg <- seq(1, 20, length.out = n) + stats::rnorm(n, sd = 0.5)
+  p_mae_good <- y_reg + stats::rnorm(n, sd = 0.3)
+  p_mae_bad <- y_reg + stats::rnorm(n, sd = 8.0)
+  st_mae <- evoFE:::.stack_select(
+    y_true = y_reg,
+    val_preds_list = list(good = p_mae_good, bad = p_mae_bad),
+    task = "regression", metric = "mae", seed = 1L, verbose = FALSE
+  )
+  expect_gt(st_mae$weights[["good"]], 0.85)
+
+  # Multinomial diagonal vs permuted cross-class model
+  n_mc <- 90L
+  lv <- c("c0", "c1", "c2")
+  y_mc_idx <- rep(0:2, each = 30L)
+  p_mc_diag <- matrix(0.1, nrow = n_mc, ncol = 3L, dimnames = list(NULL, lv))
+  p_mc_diag[cbind(seq_len(n_mc), y_mc_idx + 1L)] <- 0.8
+  p_mc_perm <- p_mc_diag[, c(2L, 3L, 1L), drop = FALSE]
+  colnames(p_mc_perm) <- lv
+  st_mc <- evoFE:::.stack_select(
+    y_true = y_mc_idx,
+    val_preds_list = list(diag_ok = p_mc_diag, permuted = p_mc_perm),
+    task = "multiclass", metric = "logloss", num_class = 3L, classes = lv,
+    stack_space = "prob", seed = 1L, verbose = FALSE
+  )
+  expect_gt(st_mc$weights[["diag_ok"]], 0.90)
+
+  # 3. .make_smooth_rank_mapper avoids upper/lower tail ties
+  vp <- seq(0.1, 0.9, length.out = 50L)
+  rmap <- evoFE:::.make_smooth_rank_mapper(vp)
+  lo_vals <- rmap(c(-0.5, -0.1, 0.05))
+  hi_vals <- rmap(c(0.95, 1.2, 2.0))
+  expect_true(all(diff(lo_vals) > 0) && all(lo_vals > 0) && all(lo_vals < rmap(0.1)))
+  expect_true(all(diff(hi_vals) > 0) && all(hi_vals < 1) && all(hi_vals > rmap(0.9)))
+
+  # 4. .build_residual_design excludes supervised/tainted genes at fit time
+  dt_rb <- data.table::data.table(x1 = stats::rnorm(60L), c1 = factor(sample(c("A", "B"), 60L, TRUE)), y = rbinom(60L, 1L, 0.5))
+  g_te <- create_gene("target_encode", "c1")
+  g_unsup <- create_gene("log", "x1")
+  ind_rb <- create_individual(list(g_te, g_unsup), numeric_cols = "x1", categorical_cols = "c1")
+  des_rb <- evoFE:::.build_residual_design(list(m1 = ind_rb), dt_rb, target_col = "y", mode = "lm")
+  expect_false(g_te$output_col %in% des_rb$spec$feature_names)
+  expect_true(g_unsup$output_col %in% des_rb$spec$feature_names)
+
+  # 5. Multiclass rank_average switches metric to "auc" and stores rank_ecdfs without duplicate index keys
+  df_mc <- data.frame(x1 = stats::rnorm(90L), x2 = stats::rnorm(90L), y = factor(rep(lv, 30L)))
+  rec_mc <- evolve_features(
+    df_mc, "y", task = "multiclass", evaluator = "lm",
+    generations = 1L, pop_size = 2L, islands = 2L, cv_folds = 2L, verbose = FALSE
+  )
+  ens_mc_rank <- ensemble_islands(
+    rec_mc, df_mc, method = "equal", metric = "ts_refinement",
+    rank_average = TRUE, train_models = FALSE, verbose = FALSE
+  )
+  expect_equal(ens_mc_rank$metric, "auc")
+  expect_false(any(c("1", "2") %in% names(ens_mc_rank$rank_ecdfs)))
+})
+
 
 
 

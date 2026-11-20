@@ -20,17 +20,22 @@ crossover <- function(ind1, ind2, verbose = FALSE) {
   
   len1_before <- length(genes1)
   len2_before <- length(genes2)
-  
-  if (length(genes1) > 0) {
-    keep1 <- sample(c(TRUE, FALSE), length(genes1), replace = TRUE)
-    genes1 <- genes1[keep1]
+
+  orig_cols <- c(ind1$all_numeric_cols, ind1$all_categorical_cols, ind1$all_datetime_cols)
+  sample_parent_genes <- function(parent_genes) {
+    if (length(parent_genes) == 0L) return(list())
+    skeys <- vapply(parent_genes, .gene_sibling_key, character(1))
+    u_keys <- unique(skeys)
+    keep_keys <- u_keys[stats::runif(length(u_keys)) < 0.5]
+    if (length(keep_keys) == 0L) return(list())
+    kept_outs <- vapply(parent_genes[skeys %in% keep_keys], function(g) g$output_col, character(1))
+    closure <- .gene_dependency_closure(kept_outs, parent_genes, orig_cols)
+    if (is.null(closure)) parent_genes[skeys %in% keep_keys] else closure
   }
-  
-  if (length(genes2) > 0) {
-    keep2 <- sample(c(TRUE, FALSE), length(genes2), replace = TRUE)
-    genes2 <- genes2[keep2]
-  }
-  
+
+  genes1 <- sample_parent_genes(genes1)
+  genes2 <- sample_parent_genes(genes2)
+
   child_genes <- c(genes1, genes2)
   
   # Basic deduplication based on output_col
