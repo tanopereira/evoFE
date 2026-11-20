@@ -666,8 +666,9 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     bag_folds <- any(vapply(recipe_list, function(r) isTRUE(r$bag_folds) || !is.null(r$fold_models), logical(1)))
   }
 
-  # Shared state cache for dataset transformation
+  # Shared state and prediction caches for dataset transformation
   state_cache <- new.env(hash = TRUE, parent = emptyenv())
+  ens_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
   dt_full <- shallow_copy_dt(data.table::as.data.table(data))
 
   # Lazy training: Reuse best_model for matching global best island, fit remaining active islands
@@ -685,7 +686,8 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       if (.individual_needs_state_fit(ind_i)) {
         dt_i <- shallow_copy_dt(dt_full)
         res_full <- apply_individual(ind_i, dt_i, NULL, target_col, state_cache = state_cache,
-                                     allow_prune = TRUE, full_data = dt_full, validate_genes = FALSE)
+                                     allow_prune = TRUE, full_data = dt_full, validate_genes = FALSE,
+                                     preds_cache_map = ens_preds_cache)
         if (!is.null(res_full$full)) dt_full <- res_full$full
         active_recipes[[name]] <- strip_loo_state(res_full$ind)
       } else {
@@ -758,7 +760,8 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
 
       dt_i <- shallow_copy_dt(dt_full)
       res_full <- apply_individual(ind_i, dt_i, NULL, target_col, state_cache = state_cache,
-                                   allow_prune = TRUE, full_data = dt_full, validate_genes = FALSE)
+                                   allow_prune = TRUE, full_data = dt_full, validate_genes = FALSE,
+                                   preds_cache_map = ens_preds_cache)
       if (!is.null(res_full$full)) dt_full <- res_full$full
       applied_ind <- strip_loo_state(res_full$ind)
       active_recipes[[name]] <- applied_ind

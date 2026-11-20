@@ -175,12 +175,15 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
 .predict_fold_models_bag <- function(fold_models, dt_input, target_col = NULL,
                                      task = "classification", classes = NULL,
                                      threads = default_threads(), user_args = list(),
-                                     state_cache = NULL) {
+                                     state_cache = NULL, preds_cache_map = NULL) {
   if (is.null(fold_models) || length(fold_models) == 0L) return(NULL)
   dt_base <- shallow_copy_dt(data.table::as.data.table(dt_input))
   avg_preds <- NULL
   n_valid <- 0L
   x_san_cache <- new.env(hash = TRUE, parent = emptyenv())
+  if (is.null(preds_cache_map)) {
+    preds_cache_map <- new.env(hash = TRUE, parent = emptyenv())
+  }
 
   for (fm in fold_models) {
     if (is.null(fm) || is.null(fm$model) || is.null(fm$ind)) next
@@ -207,7 +210,8 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
       dt_f <- shallow_copy_dt(dt_base)
       res_f <- apply_individual(
         fm$ind, dt_f, val_data = NULL, target_col = NULL,
-        allow_prune = TRUE, state_cache = NULL, full_data = NULL
+        allow_prune = TRUE, state_cache = NULL, full_data = NULL,
+        preds_cache_map = preds_cache_map
       )
       feats <- extract_individual_features(res_f$ind, target_col = target_col, unique = TRUE)
       res_f$train <- .fill_missing_features(res_f$train, feats, fm_cat_schema)

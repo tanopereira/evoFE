@@ -614,3 +614,157 @@ test_that("clustering and manifold transformers never select supervised or taint
 
 
 
+
+test_that("multi-component UMAP fits and transforms once per model instead of per generated column", {
+  skip_if_not_installed("uwot")
+
+  set.seed(42)
+  n <- 160L
+  df <- data.frame(
+    x1 = stats::rnorm(n), x2 = stats::rnorm(n),
+    x3 = stats::rnorm(n), x4 = stats::rnorm(n),
+    x5 = stats::rnorm(n), x6 = stats::rnorm(n),
+    x7 = stats::rnorm(n), x8 = stats::rnorm(n),
+    y = as.integer(stats::rnorm(n) > 0)
+  )
+  tr <- df[1:120L, ]
+  te <- df[121:160L, ]
+
+  make_umap_group <- function(cols, nn = 12L, ds = 0.25) {
+    C <- max(2L, as.integer(round(log2(length(cols)))))
+    lapply(seq_len(C), function(ci) {
+      g <- create_gene("umap", cols)
+      g$params <- list(comp_idx = ci, n_neighbors = nn, dens_scale = ds)
+      g$output_col <- evo_transformers$umap$name_generator(g)
+      g
+    })
+  }
+
+  umap_genes <- make_umap_group(paste0("x", 1:8), nn = 12L, ds = 0.25)
+  expect_equal(length(umap_genes), 3L)
+
+  # 1. Fit-time sibling sharing when state_cache = NULL, and mixed fitted/unfitted siblings
+  ind_unfit <- create_individual(genes = umap_genes, numeric_cols = paste0("x", 1:8))
+  msgs_a <- testthat::capture_messages(
+    withr::with_options(list(evoFE.verbose = 2L, evoFE.max_clustering_size = 60L), {
+      res_a <- apply_individual(ind_unfit, tr, NULL, target_col = "y",
+                                state_cache = NULL, allow_prune = FALSE, validate_genes = FALSE)
+    })
+  )
+  expect_equal(sum(grepl("\\[UMAP Fit\\] umap on", msgs_a)), 1L)
+  expect_equal(length(res_a$ind$genes), 3L)
+  sid1 <- res_a$ind$genes[[1L]]$state$.state_id
+  expect_true(is.character(sid1) && nzchar(sid1))
+  expect_identical(res_a$ind$genes[[2L]]$state$.state_id, sid1)
+  expect_identical(res_a$ind$genes[[3L]]$state$.state_id, sid1)
+
+  # Mixed: sibling 1 carries fitted state, siblings 2..3 have state = NULL with global full_data
+  mixed_genes <- list(res_a$ind$genes[[1L]], umap_genes[[2L]], umap_genes[[3L]])
+  ind_mix <- create_individual(genes = mixed_genes, numeric_cols = paste0("x", 1:8))
+  msgs_mix <- testthat::capture_messages(
+    withr::with_options(list(evoFE.verbose = 2L, evoFE.max_clustering_size = 60L), {
+      res_mix <- apply_individual(ind_mix, data.table::as.data.table(tr), NULL, target_col = "y",
+                                  state_cache = new.env(hash = TRUE, parent = emptyenv()),
+                                  full_data = data.table::as.data.table(tr),
+                                  global_unsupervised = TRUE, allow_prune = FALSE, validate_genes = FALSE)
+    })
+  )
+  expect_equal(sum(grepl("\\[UMAP Fit\\] umap on", msgs_mix)), 0L)
+  expect_identical(res_mix$ind$genes[[2L]]$state$.state_id, sid1)
+  expect_identical(res_mix$ind$genes[[3L]]$state$.state_id, sid1)
+
+  # 2. Post-Stage-2 predict(recipe), multi-island predict(ensemble), and predict_model(bag_folds = TRUE)
+  rec <- withr::with_options(list(evoFE.verbose = 0L), {
+    evolve_features(
+      data = tr, target_col = "y", task = "classification",
+      evaluator = c("lightgbm", "xgboost"),
+      allowed_transformers = "umap",
+      seed_genes = umap_genes,
+      islands = 2L, generations = 1L, pop_size = 2L,
+      model_all_final_genes = FALSE,
+      cv_folds = 2L, train_final_model = TRUE, bag_folds = TRUE,
+      complexity_penalty = 0, max_clustering_size = 60L,
+      threads = 1L, seed = 42L, verbose = FALSE
+    )
+  })
+  for (g in rec$best_individual$genes) {
+    expect_null(g$state$preds_cache)
+  }
+  n_groups_rec <- length(unique(vapply(rec$best_individual$genes, gene_to_state_formula, character(1L))))
+  expect_gt(length(rec$best_individual$genes), n_groups_rec)
+
+  msgs_rec <- testthat::capture_messages(
+    withr::with_options(list(evoFE.verbose = 2L), {
+      withr::with_seed(777L, {
+        p_rec <- predict(rec, newdata = te)
+      })
+    })
+  )
+  expect_equal(sum(grepl("\\[UMAP Apply\\] Transform:", msgs_rec)), n_groups_rec)
+  out_cols <- vapply(rec$best_individual$genes, `[[`, character(1L), "output_col")
+  expect_true(all(out_cols %in% names(p_rec)))
+  expect_false(isTRUE(all.equal(p_rec[[out_cols[1L]]], p_rec[[out_cols[2L]]])))
+  for (g in rec$best_individual$genes) {
+    expect_null(g$state$preds_cache)
+  }
+
+  ens <- ensemble_islands(rec, data = tr, target_col = "y", method = "equal",
+                          threads = 1L, train_models = FALSE, verbose = FALSE)
+  ens_genes <- unlist(lapply(ens$active_recipes, `[[`, "genes"), recursive = FALSE)
+  n_groups_ens <- length(unique(vapply(ens_genes, gene_to_state_formula, character(1L))))
+  expect_gt(length(ens_genes), n_groups_ens)
+  msgs_ens <- testthat::capture_messages(
+    withr::with_options(list(evoFE.verbose = 2L), {
+      withr::with_seed(777L, {
+        p_ens <- predict(ens, newdata = te)
+      })
+    })
+  )
+  expect_equal(sum(grepl("\\[UMAP Apply\\] Transform:", msgs_ens)), n_groups_ens)
+  expect_equal(p_ens[, out_cols, with = FALSE], p_rec[, out_cols, with = FALSE])
+
+  if (!is.null(rec$fold_models) && length(rec$fold_models) >= 2L) {
+    msgs_bag <- testthat::capture_messages(
+      withr::with_options(list(evoFE.verbose = 2L), {
+        pm_bag <- predict_model(rec, te, bag_folds = TRUE, threads = 1L)
+      })
+    )
+    expect_equal(sum(grepl("\\[UMAP Apply\\] Transform:", msgs_bag)), n_groups_rec)
+    expect_equal(length(pm_bag), nrow(te))
+  }
+
+  # 3. Fold-local tainted UMAP keeps distinct fold models separated while still sharing across siblings
+  df_t <- df
+  df_t$cat1 <- factor(rep(c("A", "B", "C", "D"), length.out = n))
+  tr_t <- df_t[1:120L, ]
+  te_t <- df_t[121:160L, ]
+  g_te <- create_gene("target_encode", "cat1")
+  gu <- make_umap_group(c(g_te$output_col, "x1", "x2", "x3"), nn = 12L, ds = 0.25)
+
+  rec_t <- withr::with_options(list(evoFE.verbose = 0L), {
+    evolve_features(
+      data = tr_t, target_col = "y", task = "classification",
+      evaluator = "lightgbm",
+      generations = 1L, pop_size = 1L,
+      seed_genes = c(list(g_te), gu),
+      evaluation_strategy = "cv", cv_folds = 2L,
+      train_final_model = TRUE, bag_folds = TRUE,
+      complexity_penalty = 0, max_clustering_size = 60L,
+      threads = 1L, seed = 42L, verbose = FALSE
+    )
+  })
+  expect_equal(length(rec_t$fold_models), 2L)
+  sid_f1 <- rec_t$fold_models[[1L]]$ind$genes[[2L]]$state$.state_id
+  sid_f2 <- rec_t$fold_models[[2L]]$ind$genes[[2L]]$state$.state_id
+  expect_false(identical(sid_f1, sid_f2))
+  expect_identical(rec_t$fold_models[[1L]]$ind$genes[[3L]]$state$.state_id, sid_f1)
+  expect_identical(rec_t$fold_models[[2L]]$ind$genes[[3L]]$state$.state_id, sid_f2)
+
+  msgs_t <- testthat::capture_messages(
+    withr::with_options(list(evoFE.verbose = 2L), {
+      pm_t <- predict_model(rec_t, te_t, bag_folds = TRUE, threads = 1L)
+    })
+  )
+  expect_equal(sum(grepl("\\[UMAP Apply\\] Transform:", msgs_t)), 2L)
+  expect_equal(length(pm_t), nrow(te_t))
+})

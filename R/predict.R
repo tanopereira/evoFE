@@ -59,12 +59,14 @@ predict.evo_ensemble <- function(object, newdata, ...) {
   out_dt <- shallow_copy_dt(dt_base)
   all_features <- character(0)
   ens_state_cache <- new.env(hash = TRUE, parent = emptyenv())
+  ens_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   for (name in names(object$active_recipes)) {
     ind_i <- object$active_recipes[[name]]
     dt_i <- shallow_copy_dt(out_dt)
     res_i <- apply_individual(ind_i, dt_i, val_data = NULL, target_col = NULL,
-                              allow_prune = TRUE, state_cache = ens_state_cache, full_data = NULL)
+                              allow_prune = TRUE, state_cache = ens_state_cache, full_data = NULL,
+                              preds_cache_map = ens_preds_cache)
     sub_dt <- res_i$train
     new_cols <- setdiff(names(sub_dt), names(out_dt))
     if (length(new_cols) > 0) {
@@ -232,6 +234,7 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
 
   use_bag <- if (!is.null(bag_folds)) isTRUE(bag_folds) else (isTRUE(object$bag_folds) || !is.null(object$active_fold_models))
   dt_base <- shallow_copy_dt(data.table::as.data.table(newdata))
+  ens_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
   preds_list <- vector("list", length(active_names))
   names(preds_list) <- active_names
 
@@ -250,14 +253,16 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
         task = object$task,
         classes = NULL,
         threads = th,
-        user_args = user_args
+        user_args = user_args,
+        preds_cache_map = ens_preds_cache
       )
     } else {
       evaluator_entry <- get_evaluator(eval_i)
 
       dt_i <- shallow_copy_dt(dt_base)
       res_i <- apply_individual(ind_i, dt_i, val_data = NULL, target_col = NULL,
-                                allow_prune = TRUE, state_cache = NULL, full_data = NULL)
+                                allow_prune = TRUE, state_cache = NULL, full_data = NULL,
+                                preds_cache_map = ens_preds_cache)
       applied_ind <- res_i$ind
 
       features <- extract_individual_features(applied_ind, target_col = object$target_col, unique = TRUE)

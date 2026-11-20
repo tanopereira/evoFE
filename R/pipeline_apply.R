@@ -1,3 +1,46 @@
+.state_id_env <- new.env(parent = emptyenv())
+.state_id_env$counter <- 0L
+.state_id_env$prefix <- paste0("s", Sys.getpid(), "_")
+
+.next_state_id <- function() {
+  .state_id_env$counter <- .state_id_env$counter + 1L
+  paste0(.state_id_env$prefix, .state_id_env$counter)
+}
+
+.stamp_state_id <- function(state) {
+  if (is.list(state) && is.null(state$.state_id)) {
+    state$.state_id <- .next_state_id()
+  }
+  state
+}
+
+.attach_transient_preds_cache <- function(state, gene, preds_cache_map) {
+  if (!is.list(state) || !is.null(state$preds_cache) || is.null(preds_cache_map)) {
+    return(state)
+  }
+  shared_env <- if (is.list(preds_cache_map)) preds_cache_map$shared else preds_cache_map
+  local_env <- if (is.list(preds_cache_map)) preds_cache_map$local else preds_cache_map
+  sf <- gene_to_state_formula(gene)
+  if (!is.null(state$.state_id) && !is.null(shared_env)) {
+    target_env <- shared_env
+    pc_key <- paste0(sf, "::", as.character(state$.state_id))
+  } else if (!is.null(local_env)) {
+    target_env <- local_env
+    pc_key <- sf
+  } else {
+    return(state)
+  }
+  if (exists(pc_key, envir = target_env, inherits = FALSE)) {
+    pc <- get(pc_key, envir = target_env, inherits = FALSE)
+  } else {
+    pc <- new.env(hash = TRUE, parent = emptyenv())
+    assign(pc_key, pc, envir = target_env)
+  }
+  apply_state <- state
+  apply_state$preds_cache <- pc
+  apply_state
+}
+
 #' Apply a single gene to a dataset
 #'
 #' @param gene A gene list representing a feature transformation.
@@ -9,6 +52,7 @@
 #' @param full_data Optional full dataset (all rows of X) for global fitting of unsupervised stateful transformers.
 #' @param global_unsupervised Logical. If TRUE, unsupervised stateful transformers fit globally on full_data (default TRUE).
 #' @param validate_genes Logical. If TRUE (default), checks numeric genes for zero variance and near-perfect collinearity when \code{target_col} is non-NULL. Set to FALSE during post-evolution refits so accepted genes are never pruned by full-data correlation drift.
+#' @param preds_cache_map Optional call-scoped environment (or list with \code{shared} and \code{local} environments) used to share transient multi-component predictions (e.g. UMAP/PCA embeddings) without retaining \code{preds_cache} on \code{gene$state}.
 #' @return A list with three elements: \code{train} (the modified training
 #'   \code{data.table} with the new gene column appended), \code{val} (the
 #'   modified validation \code{data.table} or \code{NULL}), \code{full} (the
@@ -18,7 +62,7 @@
 #' @export
 apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, state_cache = NULL, data_hash = NULL,
                        full_data = NULL, global_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
-                       validate_genes = TRUE) {
+                       validate_genes = TRUE, preds_cache_map = NULL) {
   t_def <- evo_transformers[[gene$transformer_name]]
   is_supervised <- is_supervised_transformer(gene, t_def)
   use_global_fit <- !is_supervised && !is.null(full_data) && isTRUE(global_unsupervised) &&
@@ -40,17 +84,19 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
   cache_key <- NULL
 
   if (use_global_fit) {
+    cache_key <- digest::digest(paste0(gene_to_state_formula(gene), "_global"), algo = "md5", serialize = FALSE)
+    target_cache <- if (!is.null(eff_global_cache)) eff_global_cache else state_cache
     if (!is.null(gene$state)) {
-      state <- gene$state
+      state <- .stamp_state_id(gene$state)
+      gene$state <- state
       has_cached_state <- TRUE
-    } else {
-      cache_key <- digest::digest(paste0(gene_to_state_formula(gene), "_global"), algo = "md5", serialize = FALSE)
-      target_cache <- if (!is.null(eff_global_cache)) eff_global_cache else state_cache
-      if (!is.null(target_cache) && exists(cache_key, envir = target_cache, inherits = TRUE)) {
-        state <- get(cache_key, envir = target_cache, inherits = TRUE)
-        gene$state <- state
-        has_cached_state <- TRUE
+      if (!is.null(target_cache) && !exists(cache_key, envir = target_cache, inherits = TRUE)) {
+        assign(cache_key, state, envir = target_cache)
       }
+    } else if (!is.null(target_cache) && exists(cache_key, envir = target_cache, inherits = TRUE)) {
+      state <- get(cache_key, envir = target_cache, inherits = TRUE)
+      gene$state <- state
+      has_cached_state <- TRUE
     }
   } else if (is.null(target_col)) {
     # Predicting without target_col: reuse fitted state from training time
@@ -74,14 +120,14 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
   if (!has_cached_state && !is.null(t_def$fit_func)) {
     if (use_global_fit) {
       if (all(gene$input_cols %in% names(full_data))) {
-        state <- t_def$fit_func(full_data, gene, target_col = NULL)
+        state <- .stamp_state_id(t_def$fit_func(full_data, gene, target_col = NULL))
         gene$state <- state
         target_cache <- if (!is.null(eff_global_cache)) eff_global_cache else state_cache
         if (!is.null(cache_key) && !is.null(target_cache)) {
           assign(cache_key, state, envir = target_cache)
         }
       } else if (!is.null(target_col)) {
-        state <- t_def$fit_func(train_data, gene, target_col)
+        state <- .stamp_state_id(t_def$fit_func(train_data, gene, target_col))
         gene$state <- state
       }
     } else if (!is.null(target_col)) {
@@ -89,7 +135,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
       if (is.null(state_cache) && col_exists_train && col_exists_val) {
         # Skip fitting, state remains NULL
       } else {
-        state <- t_def$fit_func(train_data, gene, target_col)
+        state <- .stamp_state_id(t_def$fit_func(train_data, gene, target_col))
         gene$state <- state
         if (!is.null(cache_key) && !is.null(state_cache)) {
           assign(cache_key, state, envir = state_cache)
@@ -101,6 +147,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
   out_type <- if (!is.null(t_def$output_type)) t_def$output_type else "numeric"
   can_use_global <- use_global_fit && all(gene$input_cols %in% names(full_data))
   new_col_full <- NULL
+  apply_state <- .attach_transient_preds_cache(state, gene, preds_cache_map)
 
   # Apply to train
   if (!col_exists_train) {
@@ -108,7 +155,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
       if (col_exists_full) {
         new_col_full <- full_data[[gene$output_col]]
       } else {
-        new_col_full <- t_def$apply_func(full_data, gene, state)
+        new_col_full <- t_def$apply_func(full_data, gene, apply_state)
         if (out_type == "categorical") {
           new_col_full <- as.factor(new_col_full)
         } else if (is.double(new_col_full)) {
@@ -121,7 +168,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
       } else if (is.null(tr_idx) && length(new_col_full) == nrow(train_data)) {
         new_col_train <- new_col_full
       } else {
-        new_col_train <- t_def$apply_func(train_data, gene, state)
+        new_col_train <- t_def$apply_func(train_data, gene, apply_state)
         if (is.double(new_col_train)) {
           new_col_train <- rcpp_sanitize_numeric_vec(new_col_train)
         }
@@ -139,7 +186,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
         }
       }
       if (is.null(new_col_train)) {
-        new_col_train <- t_def$apply_func(train_data, gene, state)
+        new_col_train <- t_def$apply_func(train_data, gene, apply_state)
       }
       if (is.double(new_col_train)) {
         new_col_train <- rcpp_sanitize_numeric_vec(new_col_train)
@@ -191,7 +238,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
   if (!is.null(val_data) && !col_exists_val) {
     if (can_use_global) {
       if (is.null(new_col_full)) {
-        new_col_full <- if (col_exists_full) full_data[[gene$output_col]] else t_def$apply_func(full_data, gene, state)
+        new_col_full <- if (col_exists_full) full_data[[gene$output_col]] else t_def$apply_func(full_data, gene, apply_state)
         if (out_type == "categorical") {
           new_col_full <- as.factor(new_col_full)
         } else if (is.double(new_col_full)) {
@@ -202,13 +249,13 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
       if (!is.null(va_idx) && length(new_col_full) >= max(va_idx)) {
         new_col_val <- new_col_full[va_idx]
       } else {
-        new_col_val <- t_def$apply_func(val_data, gene, state)
+        new_col_val <- t_def$apply_func(val_data, gene, apply_state)
         if (is.double(new_col_val)) {
           new_col_val <- rcpp_sanitize_numeric_vec(new_col_val)
         }
       }
     } else {
-      new_col_val <- t_def$apply_func(val_data, gene, state)
+      new_col_val <- t_def$apply_func(val_data, gene, apply_state)
       if (is.double(new_col_val)) {
         new_col_val <- rcpp_sanitize_numeric_vec(new_col_val)
       }
@@ -235,7 +282,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
   # Apply to full_data only when global unsupervised fitting is active
   if (can_use_global && !col_exists_full) {
     if (is.null(new_col_full)) {
-      new_col_full <- t_def$apply_func(full_data, gene, state)
+      new_col_full <- t_def$apply_func(full_data, gene, apply_state)
       if (out_type == "categorical") {
         train_factor <- train_data[[gene$output_col]]
         train_levels <- if (is.factor(train_factor)) {
@@ -270,6 +317,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
 #' @param full_data Optional full dataset (all rows of X) for global fitting of unsupervised stateful transformers.
 #' @param global_unsupervised Logical. If TRUE, unsupervised stateful transformers fit globally on full_data (default TRUE).
 #' @param validate_genes Logical. If TRUE (default), checks numeric genes for zero variance and near-perfect collinearity when \code{target_col} is non-NULL. Set to FALSE during post-evolution refits so accepted genes are never pruned by full-data correlation drift.
+#' @param preds_cache_map Optional call-scoped environment (or list with \code{shared} and \code{local} environments) used to share transient multi-component predictions across sibling genes and callers without retaining \code{preds_cache} on \code{gene$state}.
 #' @return A list with elements: \code{train} (the transformed training
 #'   \code{data.table} with all gene columns applied), \code{val} (the
 #'   transformed validation \code{data.table} or \code{NULL}), \code{full} (the
@@ -278,7 +326,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
 #' @export
 apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL, state_cache = NULL, allow_prune = TRUE,
                              full_data = NULL, global_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
-                             validate_genes = TRUE) {
+                             validate_genes = TRUE, preds_cache_map = NULL) {
   dt_train <- if (data.table::is.data.table(train_data)) train_data else data.table::as.data.table(train_data)
   dt_val <- if (!is.null(val_data)) {
     if (data.table::is.data.table(val_data)) val_data else data.table::as.data.table(val_data)
@@ -297,6 +345,17 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
   } else {
     NULL
   }
+  if (!is.null(target_col) && is.null(state_cache)) {
+    state_cache <- new.env(hash = TRUE, parent = emptyenv())
+    pre_hash <- digest::digest(dt_train[[target_col]], algo = "xxhash64")
+  }
+
+  local_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+  eff_preds_cache <- if (is.null(preds_cache_map)) {
+    local_preds_cache
+  } else {
+    list(shared = preds_cache_map, local = local_preds_cache)
+  }
 
   new_genes <- list()
   for (gene in ind$genes) {
@@ -307,7 +366,7 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
         }
         apply_gene(gene, dt_train, dt_val, target_col, state_cache = state_cache, data_hash = pre_hash,
                    full_data = dt_full, global_unsupervised = global_unsupervised,
-                   validate_genes = validate_genes)
+                   validate_genes = validate_genes, preds_cache_map = eff_preds_cache)
       },
       error = function(e) {
         NULL

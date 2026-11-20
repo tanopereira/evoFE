@@ -13,7 +13,8 @@ apply_gene(
   data_hash = NULL,
   full_data = NULL,
   global_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
-  validate_genes = TRUE
+  validate_genes = TRUE,
+  preds_cache_map = NULL
 )
 }
 \arguments{
@@ -34,6 +35,8 @@ apply_gene(
 \item{global_unsupervised}{Logical. If TRUE, unsupervised stateful transformers fit globally on full_data (default TRUE).}
 
 \item{validate_genes}{Logical. If TRUE (default), checks numeric genes for zero variance and near-perfect collinearity when \code{target_col} is non-NULL. Set to FALSE during post-evolution refits so accepted genes are never pruned by full-data correlation drift.}
+
+\item{preds_cache_map}{Optional call-scoped environment (or list with \code{shared} and \code{local} environments) used to share transient multi-component predictions (e.g. UMAP/PCA embeddings) without retaining \code{preds_cache} on \code{gene$state}.}
 }
 \value{
 A list with three elements: \code{train} (the modified training

@@ -562,6 +562,7 @@
   out_dt <- shallow_copy_dt(dt_base)
   all_features <- character(0)
   res_state_cache <- new.env(hash = TRUE, parent = emptyenv())
+  res_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   for (name in names(active_recipes)) {
     ind_i <- active_recipes[[name]]
@@ -574,7 +575,8 @@
     dt_i <- shallow_copy_dt(out_dt)
     res_i <- apply_individual(
       ind_i, dt_i, val_data = NULL, target_col = NULL,
-      allow_prune = TRUE, state_cache = res_state_cache, full_data = NULL
+      allow_prune = TRUE, state_cache = res_state_cache, full_data = NULL,
+      preds_cache_map = res_preds_cache
     )
     sub_dt <- res_i$train
     new_cols <- setdiff(names(sub_dt), names(out_dt))
