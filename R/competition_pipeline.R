@@ -42,7 +42,9 @@
       s4_mlp_epochs = 30L,
       s4_mlp_es = 30L,
       s4_mlp_lr = -1.0,
-      s4_mlp_hidden = 64L
+      s4_mlp_hidden = 64L,
+      s4_rf_ntrees = 150L,
+      s4_rf_es = 25L
     ),
     standard = list(
       islands = 4L,
@@ -74,7 +76,9 @@
       s4_mlp_epochs = 250L,
       s4_mlp_es = 250L,
       s4_mlp_lr = -1.0,
-      s4_mlp_hidden = 256L
+      s4_mlp_hidden = 256L,
+      s4_rf_ntrees = 300L,
+      s4_rf_es = 50L
     ),
     max = list(
       islands = 6L,
@@ -106,7 +110,9 @@
       s4_mlp_epochs = 400L,
       s4_mlp_es = 400L,
       s4_mlp_lr = -1.0,
-      s4_mlp_hidden = 384L
+      s4_mlp_hidden = 384L,
+      s4_rf_ntrees = 500L,
+      s4_rf_es = 75L
     )
   )
 
@@ -250,7 +256,7 @@
         realmlp_lr = -1.0,
         # Patience == epochs: early stopping stays on (tracks best epoch) but never truncates cyclic schedule.
         early_stopping_rounds = cfg$s2_mlp_es,
-        hidden_dim = cfg$s4_mlp_hidden,
+        hidden_dim = min(128L, as.integer(cfg$s4_mlp_hidden)),
         batch_size = bs
       )
     } else if (base_ev == "lm") {
@@ -300,14 +306,17 @@
           mbo_init_design = mbo_id
         )
       } else if (base_ev == "xgboost") {
-        list(
+        xgb_args <- list(
           tree_method = "hist",
-          learning_rate = cfg$s4_xgb_lr,
           nrounds = cfg$s4_xgb_nrounds,
           early_stopping_rounds = cfg$s4_xgb_es,
           mbo_iters = mbo_it,
           mbo_init_design = mbo_id
         )
+        if (!identical(ev, "xgboost_mbo")) {
+          xgb_args$learning_rate <- cfg$s4_xgb_lr
+        }
+        xgb_args
       } else if (base_ev == "catboost") {
         list(
           learning_rate = cfg$s4_xgb_lr,
@@ -338,8 +347,8 @@
           bagging_freq = 1L,
           bagging_fraction = 0.80,
           feature_fraction = 0.80,
-          nrounds = cfg$s4_lgb_nrounds,
-          early_stopping_rounds = cfg$s4_lgb_es,
+          nrounds = cfg$s4_rf_ntrees,
+          early_stopping_rounds = cfg$s4_rf_es,
           mbo_iters = mbo_it,
           mbo_init_design = mbo_id
         )
@@ -442,8 +451,8 @@
           bagging_fraction = 0.80,
           feature_fraction = 0.80,
           num_leaves = 63L,
-          nrounds = cfg$s4_lgb_nrounds,
-          early_stopping_rounds = cfg$s4_lgb_es
+          nrounds = cfg$s4_rf_ntrees,
+          early_stopping_rounds = cfg$s4_rf_es
         )
       } else if (base_ev == "ranger") {
         list(
@@ -494,6 +503,7 @@
 
   if (!is.null(custom_evaluator_args) && is.list(custom_evaluator_args) && length(custom_evaluator_args) > 0L) {
     stage_key <- paste0("stage", stage)
+    custom_keys <- character(0L)
 
     # 1. Global / top-level arguments (not keyed by evaluator or stage)
     section_keys <- c(
@@ -504,6 +514,7 @@
     for (k in names(custom_evaluator_args)) {
       if (!k %in% section_keys && !has_evaluator(k)) {
         args[[k]] <- custom_evaluator_args[[k]]
+        custom_keys <- c(custom_keys, k)
       }
     }
 
@@ -521,15 +532,17 @@
           if (k == stage_key && is.list(ev_custom[[k]])) {
             for (sub_k in names(ev_custom[[k]])) {
               args[[sub_k]] <- ev_custom[[k]][[sub_k]]
+              custom_keys <- c(custom_keys, sub_k)
             }
           }
         } else {
           args[[k]] <- ev_custom[[k]]
+          custom_keys <- c(custom_keys, k)
         }
       }
     }
 
-    # 2. Stage-keyed arguments: evaluator_args[[stage_key]][[ev]] or evaluator_args[[stage_key]][[base_ev]]
+    # 3. Stage-keyed arguments: evaluator_args[[stage_key]][[ev]] or evaluator_args[[stage_key]][[base_ev]]
     if (stage_key %in% names(custom_evaluator_args) && is.list(custom_evaluator_args[[stage_key]])) {
       st_custom <- custom_evaluator_args[[stage_key]]
       st_ev_custom <- if (ev %in% names(st_custom)) {
@@ -542,9 +555,15 @@
       if (is.list(st_ev_custom)) {
         for (k in names(st_ev_custom)) {
           args[[k]] <- st_ev_custom[[k]]
+          custom_keys <- c(custom_keys, k)
         }
       }
     }
+
+    # Clear shadowed internal defaults when caller explicitly supplied the standard alias
+    if ("epochs" %in% custom_keys && !("realmlp_epochs" %in% custom_keys)) args$realmlp_epochs <- NULL
+    if ("lr" %in% custom_keys && !("realmlp_lr" %in% custom_keys)) args$realmlp_lr <- NULL
+    if ("eta" %in% custom_keys && !("learning_rate" %in% custom_keys)) args$learning_rate <- NULL
   }
 
   args
@@ -677,6 +696,7 @@
   )
   shared_folds <- .build_shared_folds(view_dt, fold_ids)
   shared_full <- shallow_copy_dt(data.table::as.data.table(view_dt))
+  view_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   available_cols <- setdiff(names(view_dt), target_col)
   all_dt_cols <- available_cols[vapply(view_dt[, available_cols, with = FALSE], .is_datetime_col, logical(1L))]
@@ -709,7 +729,7 @@
       fold_ids = fold_ids,
       shared_folds = shared_folds,
       shared_full = shared_full,
-      state_cache = NULL,
+      state_cache = view_state_cache,
       threads = threads,
       metric = metric,
       verbose = FALSE,
@@ -888,7 +908,11 @@
     } else if (is.factor(tr_col) && !is.factor(te_col)) {
       test_dt[, (col) := factor(as.character(te_col), levels = levels(tr_col))]
     } else if (is.factor(te_col) && !is.factor(tr_col)) {
-      train_dt[, (col) := factor(as.character(tr_col), levels = levels(te_col))]
+      tr_lvls <- sort(unique(as.character(tr_col)[!is.na(tr_col)]), method = "radix")
+      train_dt[, (col) := factor(as.character(tr_col), levels = tr_lvls)]
+      test_dt[, (col) := factor(as.character(te_col), levels = tr_lvls)]
+    } else if (is.factor(tr_col) && is.factor(te_col) && !identical(levels(tr_col), levels(te_col))) {
+      test_dt[, (col) := factor(as.character(te_col), levels = levels(tr_col))]
     } else if (is.integer(tr_col) && is.double(te_col)) {
       train_dt[, (col) := as.numeric(tr_col)]
     } else if (is.double(tr_col) && is.integer(te_col)) {
@@ -1337,15 +1361,15 @@ run_competition_pipeline <- function(
     metric = resolved_metric,
     allowed_transformers = if (isTRUE(supervised_stage4)) all_t else unsup_t,
     evaluation_strategy = if (use_metacv) "metacv" else "cv",
-    metacv_selection = "tournament",
+    metacv_selection = if (use_metacv) "headroom" else "tournament",
     cv_folds = if (use_metacv) total_s2_islands else min(cv_folds, 5L),
     cv_strategy = cv_strategy,
     group_col = group_col,
     time_col = time_col,
     split_ratio = NULL,
     split_ids = NULL,
-    holdout_frac = if (n_discovery >= 500L) cfg$s2_holdout else 0.0,
-    test_data = if (n_discovery >= 500L && cfg$s2_holdout > 0) test_dt else NULL,
+    holdout_frac = 0.0,
+    test_data = NULL,
     sd_penalty = s2_sd_pen,
     confirm_top_k = if (length(unique(s2_island_evaluators)) == 1L && !use_metacv && cv_strategy != "time") cfg$s2_confirm_k else 0L,
     seed_genes = NULL,

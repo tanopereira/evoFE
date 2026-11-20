@@ -683,9 +683,9 @@ test_that("evaluate_pop retains finite fitness and does not assign -Inf when gen
   expect_false(any(grepl("Fitness: -Inf", msgs)))
   expect_true(any(grepl("Tested Individual 2 -> Fitness: [^ ]+ \\(pruned: cached\\)", msgs)))
 
-  # Check cache holds valid finite fitness
-  k2 <- individual_to_cache_key(ind2)
-  expect_true(exists(k2, envir = cache))
+  # Check cache holds valid finite fitness under evaluator-namespaced key
+  k2 <- digest::digest(paste0("lightgbm::", individual_to_cache_key(ind2)), algo = "md5", serialize = FALSE)
+  expect_true(exists(k2, envir = cache, inherits = FALSE))
   expect_true(is.finite(cache[[k2]]$fitness))
 })
 

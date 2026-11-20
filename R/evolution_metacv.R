@@ -248,7 +248,7 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
                                    complexity_penalty = 0, complexity_mode = "bic_dynamic",
                                    complexity_floor = 0.20, complexity_target = "all_features",
                                    metacv_island_oof_preds = NULL, ensemble_oof_fitness = NULL,
-                                   ...) {
+                                   fitness_cache = NULL, ...) {
   if (metacv_selection %in% c("fitness", "headroom")) {
     # FAST SELECTION: Skip the K^2 CV tournament.
     oof_preds <- metacv_island_oof_preds
@@ -306,6 +306,11 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
         ind <- strip_individual_state(ind)
         cand_eval <- cand_evals[j]
         resolved_cand <- resolve_tuned_evaluator(cand_eval, ind$best_params, list(...))
+        isl_base_fit <- if (length(island_baseline_inds) >= j && !is.null(island_baseline_inds[[j]]$fitness)) {
+          island_baseline_inds[[j]]$fitness
+        } else {
+          baseline_ind$fitness
+        }
         ind <- do.call(evaluate_fitness, .merge_call_args(
           list(
             ind, data = data, target_col = target_col,
@@ -321,12 +326,18 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
             complexity_mode = complexity_mode,
             complexity_floor = complexity_floor,
             complexity_target = complexity_target,
-            baseline_fitness = baseline_ind$fitness,
-            running_best_fitness = global_best_fitness,
-            n_samples = nrow(data)
+            baseline_fitness = isl_base_fit,
+            running_best_fitness = isl_base_fit,
+            n_samples = nrow(data),
+            fitness_cache = fitness_cache
           ),
           resolved_cand$extra_args
         ))
+        if (!is.null(fitness_cache) && is.environment(fitness_cache)) {
+          post_f_key <- digest::digest(paste0(resolved_cand$evaluator, "::", individual_to_cache_key(ind)),
+                                       algo = "md5", serialize = FALSE)
+          assign(post_f_key, ind, envir = fitness_cache)
+        }
         cv_eval_cache[[cache_key]] <- ind
         candidates[[j]] <- ind
         if (verbose) {

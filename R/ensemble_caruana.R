@@ -38,9 +38,10 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
 
   run_greedy_trajectory <- function(y_eval, preds_eval, max_rounds, early_patience, is_verbose = FALSE) {
     first_p <- preds_eval[[1]]
-    valid_mask <- if (is.matrix(first_p)) !is.na(first_p[, 1]) else !is.na(first_p)
-    if (!is.null(y_eval)) {
-      valid_mask <- valid_mask & !is.na(y_eval)
+    n_eval <- if (is.matrix(first_p)) nrow(first_p) else length(first_p)
+    valid_mask <- if (!is.null(y_eval)) !is.na(y_eval) else rep(TRUE, n_eval)
+    for (p_v in preds_eval) {
+      valid_mask <- valid_mask & (if (is.matrix(p_v)) !is.na(p_v[, 1]) else !is.na(p_v))
     }
     if (!any(valid_mask)) {
       return(list(weights = stats::setNames(rep(1 / n_candidates, n_candidates), candidate_names), best_score = -Inf, best_step = 1L, history = NULL))
@@ -94,7 +95,7 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
           cand_p <- preds_eval[[nm]]
           cand_blend <- blend_preds(current_blend, cand_p, r - 1)
           score <- eval_fn(y_eval, cand_blend)
-          if (score > best_cand_score) {
+          if (is.finite(score) && score > best_cand_score) {
             best_cand_score <- score
             best_cand <- nm
             best_cand_blend <- cand_blend

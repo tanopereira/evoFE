@@ -61,7 +61,9 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
   features <- extract_individual_features(res$ind, target_col = target_col)
 
   x_train <- .sanitize_feature_matrix(train_fold_feat[, features, with = FALSE], threads = threads)
-  x_val   <- .sanitize_feature_matrix(val_fold_feat[, features, with = FALSE], threads = threads)
+  ho_cat_schema <- attr(x_train, "cat_schema", exact = TRUE)
+  x_val   <- .sanitize_feature_matrix(val_fold_feat[, features, with = FALSE], threads = threads,
+                                      cat_schema = ho_cat_schema)
   y_train <- train_fold_feat[[target_col]]
   y_val <- val_fold_feat[[target_col]]
   if (task == "multiclass") {
@@ -93,6 +95,17 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
   resolved_eval <- resolve_tuned_evaluator(evaluator, ind$best_params, list(...), always_unwrap = TRUE)
   final_evaluator <- resolved_eval$evaluator
   final_args <- resolved_eval$extra_args
+  tr_idx_off <- attr(train_fold, ".row_id", exact = TRUE)
+  va_idx_off <- attr(val_fold, ".row_id", exact = TRUE)
+  ho_idx_off <- attr(holdout_fold, ".row_id", exact = TRUE)
+  if (is.null(tr_idx_off) && !is.null(split_ids)) tr_idx_off <- which(split_ids == "train")
+  if (is.null(va_idx_off) && !is.null(split_ids)) va_idx_off <- which(split_ids == "val")
+  if (is.null(ho_idx_off) && !is.null(split_ids)) ho_idx_off <- which(split_ids == "holdout")
+  n_total_off <- nrow(data)
+  raw_extra <- final_args
+  if (!is.null(tr_idx_off)) {
+    final_args <- .slice_offset_extra_args(final_args, tr_idx_off, va_idx_off, n_total_off)
+  }
   final_args$compute_importances <- FALSE
 
   res_model <- do.call(train_model, .merge_call_args(
@@ -104,8 +117,11 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
     ),
     final_args
   ))
-  if (use_tt && !is.null(tt_state_ho)) {
-    tt_state_ho <- .update_target_transform_smearing(tt_state_ho, val_fold_feat[[target_col]], res_model$predictions)
+  if (use_tt && isTRUE(use_smear) && !is.null(tt_state_ho)) {
+    tt_state_ho <- .estimate_model_train_smearing(
+      tt_state_ho, final_evaluator, res_model$model, x_train,
+      train_fold_feat[[target_col]], task = task, threads = threads
+    )
   }
 
   if (!is.null(res_model$best_params)) {
@@ -125,11 +141,16 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
     error = function(e) NULL
   )
 
+  evaluator_entry <- get_evaluator(final_evaluator)
   if (!is.null(res_holdout)) {
-    x_holdout <- .sanitize_feature_matrix(res_holdout$train[, features, with = FALSE], threads = threads)
-
-    evaluator_entry <- get_evaluator(evaluator)
-    preds_holdout <- evaluator_entry$predict_func(res_model$model, x_holdout, task = task, threads = threads)
+    x_holdout <- .sanitize_feature_matrix(res_holdout$train[, features, with = FALSE],
+                                          threads = threads, cat_schema = ho_cat_schema)
+    ho_pred_args <- list(model = res_model$model, x_new = x_holdout, task = task, threads = threads)
+    if (!is.null(ho_idx_off)) {
+      ho_offs <- .slice_offset_extra_args(raw_extra, ho_idx_off, NULL, n_total_off)
+      if (!is.null(ho_offs$offset)) ho_pred_args$offset <- ho_offs$offset
+    }
+    preds_holdout <- do.call(evaluator_entry$predict_func, ho_pred_args)
     if (use_tt && !is.null(tt_state_ho)) {
       preds_holdout <- .invert_target_transform(preds_holdout, tt_state_ho, use_smearing = use_smear)
     }
@@ -146,6 +167,10 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
     }
   } else {
     ind$holdout_fitness <- -Inf
+  }
+
+  if (!is.null(evaluator_entry$cleanup_func) && !is.null(res_model$model)) {
+    tryCatch(evaluator_entry$cleanup_func(res_model$model), error = function(e) NULL)
   }
 
   # Propagate updated genes

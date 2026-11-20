@@ -444,7 +444,8 @@ evolve_features <- function(data, target_col, task = "classification",
   }
 
   adv_info <- NULL
-  if (!is.null(test_data) && (is.data.frame(test_data) || data.table::is.data.table(test_data))) {
+  if (!is.null(test_data) && (is.data.frame(test_data) || data.table::is.data.table(test_data)) &&
+      ((holdout_frac > 0 && isTRUE(train_final_model)) || identical(evaluation_strategy, "split"))) {
     adv_info <- compute_adversarial_weights(data, test_data, target_col = target_col)
     if (verbose) {
       message(sprintf("  Adversarial validation AUC (train vs. test): %.4f", adv_info$adversarial_auc))
@@ -822,6 +823,9 @@ evolve_features <- function(data, target_col, task = "classification",
       message("\n--- Generation 0 (Baseline) ---")
       message(sprintf("  Individual 1: %s", individual_to_recipe_string(baseline_ind)))
     }
+    retain_gen0_folds <- isTRUE(train_final_model) && isTRUE(bag_folds) &&
+      identical(evaluation_strategy, "cv") && generations == 1L && pop_size == 1L &&
+      is.null(confirmation_dt) && islands == 1L
     baseline_ind <- evaluate_fitness(
       baseline_ind, data, target_col,
       task = task, cv_folds = cv_folds,
@@ -835,11 +839,15 @@ evolve_features <- function(data, target_col, task = "classification",
       complexity_floor = complexity_floor,
       complexity_target = complexity_target,
       baseline_fitness = NULL, running_best_fitness = NULL,
-      n_samples = nrow(data), sd_penalty = 0, seed = seed, ...
+      n_samples = nrow(data), sd_penalty = 0, seed = seed,
+      retain_fold_models = retain_gen0_folds, ...
     )
     baseline_ind$fold_sd <- 0.0
     if (!is.null(baseline_ind$fold_metrics)) {
-      options(evoFE.baseline_fold_metrics = baseline_ind$fold_metrics)
+      options(evoFE.baseline_fold_metrics = stats::setNames(
+        list(baseline_ind$fold_metrics),
+        unwrap_evaluator(evaluator_main)
+      ))
     }
     if (verbose) {
       message(sprintf("  Tested Individual 1 -> Fitness: %.4f", baseline_ind$fitness))
@@ -914,7 +922,6 @@ evolve_features <- function(data, target_col, task = "classification",
       cache_key_rec <- digest::digest(paste0(eval_j, "::", rec_key), algo = "md5", serialize = FALSE)
       assign(cache_key_rec, local_baseline, envir = island_fitness_caches[[j]])
       assign(cache_key_rec, local_baseline, envir = fitness_cache)
-      fitness_cache[[rec_key]] <- local_baseline
 
       if (verbose) {
         message(sprintf("  [Island %d Baseline] (%s) -> Fitness: %.4f", j, eval_j, local_baseline$fitness))
@@ -934,8 +941,12 @@ evolve_features <- function(data, target_col, task = "classification",
         islands = islands,
         verbose = verbose
       )
-      if (!is.null(baseline_ind$fold_metrics)) {
-        options(evoFE.baseline_fold_metrics = baseline_ind$fold_metrics)
+      base_eval_families <- unique(vapply(island_evaluators, unwrap_evaluator, character(1)))
+      if (!is.null(baseline_ind$fold_metrics) && length(base_eval_families) == 1L) {
+        options(evoFE.baseline_fold_metrics = stats::setNames(
+          list(baseline_ind$fold_metrics),
+          base_eval_families[1L]
+        ))
       }
     }
   }
@@ -1143,6 +1154,7 @@ evolve_features <- function(data, target_col, task = "classification",
   metacv_island_oof_preds <- NULL
   ensemble_oof_fitness <- NULL
 
+  post_cv_cache <- new.env(hash = TRUE, parent = emptyenv())
   if (evaluation_strategy == "metacv") {
     oof_res <- stitch_metacv_oof_predictions(
       island_best_individual = island_best_individual,
@@ -1168,7 +1180,8 @@ evolve_features <- function(data, target_col, task = "classification",
       complexity_floor = complexity_floor,
       complexity_target = complexity_target,
       metacv_island_oof_preds = metacv_island_oof_preds,
-      ensemble_oof_fitness = ensemble_oof_fitness, ...
+      ensemble_oof_fitness = ensemble_oof_fitness,
+      fitness_cache = post_cv_cache, ...
     )
 
     best_ind <- champ_res$best_ind
@@ -1243,7 +1256,10 @@ evolve_features <- function(data, target_col, task = "classification",
           baseline_fitness = isl_base_j, islands = islands,
           record = FALSE, evolution_log = NULL, viewer = NULL,
           best_ind_source = paste0("Island ", j),
-          oof_preds = isl_ind_j$val_preds, ...
+          oof_preds = isl_ind_j$val_preds,
+          fitness_cache = post_cv_cache,
+          metacv_selection = metacv_selection,
+          island_idx = j, ...
         )
         if (isTRUE(isl_pool_res$adopted_pooled)) {
           any_adopted <- TRUE
@@ -1294,7 +1310,9 @@ evolve_features <- function(data, target_col, task = "classification",
         complexity_target = complexity_target,
         baseline_fitness = baseline_ind$fitness, islands = islands,
         record = record, evolution_log = evolution_log, viewer = viewer,
-        best_ind_source = best_ind_source, oof_preds = oof_preds, ...
+        best_ind_source = best_ind_source, oof_preds = oof_preds,
+        fitness_cache = post_cv_cache,
+        metacv_selection = metacv_selection, ...
       )
       best_ind <- pool_res$best_ind
       best_ind_source <- pool_res$best_ind_source
@@ -1462,7 +1480,7 @@ evolve_features <- function(data, target_col, task = "classification",
       data.table::setattr(tr_ho_dt, ".row_id", tr_ho_idx)
       tr_ho_dt
     } else {
-      data.table::copy(shared_full)
+      shallow_copy_dt(shared_full)
     }
     res_full <- apply_individual(best_ind, train_full_dt, NULL, target_col,
                                  state_cache = state_cache, full_data = shared_full,
@@ -1574,18 +1592,27 @@ evolve_features <- function(data, target_col, task = "classification",
       }
     }
     if (isTRUE(bag_folds) && evaluation_strategy %in% c("cv", "metacv") && !is.null(fold_ids)) {
-      if (verbose) {
-        message(sprintf("Training %d-fold bagged model ensemble...", length(unique(fold_ids))))
+      if (!is.null(best_ind$fold_models) && length(best_ind$fold_models) == length(unique(fold_ids))) {
+        if (verbose) {
+          message(sprintf("Reusing %d trained CV fold models for bagged predictions (zero retraining)...", length(best_ind$fold_models)))
+        }
+        fold_models <- best_ind$fold_models
+        best_ind$fold_models <- NULL
+      } else {
+        if (verbose) {
+          message(sprintf("Training %d-fold bagged model ensemble...", length(unique(fold_ids))))
+        }
+        fold_models <- .fit_fold_models_bag(
+          ind = best_ind, data_dt = train_full_dt, fold_ids = fold_ids,
+          target_col = target_col, task = task, classes = classes,
+          num_class = num_class, metric = metric, evaluator = best_evaluator,
+          best_params = best_params, extra_args = list(...), threads = threads,
+          seed = seed, state_cache = state_cache, shared_full = shared_full,
+          shared_folds = shared_folds, target_transform = target_transform, verbose = verbose
+        )
       }
-      fold_models <- .fit_fold_models_bag(
-        ind = best_ind, data_dt = train_full_dt, fold_ids = fold_ids,
-        target_col = target_col, task = task, classes = classes,
-        num_class = num_class, metric = metric, evaluator = best_evaluator,
-        best_params = best_params, extra_args = list(...), threads = threads,
-        seed = seed, state_cache = state_cache, shared_full = shared_full,
-        target_transform = target_transform, verbose = verbose
-      )
     }
+    best_ind$fold_models <- NULL
     calibrator <- fit_post_calibrator(
       y_true = cal_y_val,
       y_pred = cal_val_preds,

@@ -224,6 +224,7 @@ strip_loo_state <- function(ind) {
       if (is.list(st)) {
         st$loo_train <- NULL
         st$loo_train_list <- NULL
+        st$preds_cache <- NULL
         ind$genes[[i]]$state <- st
       }
     }

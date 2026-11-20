@@ -151,7 +151,9 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
 
   stop_early <- FALSE
   if (!is.null(early_stopping_generations) && generations_without_improvement >= early_stopping_generations) {
-    message(sprintf("  Early stopping triggered after %d generations without improvement.", early_stopping_generations))
+    if (verbose) {
+      message(sprintf("  Early stopping triggered after %d generations without improvement.", early_stopping_generations))
+    }
     stop_early <- TRUE
   }
 
@@ -250,7 +252,7 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
     }
 
     attempts <- 0
-    while (is_invalid_individual(child, next_gen, fitness_cache, global_best_fitness) && attempts < 15) {
+    while (is_invalid_individual(child, next_gen, fitness_cache, global_best_fitness, evaluator = evaluator) && attempts < 15) {
       child <- mutate(child, verbose = FALSE, force_add = TRUE, importances = global_importances_vec, temperature = if (is_expansion) 100.0 else temperature, task = task, tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers, raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob)
       attempts <- attempts + 1
     }
@@ -353,7 +355,7 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
       message(sprintf("    [Island %d] Gen %d Best Recipe: %s", j, g, individual_to_recipe_string(pop_list[[j]][[1]])))
     }
 
-    if (best_fitness_island > island_best_fitness[j]) {
+    if (!is.na(best_fitness_island) && (is.na(island_best_fitness[j]) || best_fitness_island > island_best_fitness[j])) {
       island_best_fitness[j] <- best_fitness_island
       pop_list[[j]][[1]]$evaluator <- island_evaluators[j]
       island_best_individual[[j]] <- pop_list[[j]][[1]]
@@ -376,7 +378,7 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
       ))
     }
 
-    if (best_fitness_island > global_best_fitness) {
+    if (!is.na(best_fitness_island) && (is.na(global_best_fitness) || best_fitness_island > global_best_fitness)) {
       global_best_fitness <- best_fitness_island
       global_best_individual <- pop_list[[j]][[1]]
       best_ind_source <- paste0("Island ", j)
@@ -452,10 +454,12 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
   if (!is.null(early_stopping_generations)) {
     if (per_island_validation || evaluation_strategy == "metacv") {
       if (all(island_gens_without_improvement >= early_stopping_generations)) {
-        message(sprintf(
-          "  Early stopping triggered: all %d islands stagnated for %d generations.",
-          islands, early_stopping_generations
-        ))
+        if (verbose) {
+          message(sprintf(
+            "  Early stopping triggered: all %d islands stagnated for %d generations.",
+            islands, early_stopping_generations
+          ))
+        }
         stop_early <- TRUE
       }
     } else if (generations_without_improvement >= early_stopping_generations) {
@@ -776,22 +780,24 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
       }
     }
 
-    # Final evaluation of new individuals
-    eval_res <- evaluate_pop(pop, data, target_col, task, cv_folds, evaluation_strategy,
-      split_ids_val, shared_splits, evaluator,
-      fold_ids, shared_folds, shared_full, state_cache,
-      fitness_cache, threads, verbose, running_best_fitness,
-      metric = metric, complexity_penalty = complexity_penalty,
-      complexity_mode = complexity_mode,
-      complexity_floor = complexity_floor,
-      complexity_target = complexity_target,
-      baseline_fitness = baseline_ind$fitness,
-      n_samples = nrow(data),
-      cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
-    )
-    pop <- eval_res$pop
-    fitness_vals <- sapply(pop, function(ind) ind$fitness)
-    pop <- pop[order(fitness_vals, decreasing = TRUE)]
+    # Final evaluation only when any individuals remain unevaluated (e.g. generations == 0)
+    if (any(vapply(pop, function(ind) is.na(ind$fitness), logical(1)))) {
+      eval_res <- evaluate_pop(pop, data, target_col, task, cv_folds, evaluation_strategy,
+        split_ids_val, shared_splits, evaluator,
+        fold_ids, shared_folds, shared_full, state_cache,
+        fitness_cache, threads, verbose, running_best_fitness,
+        metric = metric, complexity_penalty = complexity_penalty,
+        complexity_mode = complexity_mode,
+        complexity_floor = complexity_floor,
+        complexity_target = complexity_target,
+        baseline_fitness = baseline_ind$fitness,
+        n_samples = nrow(data),
+        cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
+      )
+      pop <- eval_res$pop
+      fitness_vals <- sapply(pop, function(ind) ind$fitness)
+      pop <- pop[order(fitness_vals, decreasing = TRUE)]
+    }
     best_ind <- pop[[1]]
 
     list(
@@ -890,29 +896,31 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
       }
     }
 
-    # Final evaluation of individuals on all islands
+    # Final evaluation on an island only when any individuals remain unevaluated
     for (j in seq_len(islands)) {
-      eval_res <- evaluate_pop(pop_list[[j]], data, target_col, task, cv_folds, evaluation_strategy,
-        split_ids_val,
-        if (row_split_islands || evaluation_strategy == "metacv") island_shared_splits[[j]] else shared_splits,
-        island_evaluators[j],
-        fold_ids,
-        if (row_split_islands) island_shared_folds[[j]] else shared_folds,
-        shared_full,
-        if (row_split_islands || evaluation_strategy == "metacv") island_state_caches[[j]] else state_cache,
-        if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[j]] else fitness_cache,
-        threads, verbose, island_best_fitness[j],
-        metric = metric, complexity_penalty = complexity_penalty,
-        complexity_mode = complexity_mode,
-        complexity_floor = complexity_floor,
-        complexity_target = complexity_target,
-        baseline_fitness = if (!is.null(island_baseline_inds[[j]])) island_baseline_inds[[j]]$fitness else baseline_ind$fitness,
-        n_samples = nrow(data), island = j,
-        cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
-      )
-      pop_list[[j]] <- eval_res$pop
-      fitness_vals <- sapply(pop_list[[j]], function(ind) ind$fitness)
-      pop_list[[j]] <- pop_list[[j]][order(fitness_vals, decreasing = TRUE)]
+      if (any(vapply(pop_list[[j]], function(ind) is.na(ind$fitness), logical(1)))) {
+        eval_res <- evaluate_pop(pop_list[[j]], data, target_col, task, cv_folds, evaluation_strategy,
+          split_ids_val,
+          if (row_split_islands || evaluation_strategy == "metacv") island_shared_splits[[j]] else shared_splits,
+          island_evaluators[j],
+          fold_ids,
+          if (row_split_islands) island_shared_folds[[j]] else shared_folds,
+          shared_full,
+          if (row_split_islands || evaluation_strategy == "metacv") island_state_caches[[j]] else state_cache,
+          if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[j]] else fitness_cache,
+          threads, verbose, island_best_fitness[j],
+          metric = metric, complexity_penalty = complexity_penalty,
+          complexity_mode = complexity_mode,
+          complexity_floor = complexity_floor,
+          complexity_target = complexity_target,
+          baseline_fitness = if (!is.null(island_baseline_inds[[j]])) island_baseline_inds[[j]]$fitness else baseline_ind$fitness,
+          n_samples = nrow(data), island = j,
+          cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
+        )
+        pop_list[[j]] <- eval_res$pop
+        fitness_vals <- sapply(pop_list[[j]], function(ind) ind$fitness)
+        pop_list[[j]] <- pop_list[[j]][order(fitness_vals, decreasing = TRUE)]
+      }
 
       if (!is.null(pop_list[[j]][[1]]$fitness) && !is.na(pop_list[[j]][[1]]$fitness) &&
           (is.na(island_best_fitness[j]) || pop_list[[j]][[1]]$fitness > island_best_fitness[j])) {

@@ -3033,12 +3033,321 @@ test_that("rcpp_fused_* handle integer columns safely and rcpp_fused_row_sd matc
   expect_equal(rcpp_fused_row_sd(list(c1)), rep(0.0, n))
 })
 
+test_that("multiclass 0-based rare-class absence and non-finite guards work accurately", {
+  y_true <- c(1L, 2L, 1L, 2L)
+  probs <- matrix(
+    c(0.1, 0.7, 0.2,
+      0.1, 0.2, 0.7,
+      0.1, 0.8, 0.1,
+      0.1, 0.1, 0.8),
+    nrow = 4L, byrow = TRUE
+  )
+  expect_equal(.encode_multiclass_zero_index(y_true, 3L), c(1L, 2L, 1L, 2L))
+  expect_equal(.encode_multiclass_zero_index(c(1L, 2L, 3L, 1L), 3L), c(0L, 1L, 2L, 0L))
 
+  expected_ll <- -mean(log(probs[cbind(1:4, y_true + 1L)]))
+  expect_equal(compute_exp_neg_multiclass_logloss(y_true, probs, 3L), exp(-expected_ll), tolerance = 1e-12)
+  expect_equal(compute_multiclass_accuracy(y_true, probs, 3L), 1.0)
+  expect_equal(compute_multiclass_auc(y_true, probs, 3L), (0.5 + 1.0 + 1.0) / 3.0, tolerance = 1e-12)
 
+  ts_num <- compute_ts_refinement(y_true, probs, task = "multiclass", num_class = 3L)
+  ts_fac <- compute_ts_refinement(factor(y_true, levels = c(0L, 1L, 2L)), probs, task = "multiclass", num_class = 3L)
+  expect_true(is.finite(ts_num))
+  expect_equal(ts_num, ts_fac, tolerance = 1e-12)
 
+  # Non-finite guards
+  expect_equal(compute_exp_neg_logloss(c(0, 1), c(0.4, NaN)), 0.0)
+  expect_equal(compute_auc(c(0, 1), c(0.4, Inf)), 0.0)
+  probs_bad <- probs
+  probs_bad[2L, 3L] <- NA_real_
+  expect_equal(compute_exp_neg_multiclass_logloss(y_true, probs_bad, 3L), 0.0)
+  expect_equal(compute_rmse(c(1, 2), c(1, NaN)), Inf)
+  expect_equal(compute_mae(c(1, 2), c(1, Inf)), Inf)
+  expect_equal(compute_rmsle(c(1, 2), c(1, NA_real_)), Inf)
+})
 
+test_that("apply_complexity_penalty shrinks bounded positive regression metrics monotonically toward 0", {
+  genes <- lapply(1:5, function(i) create_gene("log", paste0("x", i)))
+  ind <- create_individual(genes = genes, numeric_cols = paste0("x", 1:5))
 
+  res_r2 <- apply_complexity_penalty(
+    raw_score = 0.8, ind = ind, n_samples = 200L, task = "regression",
+    complexity_penalty = 0.1, complexity_mode = "bic", metric = "r2"
+  )
+  expect_gt(res_r2$penalty, 0.0)
+  expect_lt(res_r2$fitness, 0.8)
+  expect_equal(res_r2$fitness, 0.8 - (1.0 - 0.8) * res_r2$penalty, tolerance = 1e-12)
 
+  res_qwk <- apply_complexity_penalty(
+    raw_score = 0.7, ind = ind, n_samples = 200L, task = "regression",
+    complexity_penalty = 0.1, complexity_mode = "bic", metric = "qwk"
+  )
+  expect_gt(res_qwk$penalty, 0.0)
+  expect_lt(res_qwk$fitness, 0.7)
+  expect_equal(res_qwk$fitness, 0.7 - (1.0 - 0.7) * res_qwk$penalty, tolerance = 1e-12)
+})
 
+test_that("matrix_impute_and_scale handles Inf and -Inf before computing mean and sd", {
+  m <- cbind(
+    a = c(1, 2, Inf, 4, NA_real_),
+    b = c(-Inf, 10, 20, 30, 40)
+  )
+  res <- matrix_impute_and_scale(m)
+  expect_equal(res$mu, c(a = (1 + 2 + 4) / 3, b = (10 + 20 + 30 + 40) / 4), tolerance = 1e-12)
+  expect_true(all(is.finite(res$sigma) & res$sigma > 0))
+  expect_true(all(is.finite(res$X)))
+  expect_equal(unname(res$X[3L, "a"]), 0.0, tolerance = 1e-12)
+  expect_equal(unname(res$X[1L, "b"]), 0.0, tolerance = 1e-12)
+})
 
+test_that(".harmonize_train_test_types preserves train levels when test is factor and aligns factor-vs-factor", {
+  tr <- data.table::data.table(
+    c = c("a", "b", "c"),
+    f = factor(c("x", "y", "z"), levels = c("z", "y", "x"))
+  )
+  te <- data.table::data.table(
+    c = factor(c("a", "d")),
+    f = factor(c("x", "w"), levels = c("w", "x"))
+  )
+  .harmonize_train_test_types(tr, te, c("c", "f"))
+  expect_true(is.factor(tr$c))
+  expect_equal(sort(levels(tr$c)), c("a", "b", "c"))
+  expect_false(anyNA(tr$c))
+  expect_equal(levels(te$c), levels(tr$c))
+  expect_equal(as.character(te$c), c("a", NA_character_))
+
+  expect_equal(levels(te$f), c("z", "y", "x"))
+  expect_equal(as.character(te$f), c("x", NA_character_))
+})
+
+test_that("gene_to_state_formula strips comp_idx for new multi-component transformers and strip_loo_state clears preds_cache", {
+  mk_gene <- function(tf, cols, params) {
+    g <- create_gene(tf, cols)
+    g$params <- params
+    g
+  }
+  multi_tfs <- c(
+    "supervised_mca", "supervised_famd", "between_group_pca", "supervised_bgpca",
+    "umap", "gap_encode", "minhash_encode", "one_hot_encode"
+  )
+  for (tf in multi_tfs) {
+    g1 <- mk_gene(tf, c("a", "b"), list(comp_idx = 1L))
+    g2 <- mk_gene(tf, c("a", "b"), list(comp_idx = 2L))
+    expect_identical(gene_to_state_formula(g1), gene_to_state_formula(g2), info = tf)
+  }
+
+  g_gcd1 <- mk_gene("genie_centroid_dist", c("a", "b"), list(comp_idx = 1L, k = 3L))
+  g_gcd2 <- mk_gene("genie_centroid_dist", c("a", "b"), list(comp_idx = 2L, k = 3L))
+  expect_identical(gene_to_state_formula(g_gcd1), gene_to_state_formula(g_gcd2))
+  expect_true(grepl("t0\\.30", gene_to_state_formula(g_gcd1)))
+
+  g_pca <- create_gene("pca", c("x1", "x2"))
+  g_pca$state <- list(
+    v = diag(2),
+    loo_train = c(1, 2),
+    preds_cache = new.env(hash = TRUE, parent = emptyenv())
+  )
+  ind <- create_individual(genes = list(g_pca), numeric_cols = c("x1", "x2"))
+  stripped <- strip_loo_state(ind)
+  expect_null(stripped$genes[[1]]$state$loo_train)
+  expect_null(stripped$genes[[1]]$state$preds_cache)
+})
+
+test_that("evaluate_pop updates running_best_fitness identically regardless of verbose", {
+  set.seed(11)
+  df <- data.frame(x1 = stats::runif(50, 1, 10), x2 = stats::rnorm(50), target = stats::rnorm(50))
+  ind1 <- create_individual(genes = list(), numeric_cols = c("x1", "x2"))
+  ind2 <- create_individual(genes = list(create_gene("log", "x1")), numeric_cols = c("x1", "x2"))
+  s_ids <- c(rep("train", 35), rep("val", 15))
+
+  res_quiet <- evaluate_pop(
+    pop = list(ind1, ind2), data = df, target_col = "target", task = "regression",
+    cv_folds = 2, evaluation_strategy = "split", split_ids = s_ids,
+    shared_splits = NULL, evaluator = "lightgbm", fold_ids = NULL,
+    shared_folds = NULL, shared_full = NULL,
+    state_cache = new.env(hash = TRUE, parent = emptyenv()),
+    fitness_cache = new.env(hash = TRUE, parent = emptyenv()),
+    threads = 1, verbose = FALSE, running_best_fitness = -Inf
+  )
+
+  testthat::capture_messages({
+    res_loud <- evaluate_pop(
+      pop = list(ind1, ind2), data = df, target_col = "target", task = "regression",
+      cv_folds = 2, evaluation_strategy = "split", split_ids = s_ids,
+      shared_splits = NULL, evaluator = "lightgbm", fold_ids = NULL,
+      shared_folds = NULL, shared_full = NULL,
+      state_cache = new.env(hash = TRUE, parent = emptyenv()),
+      fitness_cache = new.env(hash = TRUE, parent = emptyenv()),
+      threads = 1, verbose = TRUE, running_best_fitness = -Inf
+    )
+  })
+
+  expect_true(is.finite(res_quiet$running_best_fitness))
+  expect_equal(res_quiet$running_best_fitness, res_loud$running_best_fitness, tolerance = 1e-12)
+  best_pop_fit <- max(vapply(res_quiet$pop, function(ind) ind$fitness, double(1)))
+  expect_equal(res_quiet$running_best_fitness, best_pop_fit, tolerance = 1e-12)
+})
+
+test_that("optimized dimreduction transformers handle data.table/data.frame, cat/grp names, and match dense reference", {
+  set.seed(123)
+  N <- 60L
+  dt <- data.table::data.table(
+    cat = sample(c("A", "B", "C", "D"), N, replace = TRUE),
+    grp = sample(c("G1", "G2", "G3"), N, replace = TRUE),
+    num1 = stats::rnorm(N),
+    num2 = stats::rnorm(N),
+    y = sample(0:2, N, replace = TRUE)
+  )
+  df <- as.data.frame(dt)
+  dt_new <- data.table::copy(dt[1:8, ])
+  dt_new$cat[2] <- "UNSEEN"
+  dt_new$grp[3] <- NA_character_
+  df_new <- as.data.frame(dt_new)
+
+  # Helper dense OHE reference for MCA/FAMD comparison
+  dense_ohe <- function(d, cols, lvls_list) {
+    do.call(cbind, lapply(cols, function(col) {
+      x <- as.character(d[[col]])
+      lv <- lvls_list[[col]]
+      m <- matrix(0, nrow = nrow(d), ncol = length(lv))
+      ok <- which(!is.na(x) & x %in% lv)
+      if (length(ok) > 0L) {
+        m[cbind(ok, match(x[ok], lv))] <- 1
+      }
+      m
+    }))
+  }
+
+  mk_gene <- function(tf, cols, params = list(comp_idx = 1L)) {
+    g <- create_gene(tf, cols)
+    g$params <- params
+    g
+  }
+
+  # 1. MCA
+  g_mca <- mk_gene("mca", c("cat", "grp"))
+  st_mca_dt <- evo_transformers$mca$fit_func(dt, g_mca)
+  st_mca_df <- evo_transformers$mca$fit_func(df, g_mca)
+  expect_true(st_mca_dt$valid && st_mca_df$valid)
+  p_mca_dt <- evo_transformers$mca$apply_func(dt_new, g_mca, st_mca_dt)
+  p_mca_df <- evo_transformers$mca$apply_func(df_new, g_mca, st_mca_df)
+  expect_equal(p_mca_dt, p_mca_df, tolerance = 1e-12)
+  expect_true(all(is.finite(p_mca_dt)))
+
+  Z_tr <- dense_ohe(dt, c("cat", "grp"), st_mca_dt$training_levels)
+  C_tr <- colSums(Z_tr)
+  A_tr <- sweep(sweep(Z_tr, 2L, C_tr / N, "-"), 2L, sqrt(C_tr), "/")
+  v_ref <- svd(A_tr, nu = 0, nv = ncol(st_mca_dt$v))$v
+  Z_te <- dense_ohe(dt_new, c("cat", "grp"), st_mca_dt$training_levels)
+  A_te <- sweep(sweep(Z_te, 2L, C_tr / N, "-"), 2L, sqrt(C_tr), "/")
+  ref_mca <- as.vector((1 / sqrt(2)) * (A_te %*% v_ref)[, 1L])
+  expect_equal(abs(p_mca_dt), abs(ref_mca), tolerance = 1e-10)
+
+  # 2. FAMD
+  g_famd <- mk_gene("famd", c("num1", "num2", "cat", "grp"))
+  st_famd_dt <- evo_transformers$famd$fit_func(dt, g_famd)
+  st_famd_df <- evo_transformers$famd$fit_func(df, g_famd)
+  expect_true(st_famd_dt$valid && st_famd_df$valid)
+  p_famd_dt <- evo_transformers$famd$apply_func(dt_new, g_famd, st_famd_dt)
+  p_famd_df <- evo_transformers$famd$apply_func(df_new, g_famd, st_famd_df)
+  expect_equal(p_famd_dt, p_famd_df, tolerance = 1e-12)
+  expect_true(all(is.finite(p_famd_dt)))
+
+  Z_num_tr <- matrix_impute_and_scale(dt[, .(num1, num2)])$X
+  p_tr <- C_tr / N
+  Z_cat_tr <- sweep(sweep(Z_tr, 2L, p_tr, "-"), 2L, sqrt(p_tr), "/")
+  v_famd_ref <- svd(cbind(Z_num_tr, Z_cat_tr), nu = 0, nv = ncol(st_famd_dt$v))$v
+  Z_num_te <- matrix_impute_and_scale(dt_new[, .(num1, num2)], stats = st_famd_dt)$X
+  Z_cat_te <- sweep(sweep(Z_te, 2L, p_tr, "-"), 2L, sqrt(p_tr), "/")
+  ref_famd <- as.vector((cbind(Z_num_te, Z_cat_te) %*% v_famd_ref)[, 1L])
+  expect_equal(abs(p_famd_dt), abs(ref_famd), tolerance = 1e-10)
+
+  # 3. between_group_pca (with columns literally named "cat" and "grp")
+  g_bg <- mk_gene("between_group_pca", c("cat", "num1", "num2"))
+  st_bg_dt <- evo_transformers$between_group_pca$fit_func(dt, g_bg)
+  st_bg_df <- evo_transformers$between_group_pca$fit_func(df, g_bg)
+  expect_true(st_bg_dt$valid && st_bg_df$valid)
+  p_bg_dt <- evo_transformers$between_group_pca$apply_func(dt_new, g_bg, st_bg_dt)
+  p_bg_df <- evo_transformers$between_group_pca$apply_func(df_new, g_bg, st_bg_df)
+  expect_equal(p_bg_dt, p_bg_df, tolerance = 1e-12)
+
+  dt_m_ref <- data.table::data.table(k = dt$cat, Z_num_tr)
+  gm_ref <- dt_m_ref[, lapply(.SD, mean), by = k][dt_m_ref[, .(k)], on = "k"]
+  v_bg_ref <- svd(as.matrix(gm_ref[, -1]), nu = 0, nv = ncol(st_bg_dt$v))$v
+  ref_bg <- as.vector((Z_num_te %*% v_bg_ref)[, 1L])
+  expect_equal(abs(p_bg_dt), abs(ref_bg), tolerance = 1e-10)
+
+  # 4. supervised_bgpca, supervised_mca, supervised_famd (column named "grp" present!)
+  g_sbg <- mk_gene("supervised_bgpca", c("num1", "num2"))
+  st_sbg_dt <- evo_transformers$supervised_bgpca$fit_func(dt, g_sbg, target_col = "y")
+  st_sbg_df <- evo_transformers$supervised_bgpca$fit_func(df, g_sbg, target_col = "y")
+  expect_equal(
+    evo_transformers$supervised_bgpca$apply_func(dt_new, g_sbg, st_sbg_dt),
+    evo_transformers$supervised_bgpca$apply_func(df_new, g_sbg, st_sbg_df),
+    tolerance = 1e-12
+  )
+
+  g_smca <- mk_gene("supervised_mca", c("cat", "grp"))
+  st_smca_dt <- evo_transformers$supervised_mca$fit_func(dt, g_smca, target_col = "y")
+  st_smca_df <- evo_transformers$supervised_mca$fit_func(df, g_smca, target_col = "y")
+  expect_equal(
+    evo_transformers$supervised_mca$apply_func(dt_new, g_smca, st_smca_dt),
+    evo_transformers$supervised_mca$apply_func(df_new, g_smca, st_smca_df),
+    tolerance = 1e-12
+  )
+
+  g_sfamd <- mk_gene("supervised_famd", c("num1", "num2", "cat", "grp"))
+  st_sfamd_dt <- evo_transformers$supervised_famd$fit_func(dt, g_sfamd, target_col = "y")
+  st_sfamd_df <- evo_transformers$supervised_famd$fit_func(df, g_sfamd, target_col = "y")
+  expect_equal(
+    evo_transformers$supervised_famd$apply_func(dt_new, g_sfamd, st_sfamd_dt),
+    evo_transformers$supervised_famd$apply_func(df_new, g_sfamd, st_sfamd_df),
+    tolerance = 1e-12
+  )
+
+  # 5. rank_transform bounded knots and monotone output
+  dt_big <- data.table::data.table(x = stats::rnorm(6000L))
+  g_rnk <- create_gene("rank_transform", "x")
+  st_rnk <- evo_transformers$rank_transform$fit_func(dt_big, g_rnk)
+  expect_lte(length(st_rnk$knots), 4096L)
+  out_rnk <- evo_transformers$rank_transform$apply_func(
+    data.table::data.table(x = c(-100, 0, 100, NA_real_)), g_rnk, st_rnk
+  )
+  expect_true(all(is.finite(out_rnk)))
+  expect_true(out_rnk[1] <= out_rnk[2] && out_rnk[2] <= out_rnk[3])
+
+  # 6. row_sd wired to rcpp_fused_row_sd
+  dt_sd <- data.table::data.table(a = c(1, 2, NA_real_), b = c(3, 4, 5), c = c(5, 6, 7))
+  g_sd <- create_gene("row_sd", c("a", "b", "c"))
+  out_sd <- evo_transformers$row_sd$apply_func(dt_sd, g_sd)
+  expect_equal(out_sd, c(stats::sd(c(1, 3, 5)), stats::sd(c(2, 4, 6)), stats::sd(c(0, 5, 7))), tolerance = 1e-12)
+})
+
+test_that("Stage 4 Gen-0 retains and reuses fold_models when bag_folds = TRUE", {
+  set.seed(42)
+  n <- 60L
+  dat <- data.table::data.table(
+    x1 = stats::rnorm(n),
+    x2 = stats::rnorm(n),
+    x3 = stats::rnorm(n)
+  )
+  dat[, y := 2 * x1 - x2 + stats::rnorm(n, sd = 0.2)]
+  tr_dt <- dat[1:45, ]
+  te_dt <- dat[46:60, .(x1, x2, x3)]
+
+  res <- evolve_features(
+    data = tr_dt, target_col = "y", task = "regression",
+    evaluator = "lightgbm", generations = 1L, pop_size = 1L,
+    evaluation_strategy = "cv", cv_folds = 3L, bag_folds = TRUE,
+    train_final_model = TRUE, nrounds = 15L, early_stopping = 5L,
+    verbose = FALSE, seed = 42L
+  )
+
+  expect_equal(length(res$fold_models), 3L)
+  p_bag <- predict_model(res, te_dt, bag_folds = TRUE)
+  p_single <- predict_model(res, te_dt, bag_folds = FALSE)
+  expect_length(p_bag, 15L)
+  expect_length(p_single, 15L)
+  expect_true(all(is.finite(p_bag)) && all(is.finite(p_single)))
+})
 

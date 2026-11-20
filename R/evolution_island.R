@@ -89,6 +89,8 @@ resolve_island_migration_transactions <- function(state, migration = NULL,
   island_gens_without_improvement <- state$island_gens_without_improvement
   if (is.null(effective_island_fits)) {
     effective_island_fits <- state$island_best_fitness
+  } else {
+    state$island_best_fitness <- effective_island_fits
   }
 
   if (!is.null(migration) && inherits(migration, "evo_migration_config")) {

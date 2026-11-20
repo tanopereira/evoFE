@@ -225,8 +225,15 @@
     stats::setNames(raw_w / total, candidate_names)
   }
 
-  blend_with <- function(w) {
-    .blend_ensemble_preds(val_preds_list, w, stack_space = resolved_space)
+  blend_with <- function(w, rows = NULL) {
+    preds_sub <- if (is.null(rows)) {
+      val_preds_list
+    } else {
+      lapply(val_preds_list, function(p) {
+        if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows]
+      })
+    }
+    .blend_ensemble_preds(preds_sub, w, stack_space = resolved_space)
   }
 
   fallback_weights <- function(rows = seq_len(n_obs)) {
@@ -347,8 +354,7 @@
     })
 
     is_mat <- is.matrix(val_preds_list[[1]])
-    blended <- blend_with(w_f)
-    preds_te <- if (is_mat) blended[te, , drop = FALSE] else blended[te]
+    preds_te <- blend_with(w_f, te)
     fold_fitnesses[fi] <- eval_fitness(y_true[te], preds_te)
 
     if (is.null(pooled_preds)) {
@@ -410,19 +416,20 @@
   dt_base <- shallow_copy_dt(data.table::as.data.table(data))
   out_dt <- shallow_copy_dt(dt_base)
   all_features <- character(0)
+  res_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   for (name in names(active_recipes)) {
     ind_i <- active_recipes[[name]]
-    dt_i <- shallow_copy_dt(dt_base)
+    dt_i <- shallow_copy_dt(out_dt)
     res_i <- apply_individual(
       ind_i, dt_i, val_data = NULL, target_col = NULL,
-      allow_prune = TRUE, state_cache = NULL, full_data = NULL
+      allow_prune = TRUE, state_cache = res_state_cache, full_data = NULL
     )
     sub_dt <- res_i$train
     new_cols <- setdiff(names(sub_dt), names(out_dt))
     if (length(new_cols) > 0L) {
       for (col in new_cols) {
-        out_dt[[col]] <- sub_dt[[col]]
+        data.table::set(out_dt, j = col, value = sub_dt[[col]])
       }
     }
     feats_i <- extract_individual_features(res_i$ind, target_col = target_col, unique = TRUE)

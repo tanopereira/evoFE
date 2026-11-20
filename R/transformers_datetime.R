@@ -49,8 +49,10 @@ evo_transformers$date_diff <- create_transformer(
   output_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
     input_cols <- gene$input_cols
-    a <- as.POSIXct(.to_posixlt(data[[input_cols[1]]]))
-    b <- as.POSIXct(.to_posixlt(data[[input_cols[2]]]))
+    raw_a <- data[[input_cols[1]]]
+    raw_b <- data[[input_cols[2]]]
+    a <- if (inherits(raw_a, c("POSIXct", "Date"))) raw_a else as.POSIXct(.to_posixlt(raw_a))
+    b <- if (inherits(raw_b, c("POSIXct", "Date"))) raw_b else as.POSIXct(.to_posixlt(raw_b))
     res <- as.numeric(difftime(a, b, units = "days"))
     res[!is.finite(res)] <- 0
     res

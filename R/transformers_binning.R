@@ -101,21 +101,26 @@ evo_transformers$rank_transform <- create_transformer(
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
     x <- data[[gene$input_cols[1]]]
-    x_clean <- x[!is.na(x) & is.finite(x)]
-    if (length(x_clean) == 0) return(list(ecdf_fn = NULL))
-    list(ecdf_fn = stats::ecdf(x_clean))
+    knots <- .extract_sorted_knots(as.numeric(x), max_knots = 4096L)
+    if (length(knots) == 0L) return(list(knots = numeric(0)))
+    list(knots = knots)
   },
   apply_func = function(data, gene, state = NULL) {
-    x <- data[[gene$input_cols[1]]]
-    if (is.null(state) || is.null(state$ecdf_fn)) {
-      # Fallback: within-batch rank scaled to [0, 1]
-      r <- rank(x, ties.method = "average", na.last = "keep")
-      r[is.na(r)] <- 0.5 * length(x)
-      return(r / length(x))
+    x <- as.numeric(data[[gene$input_cols[1]]])
+    if (!is.null(state) && !is.null(state$knots) && length(state$knots) > 0L) {
+      return(.eval_midrank_knots(x, state$knots))
     }
-    res <- state$ecdf_fn(x)
-    res[is.na(res)] <- 0.5
-    res
+    if (!is.null(state) && !is.null(state$ecdf_fn)) {
+      res <- state$ecdf_fn(x)
+      res[!is.finite(res)] <- 0.5
+      return(res)
+    }
+    # Fallback: within-batch rank scaled to [0, 1]
+    n <- length(x)
+    if (n == 0L) return(numeric(0))
+    r <- rank(x, ties.method = "average", na.last = "keep")
+    r[is.na(r)] <- 0.5 * n
+    r / n
   },
   name_generator = function(gene) .gene_col_name(gene, "rnk")
 )

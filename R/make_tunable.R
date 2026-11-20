@@ -206,9 +206,48 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
                                           cat_schema = attr(x_train, "cat_schema", exact = TRUE))
     }
     
+    keep_models <- isTRUE(extra_args$retain_fold_models)
+    strip_shadowed_aliases <- function(params, proposal) {
+      p_nms <- names(proposal)
+      if ("eta" %in% p_nms) params$learning_rate <- NULL
+      if ("learning_rate" %in% p_nms) params$eta <- NULL
+      if ("s" %in% p_nms) params$lm_s <- NULL
+      if ("lm_s" %in% p_nms) params[["s"]] <- NULL
+      if ("realmlp_lr" %in% p_nms) params$lr <- NULL
+      if ("lr" %in% p_nms) {
+        params$realmlp_lr <- NULL
+        params$tabm_lr <- NULL
+      }
+      if ("realmlp_epochs" %in% p_nms || "tabm_epochs" %in% p_nms) params$epochs <- NULL
+      if ("epochs" %in% p_nms) {
+        params$realmlp_epochs <- NULL
+        params$tabm_epochs <- NULL
+      }
+      if ("d_block" %in% p_nms) {
+        params$tabm_hidden_dim <- NULL
+        params$hidden_dim <- NULL
+      }
+      if ("k_ensemble" %in% p_nms) params$tabm_k <- NULL
+      if ("weight_decay" %in% p_nms) params$tabm_weight_decay <- NULL
+      if ("dropout" %in% p_nms) params$tabm_dropout <- NULL
+      if ("n_blocks" %in% p_nms) params$tabm_n_blocks <- NULL
+      params$retain_fold_models <- NULL
+      params
+    }
+    cleanup_fold_list <- function(fl) {
+      if (!is.null(fl) && !is.null(base_evaluator$cleanup_func)) {
+        for (fr in fl) {
+          if (!is.null(fr$model)) {
+            tryCatch(base_evaluator$cleanup_func(fr$model), error = function(e) NULL)
+          }
+        }
+      }
+    }
+
     # Cache winning trial outputs so use_fold_data and use_split modes never retrain post-MBO
     best_trial_cache <- new.env(parent = emptyenv())
     best_trial_cache$score <- -Inf
+    best_trial_cache$worst_score <- Inf
     best_trial_cache$params <- NULL
     best_trial_cache$res <- NULL
     best_trial_cache$fold_res <- NULL
@@ -224,11 +263,24 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       }
     }
 
+    sanitize_trial_score <- function(val) {
+      if (is.numeric(val) && length(val) == 1L && is.finite(val)) {
+        if (val < best_trial_cache$worst_score) best_trial_cache$worst_score <- val
+        return(as.numeric(val))
+      }
+      if (is.finite(best_trial_cache$worst_score)) {
+        best_trial_cache$worst_score - max(1.0, 0.1 * abs(best_trial_cache$worst_score))
+      } else {
+        -1e6
+      }
+    }
+
     # Define optimization objective function
     fn <- function(x) {
       # Extract parameters from the MBO proposal and merge with fixed_params and extra args
       trial_params <- utils::modifyList(list(...), fixed_params)
       trial_params <- utils::modifyList(trial_params, x)
+      trial_params <- strip_shadowed_aliases(trial_params, x)
       trial_params$fold_data <- NULL
       if (is.null(trial_params$compute_importances)) {
         trial_params$compute_importances <- FALSE
@@ -236,19 +288,27 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       
       if (use_fold_data) {
         # Global cross-validation mode across pre-computed folds
-        scores <- numeric(mbo_folds)
+        scores <- rep(NA_real_, mbo_folds)
         trial_fold_res <- vector("list", mbo_folds)
         trial_lambdas <- numeric(0)
+        trial_failed <- FALSE
         for (i in seq_len(mbo_folds)) {
           fd <- fold_data[[i]]
           fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
-          res <- do.call(base_evaluator$train_func, .merge_call_args(
-            list(x_train = fd$x_train, y_train = fd$y_train,
-                 x_val = fd$x_val, y_val = fd$y_val,
-                 task = task, threads = threads, num_class = num_class,
-                 metric = metric, verbose = FALSE),
-            fold_params
-          ))
+          res <- tryCatch(
+            do.call(base_evaluator$train_func, .merge_call_args(
+              list(x_train = fd$x_train, y_train = fd$y_train,
+                   x_val = fd$x_val, y_val = fd$y_val,
+                   task = task, threads = threads, num_class = num_class,
+                   metric = metric, verbose = FALSE),
+              fold_params
+            )),
+            error = function(e) NULL
+          )
+          if (is.null(res) || is.null(res$predictions)) {
+            trial_failed <- TRUE
+            break
+          }
           scores[i] <- compute_metric(fd$y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
           res$score <- scores[i]
           res$best_iteration <- extract_best_iteration(res)
@@ -257,69 +317,94 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
             res$best_lambda <- lam_val
             trial_lambdas <- c(trial_lambdas, lam_val)
           }
-          if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
-            base_evaluator$cleanup_func(res$model)
+          if (!keep_models) {
+            if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
+              tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
+            }
+            res$model <- NULL
           }
-          res$model <- NULL
           trial_fold_res[[i]] <- res
         }
-        mean_score <- mean(scores)
-        if (is.finite(mean_score) && (is.null(best_trial_cache$fold_res) || mean_score > best_trial_cache$score)) {
+        mean_score <- if (trial_failed) NA_real_ else mean(scores)
+        is_new_best <- !trial_failed && is.finite(mean_score) &&
+          (is.null(best_trial_cache$fold_res) || mean_score > best_trial_cache$score)
+        if (is_new_best) {
+          if (keep_models && !is.null(best_trial_cache$fold_res)) {
+            cleanup_fold_list(best_trial_cache$fold_res)
+          }
           best_trial_cache$score <- mean_score
           best_trial_cache$params <- x
           best_trial_cache$fold_res <- trial_fold_res
           best_trial_cache$best_lambda <- if (length(trial_lambdas) > 0L) stats::median(trial_lambdas) else NULL
+        } else if (keep_models) {
+          cleanup_fold_list(trial_fold_res)
         }
+        out_score <- sanitize_trial_score(mean_score)
         if (verbose) {
           param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
-          message(sprintf("  [MBO Eval] %s -> Global CV Fitness: %.4f", param_str, mean_score))
+          message(sprintf("  [MBO Eval] %s -> Global CV Fitness: %.4f", param_str, out_score))
         }
-        return(mean_score)
+        return(out_score)
       } else if (use_split) {
         # Train on split and compute target validation metric
-        res <- do.call(base_evaluator$train_func, .merge_call_args(
-          list(x_train = x_train, y_train = y_train, x_val = x_val, y_val = y_val, task = task, 
-               threads = threads, num_class = num_class, metric = metric, verbose = FALSE),
-          trial_params
-        ))
-        score <- compute_metric(y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
-        res$score <- score
-        if (is.finite(score) && (is.null(best_trial_cache$res) || score > best_trial_cache$score)) {
+        res <- tryCatch(
+          do.call(base_evaluator$train_func, .merge_call_args(
+            list(x_train = x_train, y_train = y_train, x_val = x_val, y_val = y_val, task = task, 
+                 threads = threads, num_class = num_class, metric = metric, verbose = FALSE),
+            trial_params
+          )),
+          error = function(e) NULL
+        )
+        score <- if (!is.null(res) && !is.null(res$predictions)) {
+          compute_metric(y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
+        } else {
+          NA_real_
+        }
+        if (!is.null(res)) res$score <- score
+        if (!is.null(res) && is.finite(score) && (is.null(best_trial_cache$res) || score > best_trial_cache$score)) {
           if (!is.null(base_evaluator$cleanup_func) && !is.null(best_trial_cache$res$model)) {
-            base_evaluator$cleanup_func(best_trial_cache$res$model)
+            tryCatch(base_evaluator$cleanup_func(best_trial_cache$res$model), error = function(e) NULL)
           }
           best_trial_cache$score <- score
           best_trial_cache$params <- x
           best_trial_cache$res <- res
         } else {
           if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
-            base_evaluator$cleanup_func(res$model)
+            tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
           }
         }
-        
+        out_score <- sanitize_trial_score(score)
         if (verbose) {
           param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
-          message(sprintf("  [MBO Eval] %s -> Val Fitness: %.4f", param_str, score))
+          message(sprintf("  [MBO Eval] %s -> Val Fitness: %.4f", param_str, out_score))
         }
-        return(score)
+        return(out_score)
       } else {
         # Cross-validation mode across pre-sliced folds
-        scores <- numeric(mbo_folds)
+        scores <- rep(NA_real_, mbo_folds)
         trial_best_iters <- integer(0)
         trial_lambdas <- numeric(0)
+        trial_failed <- FALSE
         for (i in seq_len(mbo_folds)) {
           fd <- cv_fold_data[[i]]
           fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
           
-          res <- do.call(base_evaluator$train_func, .merge_call_args(
-            list(x_train = fd$x_train, 
-                 y_train = fd$y_train, 
-                 x_val = fd$x_val, 
-                 y_val = fd$y_val,
-                 task = task, threads = threads, num_class = num_class, 
-                 metric = metric, verbose = FALSE),
-            fold_params
-          ))
+          res <- tryCatch(
+            do.call(base_evaluator$train_func, .merge_call_args(
+              list(x_train = fd$x_train, 
+                   y_train = fd$y_train, 
+                   x_val = fd$x_val, 
+                   y_val = fd$y_val,
+                   task = task, threads = threads, num_class = num_class, 
+                   metric = metric, verbose = FALSE),
+              fold_params
+            )),
+            error = function(e) NULL
+          )
+          if (is.null(res) || is.null(res$predictions)) {
+            trial_failed <- TRUE
+            break
+          }
           iter_val <- extract_best_iteration(res)
           if (!is.null(iter_val)) {
             trial_best_iters <- c(trial_best_iters, iter_val)
@@ -328,22 +413,25 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           if (!is.null(lam_val)) {
             trial_lambdas <- c(trial_lambdas, lam_val)
           }
-          if (!is.null(base_evaluator$cleanup_func)) base_evaluator$cleanup_func(res$model)
+          if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
+            tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
+          }
           scores[i] <- compute_metric(fd$y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
         }
         
-        mean_score <- mean(scores)
-        if (is.finite(mean_score) && mean_score > best_trial_cache$score) {
+        mean_score <- if (trial_failed) NA_real_ else mean(scores)
+        if (!trial_failed && is.finite(mean_score) && mean_score > best_trial_cache$score) {
           best_trial_cache$score <- mean_score
           best_trial_cache$params <- x
           best_trial_cache$best_iteration <- if (length(trial_best_iters) > 0) as.integer(round(mean(trial_best_iters))) else NULL
           best_trial_cache$best_lambda <- if (length(trial_lambdas) > 0L) stats::median(trial_lambdas) else NULL
         }
+        out_score <- sanitize_trial_score(mean_score)
         if (verbose) {
           param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
-          message(sprintf("  [MBO Eval] %s -> CV Fitness: %.4f", param_str, mean_score))
+          message(sprintf("  [MBO Eval] %s -> CV Fitness: %.4f", param_str, out_score))
         }
-        return(mean_score)
+        return(out_score)
       }
     }
     
@@ -390,29 +478,53 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       req_params <- names(tunable_defs)
       if (all(req_params %in% names(best_params))) {
         seed_list <- best_params[req_params]
-        # Map parameters with logscale back to search space coordinates
+        seed_valid <- TRUE
         for (pname in req_params) {
           def <- tunable_defs[[pname]]
-          if (!is.null(def) && def$type == "numeric" && (isTRUE(def$log) || isTRUE(def$logscale))) {
-            val <- as.numeric(seed_list[[pname]])
-            if (is.finite(val) && val > 0) {
-              seed_list[[pname]] <- log(val)
+          if (is.null(def)) next
+          if (def$type %in% c("numeric", "integer")) {
+            val <- suppressWarnings(as.numeric(seed_list[[pname]]))
+            if (!is.finite(val)) {
+              seed_valid <- FALSE
+              break
+            }
+            val <- min(as.numeric(def$upper), max(as.numeric(def$lower), val))
+            if (def$type == "numeric" && (isTRUE(def$log) || isTRUE(def$logscale))) {
+              val <- log(max(1e-12, val))
+              val <- min(log(def$upper), max(log(def$lower), val))
+            } else if (def$type == "integer") {
+              val <- as.integer(round(val))
+            }
+            seed_list[[pname]] <- val
+          } else if (def$type == "discrete") {
+            val_ch <- as.character(seed_list[[pname]])
+            lvls_ch <- as.character(def$values)
+            if (length(val_ch) != 1L || !(val_ch %in% lvls_ch)) {
+              seed_valid <- FALSE
+              break
+            }
+            seed_list[[pname]] <- val_ch
+          }
+        }
+        if (seed_valid) {
+          best_df <- data.table::as.data.table(seed_list)
+          for (col in names(best_df)) {
+            if (is.factor(design[[col]])) {
+              best_df[[col]] <- factor(as.character(best_df[[col]]), levels = levels(design[[col]]))
+            } else if (is.integer(design[[col]])) {
+              best_df[[col]] <- as.integer(best_df[[col]])
+            } else if (is.numeric(design[[col]])) {
+              best_df[[col]] <- as.numeric(best_df[[col]])
             }
           }
-        }
-        best_df <- data.table::as.data.table(seed_list)
-        for (col in names(best_df)) {
-          if (is.factor(design[[col]])) {
-            best_df[[col]] <- factor(as.character(best_df[[col]]), levels = levels(design[[col]]))
-          } else if (is.integer(design[[col]])) {
-            best_df[[col]] <- as.integer(best_df[[col]])
-          } else if (is.numeric(design[[col]])) {
-            best_df[[col]] <- as.numeric(best_df[[col]])
+          if (nrow(design) > 1L) {
+            design <- rbind(best_df, design[seq_len(nrow(design) - 1L), , drop = FALSE])
+          } else {
+            design <- best_df
           }
-        }
-        design <- rbind(best_df, design)
-        if (verbose) {
-          message("[MBO] Seeding initial design with best parameters from previous tuning.")
+          if (verbose) {
+            message("[MBO] Seeding initial design with best parameters from previous tuning.")
+          }
         }
       }
     }
@@ -480,6 +592,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       }
       final_params <- utils::modifyList(list(...), fixed_params)
       final_params <- utils::modifyList(final_params, best_hyperparams)
+      final_params <- strip_shadowed_aliases(final_params, best_hyperparams)
       final_params$fold_data <- NULL
       if (is.null(final_params$compute_importances)) {
         final_params$compute_importances <- FALSE
@@ -514,6 +627,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
 
     final_params <- utils::modifyList(list(...), fixed_params)
     final_params <- utils::modifyList(final_params, best_hyperparams)
+    final_params <- strip_shadowed_aliases(final_params, best_hyperparams)
     final_params$fold_data <- NULL
     if (!is.null(best_trial_cache$best_lambda) && is.null(final_params$lambda)) {
       final_params$lambda <- best_trial_cache$best_lambda

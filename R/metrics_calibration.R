@@ -1,9 +1,16 @@
 .encode_multiclass_zero_index <- function(y, nc) {
-  y_idx <- as.integer(y)
-  if (length(y_idx) > 0L && min(y_idx, na.rm = TRUE) >= 1L && max(y_idx, na.rm = TRUE) <= nc) {
-    y_idx <- y_idx - 1L
+  if (length(y) == 0L) return(integer(0L))
+  nc_int <- as.integer(nc)
+  if (is.factor(y)) {
+    y_idx <- as.integer(y) - 1L
+  } else {
+    y_idx <- suppressWarnings(as.integer(y))
+    fin <- !is.na(y_idx)
+    if (any(fin) && min(y_idx[fin]) >= 1L && max(y_idx[fin]) == nc_int) {
+      y_idx <- y_idx - 1L
+    }
   }
-  pmax(0L, pmin(as.integer(y_idx), as.integer(nc - 1L)))
+  pmax(0L, pmin(as.integer(y_idx), nc_int - 1L))
 }
 
 #' Temperature Scaled Refinement Metric

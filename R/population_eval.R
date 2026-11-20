@@ -43,7 +43,7 @@ evaluate_pop <- function(pop, data, target_col, task, cv_folds, evaluation_strat
         pop[[i]] <- apply_complexity_penalty(
           raw_score = cached_ind$raw_fitness,
           ind = pop[[i]],
-          n_samples = if (!is.null(cached_ind$train_size)) cached_ind$train_size else 100L,
+          n_samples = if (!is.null(n_samples)) n_samples else if (!is.null(cached_ind$train_size)) cached_ind$train_size else if (!is.null(data)) nrow(data) else 100L,
           task = task,
           complexity_penalty = if (is.numeric(complexity_penalty)) complexity_penalty else 1.0,
           complexity_mode = if (is.character(complexity_penalty) && complexity_penalty %in% c("bic_dynamic", "pac_bayes_dynamic")) complexity_penalty else complexity_mode,
@@ -86,19 +86,17 @@ evaluate_pop <- function(pop, data, target_col, task, cv_folds, evaluation_strat
         cached <- TRUE
       }
       assign(cache_key, pop[[i]], envir = fitness_cache)
-      fitness_cache[[rec_key]] <- pop[[i]]
       if (!identical(post_key, rec_key)) {
         post_cache_key <- digest::digest(paste0(evaluator, "::", post_key), algo = "md5", serialize = FALSE)
         if (!exists(post_cache_key, envir = fitness_cache, inherits = FALSE)) {
           assign(post_cache_key, pop[[i]], envir = fitness_cache)
-          fitness_cache[[post_key]] <- pop[[i]]
         }
       }
     }
 
+    improved <- !is.na(pop[[i]]$fitness) && is.finite(pop[[i]]$fitness) &&
+                (is.na(running_best_fitness) || pop[[i]]$fitness > running_best_fitness)
     if (verbose) {
-      improved <- !is.na(pop[[i]]$fitness) && is.finite(pop[[i]]$fitness) &&
-                  (is.na(running_best_fitness) || pop[[i]]$fitness > running_best_fitness)
       green_start <- if (supports_color()) "\033[32m" else ""
       red_start <- if (supports_color()) "\033[31m" else ""
       color_reset <- if (supports_color()) "\033[0m" else ""
@@ -126,10 +124,9 @@ evaluate_pop <- function(pop, data, target_col, task, cv_folds, evaluation_strat
         )
       }
       message(paste0(msg_color, msg, color_reset))
-
-      if (improved) {
-        running_best_fitness <- pop[[i]]$fitness
-      }
+    }
+    if (improved) {
+      running_best_fitness <- pop[[i]]$fitness
     }
   }
   list(pop = pop, running_best_fitness = running_best_fitness)
@@ -163,13 +160,14 @@ is_invalid_individual <- function(c_ind, pop_list, cache, best_fit, evaluator = 
   # Use a meaningful epsilon so borderline recipes aren't permanently banned.
   rec_key <- individual_to_cache_key(c_ind)
   cand_eval <- if (!is.null(evaluator)) evaluator else if (!is.null(c_ind$evaluator)) c_ind$evaluator else ""
-  cache_key <- digest::digest(paste0(cand_eval, "::", rec_key), algo = "md5", serialize = FALSE)
-  cached_ind <- if (exists(cache_key, envir = cache, inherits = FALSE)) {
-    get(cache_key, envir = cache)
+  cached_ind <- NULL
+  if (nzchar(cand_eval)) {
+    cache_key <- digest::digest(paste0(cand_eval, "::", rec_key), algo = "md5", serialize = FALSE)
+    if (exists(cache_key, envir = cache, inherits = FALSE)) {
+      cached_ind <- get(cache_key, envir = cache)
+    }
   } else if (exists(rec_key, envir = cache, inherits = FALSE)) {
-    get(rec_key, envir = cache)
-  } else {
-    NULL
+    cached_ind <- get(rec_key, envir = cache)
   }
   if (!is.null(cached_ind)) {
     known_fit <- cached_ind$fitness

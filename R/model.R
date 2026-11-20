@@ -31,7 +31,12 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
   dots$nrounds <- NULL
   dots$threads <- NULL
 
-  x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+  if (!is.null(x_train)) {
+    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    if (isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
+      dots$.pre_sanitized <- TRUE
+    }
+  }
   x_val   <- .sanitize_feature_matrix(
     x_val,
     threads = threads,
@@ -65,6 +70,7 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
                                  evaluator = "lightgbm", best_params = NULL,
                                  extra_args = list(), threads = default_threads(),
                                  seed = NULL, state_cache = NULL, shared_full = NULL,
+                                 shared_folds = NULL,
                                  target_transform = getOption("evoFE.target_transform", "none"),
                                  verbose = FALSE) {
   if (is.null(fold_ids) || length(fold_ids) != nrow(data_dt)) return(NULL)
@@ -88,11 +94,16 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
     va_idx <- which(fold_ids == f)
     if (length(tr_idx) == 0L || length(va_idx) == 0L) next
 
-    tr_dt <- shallow_copy_dt(data.table::as.data.table(data_dt[tr_idx, ]))
-    va_dt <- shallow_copy_dt(data.table::as.data.table(data_dt[va_idx, ]))
-    data.table::setattr(tr_dt, ".row_id", tr_idx)
-    .attach_oof_folds(tr_dt, fold_ids[tr_idx])
-    data.table::setattr(va_dt, ".row_id", va_idx)
+    if (!is.null(shared_folds) && f <= length(shared_folds) && !is.null(shared_folds[[f]])) {
+      tr_dt <- shallow_copy_dt(shared_folds[[f]]$train)
+      va_dt <- shallow_copy_dt(shared_folds[[f]]$val)
+    } else {
+      tr_dt <- shallow_copy_dt(data.table::as.data.table(data_dt[tr_idx, ]))
+      va_dt <- shallow_copy_dt(data.table::as.data.table(data_dt[va_idx, ]))
+      data.table::setattr(tr_dt, ".row_id", tr_idx)
+      .attach_oof_folds(tr_dt, fold_ids[tr_idx])
+      data.table::setattr(va_dt, ".row_id", va_idx)
+    }
 
     res_f <- apply_individual(
       clean_ind, tr_dt, va_dt, target_col = target_col,
@@ -168,34 +179,65 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
   dt_base <- shallow_copy_dt(data.table::as.data.table(dt_input))
   avg_preds <- NULL
   n_valid <- 0L
+  x_san_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   for (fm in fold_models) {
     if (is.null(fm) || is.null(fm$model) || is.null(fm$ind)) next
     eval_entry <- get_evaluator(fm$evaluator)
-    dt_f <- shallow_copy_dt(dt_base)
-    res_f <- apply_individual(
-      fm$ind, dt_f, val_data = NULL, target_col = NULL,
-      allow_prune = TRUE, state_cache = NULL, full_data = NULL
-    )
-    feats <- extract_individual_features(res_f$ind, target_col = target_col, unique = TRUE)
     fm_cat_schema <- if (!is.null(fm$cat_schema)) fm$cat_schema else if (is.list(fm$model)) fm$model$cat_schema else NULL
-    missing_feats <- setdiff(feats, names(res_f$train))
-    if (length(missing_feats) > 0L) {
-      cat_names_fm <- if (!is.null(fm_cat_schema) && !is.null(fm_cat_schema$names)) fm_cat_schema$names else character(0)
-      for (mf in missing_feats) {
-        if (mf %in% cat_names_fm) {
-          lvls_mf <- fm_cat_schema$levels[[mf]]
-          res_f$train[, (mf) := factor(rep(NA_character_, nrow(res_f$train)), levels = lvls_mf)]
-        } else {
-          res_f$train[, (mf) := 0.0]
+    no_genes <- length(fm$ind$genes) == 0L
+    if (no_genes) {
+      feats <- extract_individual_features(fm$ind, target_col = target_col, unique = TRUE)
+      cs_hash <- if (is.null(fm_cat_schema)) "0" else digest::digest(fm_cat_schema, algo = "xxhash64")
+      x_key <- digest::digest(list(feats, cs_hash), algo = "xxhash64")
+      if (exists(x_key, envir = x_san_cache, inherits = FALSE)) {
+        x_new <- get(x_key, envir = x_san_cache, inherits = FALSE)
+      } else {
+        dt_f <- shallow_copy_dt(dt_base)
+        missing_feats <- setdiff(feats, names(dt_f))
+        if (length(missing_feats) > 0L) {
+          cat_names_fm <- if (!is.null(fm_cat_schema) && !is.null(fm_cat_schema$names)) fm_cat_schema$names else character(0)
+          for (mf in missing_feats) {
+            if (mf %in% cat_names_fm) {
+              lvls_mf <- fm_cat_schema$levels[[mf]]
+              dt_f[, (mf) := factor(rep(NA_character_, nrow(dt_f)), levels = lvls_mf)]
+            } else {
+              dt_f[, (mf) := 0.0]
+            }
+          }
+        }
+        x_new <- .sanitize_feature_matrix(
+          dt_f[, feats, with = FALSE],
+          threads = threads,
+          cat_schema = fm_cat_schema
+        )
+        assign(x_key, x_new, envir = x_san_cache)
+      }
+    } else {
+      dt_f <- shallow_copy_dt(dt_base)
+      res_f <- apply_individual(
+        fm$ind, dt_f, val_data = NULL, target_col = NULL,
+        allow_prune = TRUE, state_cache = NULL, full_data = NULL
+      )
+      feats <- extract_individual_features(res_f$ind, target_col = target_col, unique = TRUE)
+      missing_feats <- setdiff(feats, names(res_f$train))
+      if (length(missing_feats) > 0L) {
+        cat_names_fm <- if (!is.null(fm_cat_schema) && !is.null(fm_cat_schema$names)) fm_cat_schema$names else character(0)
+        for (mf in missing_feats) {
+          if (mf %in% cat_names_fm) {
+            lvls_mf <- fm_cat_schema$levels[[mf]]
+            res_f$train[, (mf) := factor(rep(NA_character_, nrow(res_f$train)), levels = lvls_mf)]
+          } else {
+            res_f$train[, (mf) := 0.0]
+          }
         }
       }
+      x_new <- .sanitize_feature_matrix(
+        res_f$train[, feats, with = FALSE],
+        threads = threads,
+        cat_schema = fm_cat_schema
+      )
     }
-    x_new <- .sanitize_feature_matrix(
-      res_f$train[, feats, with = FALSE],
-      threads = threads,
-      cat_schema = fm_cat_schema
-    )
     preds_f <- do.call(eval_entry$predict_func, c(
       list(model = fm$model, x_new = x_new, task = task, threads = threads),
       user_args

@@ -2,44 +2,46 @@
 #'
 #' @noRd
 compute_exp_neg_logloss <- function(y_true, y_pred) {
-  y_true <- encode_binary_target(y_true)
-  p <- pmax(pmin(as.numeric(y_pred), 1 - 1e-15), 1e-15)
-  ll <- -mean(y_true * log(p) + (1 - y_true) * log(1 - p), na.rm = TRUE)
+  yt <- encode_binary_target(y_true)
+  yp <- as.numeric(y_pred)
+  valid_y <- !is.na(yt)
+  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(0.0)
+  p <- pmax(pmin(yp[valid_y], 1 - 1e-15), 1e-15)
+  ll <- -mean(yt[valid_y] * log(p) + (1 - yt[valid_y]) * log(1 - p))
   exp(-ll)
 }
 
 #' @noRd
 compute_exp_neg_multiclass_logloss <- function(y_true, y_pred, num_class) {
-  n <- length(y_true)
   if (!is.matrix(y_pred)) {
     y_pred <- matrix(y_pred, ncol = num_class, byrow = FALSE)
   }
-  y_idx <- as.integer(y_true)
-  if (min(y_idx, na.rm = TRUE) >= 1 && max(y_idx, na.rm = TRUE) <= num_class) {
-    idx_col <- y_idx
-  } else {
-    idx_col <- y_idx + 1L
-  }
-  idx_col <- pmax(1L, pmin(as.integer(idx_col), as.integer(num_class)))
-  probs <- y_pred[cbind(seq_len(n), idx_col)]
+  idx_col <- .encode_multiclass_zero_index(y_true, num_class) + 1L
+  valid_y <- !is.na(idx_col)
+  if (!any(valid_y)) return(0.0)
+  rows_v <- which(valid_y)
+  probs <- y_pred[cbind(rows_v, idx_col[rows_v])]
+  if (any(!is.finite(probs))) return(0.0)
   probs <- pmax(pmin(probs, 1 - 1e-15), 1e-15)
-  ll <- -mean(log(probs), na.rm = TRUE)
+  ll <- -mean(log(probs))
   exp(-ll)
 }
 
 #' @noRd
 compute_auc <- function(y_true, y_pred) {
-  y_true <- encode_binary_target(y_true)
-  valid <- !is.na(y_true) & !is.na(y_pred)
-  y_true <- y_true[valid]
-  y_pred <- y_pred[valid]
-  n_pos <- sum(y_true == 1, na.rm = TRUE)
-  n_neg <- sum(y_true == 0, na.rm = TRUE)
+  yt <- encode_binary_target(y_true)
+  yp <- as.numeric(y_pred)
+  valid_y <- !is.na(yt)
+  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(0.0)
+  yt <- yt[valid_y]
+  yp <- yp[valid_y]
+  n_pos <- sum(yt == 1)
+  n_neg <- sum(yt == 0)
   if (n_pos == 0 || n_neg == 0) {
     return(0.5)
   }
-  r <- rank(y_pred)
-  u <- sum(r[y_true == 1]) - (as.numeric(n_pos) * (n_pos + 1)) / 2
+  r <- rank(yp)
+  u <- sum(r[yt == 1]) - (as.numeric(n_pos) * (n_pos + 1)) / 2
   u / (as.numeric(n_pos) * n_neg)
 }
 
@@ -48,15 +50,10 @@ compute_multiclass_auc <- function(y_true, y_pred_matrix, num_class) {
   if (!is.matrix(y_pred_matrix)) {
     y_pred_matrix <- matrix(y_pred_matrix, ncol = num_class, byrow = FALSE)
   }
-  y_idx <- as.integer(y_true)
-  if (min(y_idx, na.rm = TRUE) >= 1 && max(y_idx, na.rm = TRUE) <= num_class) {
-    y_true_0 <- y_idx - 1L
-  } else {
-    y_true_0 <- y_idx
-  }
+  y_true_0 <- .encode_multiclass_zero_index(y_true, num_class)
   aucs <- numeric(num_class)
   for (k in 1:num_class) {
-    y_true_bin <- as.integer(y_true_0 == (k - 1))
+    y_true_bin <- as.integer(y_true_0 == (k - 1L))
     aucs[k] <- compute_auc(y_true_bin, y_pred_matrix[, k])
   }
   mean(aucs, na.rm = TRUE)

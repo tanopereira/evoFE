@@ -2,19 +2,29 @@
 #'
 #' @noRd
 compute_mae <- function(y_true, y_pred) {
-  mean(abs(as.numeric(y_true) - as.numeric(y_pred)), na.rm = TRUE)
+  yt <- as.numeric(y_true)
+  yp <- as.numeric(y_pred)
+  valid_y <- is.finite(yt)
+  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(Inf)
+  mean(abs(yt[valid_y] - yp[valid_y]))
 }
 
 #' @noRd
 compute_rmse <- function(y_true, y_pred) {
-  sqrt(mean((as.numeric(y_true) - as.numeric(y_pred))^2, na.rm = TRUE))
+  yt <- as.numeric(y_true)
+  yp <- as.numeric(y_pred)
+  valid_y <- is.finite(yt)
+  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(Inf)
+  sqrt(mean((yt[valid_y] - yp[valid_y])^2))
 }
 
 #' @noRd
 compute_rmsle <- function(y_true, y_pred) {
-  yt <- pmax(0.0, as.numeric(y_true))
-  yp <- pmax(0.0, as.numeric(y_pred))
-  sqrt(mean((log1p(yt) - log1p(yp))^2, na.rm = TRUE))
+  yt <- as.numeric(y_true)
+  yp <- as.numeric(y_pred)
+  valid_y <- is.finite(yt)
+  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(Inf)
+  sqrt(mean((log1p(pmax(0.0, yt[valid_y])) - log1p(pmax(0.0, yp[valid_y])))^2))
 }
 
 #' @noRd
@@ -108,9 +118,11 @@ compute_qwk_regression <- function(y_true, y_pred) {
   } else if (method == "yeo_johnson") {
     st <- rcpp_fit_yeo_johnson(y_num)
     y_trans <- rcpp_apply_yeo_johnson(y_num, st$lambda, st$mean, st$sd, threads = 1L)
+    fin <- is.finite(y_num)
+    raw_m <- if (any(fin)) mean(y_num[fin]) else 0.0
     list(
       y_trans = y_trans,
-      state = list(method = "yeo_johnson", lambda = st$lambda, mean = st$mean, sd = st$sd)
+      state = list(method = "yeo_johnson", lambda = st$lambda, mean = st$mean, sd = st$sd, raw_mean = raw_m)
     )
   } else if (method == "rank_gauss") {
     knots <- .extract_sorted_knots(y_num, max_knots = 1024L)
@@ -189,7 +201,7 @@ compute_qwk_regression <- function(y_true, y_pred) {
   if (n_tr > 2000L) {
     s_val <- if (!is.null(seed) && is.numeric(seed) && is.finite(seed)) as.integer(seed) else 42L
     idx <- with_seed(s_val, sample.int(n_tr, 2000L))
-    x_sub <- x_train[idx, , drop = FALSE]
+    x_sub <- .slice_feature_matrix(x_train, idx)
     y_sub <- y_train_raw[idx]
   } else {
     x_sub <- x_train
@@ -246,7 +258,8 @@ compute_qwk_regression <- function(y_true, y_pred) {
         1.0 - pmax(1e-12, -lam2 * wn + 1.0)^(1.0 / lam2)
       }
     }
-    out[!is.finite(out)] <- state$mean
+    fallback_m <- if (!is.null(state$raw_mean) && is.finite(state$raw_mean)) state$raw_mean else state$mean
+    out[!is.finite(out)] <- fallback_m
     out
   } else if (state$method == "rank_gauss") {
     if (length(state$knots) < 2L) return(p_num)

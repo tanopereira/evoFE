@@ -32,20 +32,29 @@
 .apply_groupby_lookup <- function(data, gene, state) {
   input_cols <- gene$input_cols
   x <- data[[input_cols[1]]]
-  if (is.null(x) || length(x) == 0 || is.null(state) || is.null(state$mapping)) {
-    def_val <- if (!is.null(state) && !is.null(state$default_val)) state$default_val else 0
-    return(rep(def_val, nrow(data)))
+  n_out <- nrow(data)
+  def_val <- if (!is.null(state) && !is.null(state$default_val)) state$default_val else 0
+  if (is.null(x) || length(x) == 0L || is.null(state) || is.null(state$mapping)) {
+    return(rep(def_val, n_out))
+  }
+  keys <- state$mapping$c
+  vals <- state$mapping$val
+  if (is.factor(x)) {
+    lvl_vals <- vals[match(levels(x), keys)]
+    lvl_vals[is.na(lvl_vals)] <- def_val
+    res <- lvl_vals[as.integer(x)]
+    if (anyNA(res)) {
+      na_idx <- match(".__NA__", keys)
+      na_val <- if (!is.na(na_idx) && is.finite(vals[na_idx])) vals[na_idx] else def_val
+      res[is.na(res)] <- na_val
+    }
+    return(as.numeric(res))
   }
   x_char <- as.character(x)
   x_char[is.na(x_char)] <- ".__NA__"
-  dt <- data.table::data.table(c = x_char)
-  res <- tryCatch(state$mapping[dt, on = "c"]$val, error = function(e) NULL)
-  def_val <- if (!is.null(state) && !is.null(state$default_val)) state$default_val else 0
-  if (is.null(res)) {
-    return(rep(def_val, nrow(data)))
-  }
+  res <- vals[match(x_char, keys)]
   res[is.na(res)] <- def_val
-  res
+  as.numeric(res)
 }
 
 evo_transformers$groupby_mean <- create_transformer(

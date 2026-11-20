@@ -378,16 +378,24 @@ is_verbose <- function() {
           }
 
           train_norms_sq <- rowSums(x_train_mat^2)
-          D_approx <- sweep(-2 * tcrossprod(x_test_mat, x_train_mat), 2, train_norms_sq, "+")
-
-          if (nrow(x_test_mat) == 1L) {
-            res <- which.min(as.vector(D_approx))
+          n_test_m <- nrow(x_test_mat)
+          block_sz <- 1024L
+          if (n_test_m == 1L) {
+            D_row <- as.vector(-2 * tcrossprod(x_test_mat, x_train_mat)) + train_norms_sq
+            res <- which.min(D_row)
             if (length(res) == 0L) NA_integer_ else res
           } else {
-            apply(D_approx, 1, function(x) {
-              res <- which.min(x)
-              if (length(res) == 0L) NA_integer_ else res
-            })
+            out_idx <- integer(n_test_m)
+            for (s in seq.int(1L, n_test_m, by = block_sz)) {
+              e <- min(n_test_m, s + block_sz - 1L)
+              D_blk <- sweep(-2 * tcrossprod(x_test_mat[s:e, , drop = FALSE], x_train_mat), 2, train_norms_sq, "+")
+              bad_r <- rowSums(!is.finite(D_blk)) == ncol(D_blk)
+              if (any(!is.finite(D_blk))) D_blk[!is.finite(D_blk)] <- Inf
+              idx_blk <- max.col(-D_blk, ties.method = "first")
+              if (any(bad_r)) idx_blk[bad_r] <- NA_integer_
+              out_idx[s:e] <- idx_blk
+            }
+            out_idx
           }
         }
       )

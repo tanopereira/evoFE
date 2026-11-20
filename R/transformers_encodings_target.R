@@ -578,7 +578,8 @@ evo_transformers$numeric_target_encode <- create_transformer(
     ex_prior <- bin_smoothed[ex_stats$b_idx + 1L]
     ex_stats[, smoothed := (sum_y + smoothing * ex_prior) / (n + smoothing)]
 
-    mapping <- ex_stats[, .(x_key, smoothed)]
+    ex_keep <- if (nrow(ex_stats) > 5000L) ex_stats[n >= 2L] else ex_stats
+    mapping <- ex_keep[, .(x_key, smoothed)]
     data.table::setkey(mapping, x_key)
 
     folds <- .make_oof_folds(y, data = data)

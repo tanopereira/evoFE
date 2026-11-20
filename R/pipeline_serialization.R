@@ -90,7 +90,12 @@ gene_to_formula <- function(gene, truncate = TRUE) {
 #'   component index is omitted so that all components share one cache key.
 #' @export
 gene_to_state_formula <- function(gene) {
-  if (gene$transformer_name %in% c("pca", "truncated_svd", "mca", "famd", "between_group_pca", "fourier_basis")) {
+  if (gene$transformer_name %in% c(
+    "pca", "truncated_svd", "mca", "famd", "between_group_pca", "fourier_basis",
+    "supervised_bgpca", "supervised_mca", "supervised_famd",
+    "similarity_encode", "minhash_encode", "gap_encode",
+    "one_hot_encode", "target_encode_multiclass"
+  )) {
     sprintf("%s(%s)", gene$transformer_name, paste(gene$input_cols, collapse = ", "))
   } else if (gene$transformer_name == "umap") {
     nn <- if (!is.null(gene$params$n_neighbors)) gene$params$n_neighbors else 15
@@ -98,7 +103,7 @@ gene_to_state_formula <- function(gene) {
     sprintf("umap_nn%d_d%.2f(%s)", nn, ds, paste(gene$input_cols, collapse = ", "))
   } else if (gene$transformer_name == "genie_centroid_dist") {
     k_val <- if (!is.null(gene$params$k)) gene$params$k else 2
-    gini_val <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.5
+    gini_val <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.3
     sprintf("genie_cdist_k%d_t%.2f(%s)", k_val, gini_val, paste(gene$input_cols, collapse = ", "))
   } else if (gene$transformer_name == "lumbermark_centroid_dist") {
     k_val <- if (!is.null(gene$params$k)) gene$params$k else 2
@@ -107,7 +112,7 @@ gene_to_state_formula <- function(gene) {
     nn <- if (!is.null(gene$params$n_neighbors)) gene$params$n_neighbors else 15
     ds <- if (!is.null(gene$params$dens_scale)) gene$params$dens_scale else 0
     k_val <- if (!is.null(gene$params$k)) gene$params$k else 2
-    gini_val <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.5
+    gini_val <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.3
     sprintf("umap_genie_k%d_t%.2f_nn%d_d%.2f(%s)", k_val, gini_val, nn, ds, paste(gene$input_cols, collapse = ", "))
   } else if (gene$transformer_name == "umap_lumbermark") {
     nn <- if (!is.null(gene$params$n_neighbors)) gene$params$n_neighbors else 15

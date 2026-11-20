@@ -284,12 +284,19 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
                       length(recipe_list) == 1L)
 
   expected_oof_rows <- if (!is.null(first_recipe$fold_ids)) length(first_recipe$fold_ids) else nrow(data)
-  y_vals_aligned <- length(unique(lapply(cand_metadata, function(m) m$ind$y_val))) <= 1L
+  y_vals_aligned <- length(unique(lapply(cand_metadata, function(m) {
+    yv_m <- m$ind$y_val
+    if (is.numeric(yv_m)) as.numeric(yv_m) else yv_m
+  }))) <= 1L
+  fold_ids_list <- Filter(Negate(is.null), lapply(recipe_list, function(r) r$fold_ids))
+  folds_aligned <- length(unique(fold_ids_list)) <= 1L
+  skip_harm_equal <- identical(method, "equal") && !isTRUE(train_models)
 
-  needs_harmonization <- !is_metacv_equal && (
+  needs_harmonization <- !is_metacv_equal && !skip_harm_equal && (
     cand_has_na ||
     length(unique(cand_row_counts)) > 1L ||
     !y_vals_aligned ||
+    !folds_aligned ||
     (length(recipe_list) > 1L && any(cand_row_counts != expected_oof_rows)) ||
     (identical(first_recipe$evaluation_strategy, "metacv") && any(cand_row_counts != expected_oof_rows))
   )
@@ -303,7 +310,10 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     first_recipe$alignment_cache <- alignment_cache
   }
 
-  cache_key <- digest::digest(list(dim(data), target_col, names(val_preds_list)), algo = "xxhash64")
+  cand_keys <- vapply(cand_metadata, function(m) {
+    paste0(m$evaluator, "::", individual_to_cache_key(m$ind))
+  }, character(1))
+  cache_key <- digest::digest(list(dim(data), target_col, task, metric, names(val_preds_list), cand_keys, list(...)), algo = "xxhash64")
 
   if (needs_harmonization && exists(cache_key, envir = alignment_cache, inherits = FALSE)) {
     if (verbose) {
@@ -321,13 +331,24 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     if (verbose) {
       message("  Aligning out-of-fold validation predictions across candidate models on the training dataset...")
     }
+    eff_cv_strat <- if (!is.null(first_recipe$cv_strategy)) first_recipe$cv_strategy else "random"
+    eff_grp_col <- first_recipe$group_col
+    eff_time_col <- first_recipe$time_col
     if (!is.null(stored_folds) && length(stored_folds) == nrow(data) && !any(is.na(stored_folds))) {
       common_fold_ids <- stored_folds
       common_folds <- length(unique(stored_folds))
     } else {
       common_folds <- min(5L, max(2L, nrow(data) %/% 4L))
-      common_fold_ids <- stratified_kfold_ids(data[[target_col]], common_folds, task)
+      common_fold_ids <- .build_cv_folds(
+        data, common_folds, strategy = eff_cv_strat,
+        time_col = eff_time_col, group_col = eff_grp_col,
+        target_col = target_col, task = task
+      )
     }
+
+    harm_full <- shallow_copy_dt(data.table::as.data.table(data))
+    harm_folds <- .build_shared_folds(harm_full, common_fold_ids)
+    harm_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
     for (nm in names(val_preds_list)) {
       ind_re <- cand_metadata[[nm]]$ind
@@ -358,14 +379,22 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       }
       if (is.null(cand_threads_eval)) cand_threads_eval <- default_threads()
       resolved_re$extra_args$compute_importances <- FALSE
+      re_tt <- if (!is.null(rec_re$target_transform)) rec_re$target_transform else if (!is.null(first_recipe$target_transform)) first_recipe$target_transform else "none"
+      re_cv_strat <- if (!is.null(rec_re$cv_strategy)) rec_re$cv_strategy else eff_cv_strat
+      re_grp_col <- if (!is.null(rec_re$group_col)) rec_re$group_col else eff_grp_col
+      re_time_col <- if (!is.null(rec_re$time_col)) rec_re$time_col else eff_time_col
 
       ind_re <- do.call(evaluate_fitness, .merge_call_args(
         list(
           ind_re, data = data, target_col = target_col,
           task = task, cv_folds = common_folds,
           evaluation_strategy = "cv", fold_ids = common_fold_ids,
+          shared_folds = harm_folds, shared_full = harm_full,
+          state_cache = harm_state_cache,
           evaluator = resolved_re$evaluator, threads = cand_threads_eval,
-          metric = metric, verbose = FALSE, allow_prune = TRUE
+          metric = metric, verbose = FALSE, allow_prune = TRUE,
+          cv_strategy = re_cv_strat, time_col = re_time_col, group_col = re_grp_col,
+          target_transform = re_tt
         ),
         resolved_re$extra_args
       ))
@@ -505,20 +534,30 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   } else if (method == "equal") {
     weights <- rep(1 / length(val_preds_list), length(val_preds_list))
     names(weights) <- names(val_preds_list)
-    preds_for_blend <- if (isTRUE(rank_average)) {
-      lapply(val_preds_list, rank_transform_predictions)
+    can_score_equal <- !(skip_harm_equal && (
+      cand_has_na ||
+      length(unique(cand_row_counts)) > 1L ||
+      is.null(y_val) ||
+      any(cand_row_counts != length(y_val))
+    ))
+    if (can_score_equal) {
+      preds_for_blend <- if (isTRUE(rank_average)) {
+        lapply(val_preds_list, rank_transform_predictions)
+      } else {
+        val_preds_list
+      }
+      ens_preds <- if (is_metacv_equal && !isTRUE(rank_average) && identical(eff_space, "prob")) {
+        first_recipe$metacv_island_oof_preds
+      } else {
+        .blend_ensemble_preds(preds_for_blend, weights, stack_space = eff_space)
+      }
+      final_fitness <- if (task == "multiclass") {
+        compute_metric(y_val, ens_preds, task, metric, num_class, threads = threads)
+      } else {
+        compute_metric(y_val, ens_preds, task, metric, threads = threads)
+      }
     } else {
-      val_preds_list
-    }
-    ens_preds <- if (is_metacv_equal && !isTRUE(rank_average) && identical(eff_space, "prob")) {
-      first_recipe$metacv_island_oof_preds
-    } else {
-      .blend_ensemble_preds(preds_for_blend, weights, stack_space = eff_space)
-    }
-    final_fitness <- if (task == "multiclass") {
-      compute_metric(y_val, ens_preds, task, metric, num_class, threads = threads)
-    } else {
-      compute_metric(y_val, ens_preds, task, metric, threads = threads)
+      final_fitness <- NA_real_
     }
     selection_res <- list(
       weights = weights,
@@ -596,7 +635,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
 
     if (!isTRUE(train_models)) {
       if (.individual_needs_state_fit(ind_i)) {
-        dt_i <- data.table::copy(dt_full)
+        dt_i <- shallow_copy_dt(dt_full)
         res_full <- apply_individual(ind_i, dt_i, NULL, target_col, state_cache = state_cache,
                                      allow_prune = TRUE, full_data = dt_full, validate_genes = FALSE)
         if (!is.null(res_full$full)) dt_full <- res_full$full
@@ -611,13 +650,16 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     has_user_override <- length(user_args_passed) > 0 ||
       (!is.null(threads) && !is.null(rec_i$threads) && as.integer(threads) != as.integer(rec_i$threads))
 
-    # Check if this candidate matches rec_i$best_individual & rec_i$best_model is available (and no parameter overrides requested)
-    if (!has_user_override && ind_str == best_ind_str && !is.null(rec_i$best_model)) {
+    can_reuse_fold <- isTRUE(bag_folds) && !is.null(rec_i$fold_models) && length(rec_i$fold_models) > 0L
+    # Check if this candidate matches rec_i$best_individual & rec_i$best_model (or fold_models) is available
+    if (!has_user_override && ind_str == best_ind_str && (!is.null(rec_i$best_model) || can_reuse_fold)) {
       if (verbose) {
         message(sprintf("  [%s] Evaluator: %s | Weight: %5.1f%% | Reusing existing global best model (zero retraining).", name, eval_i, weights[[name]] * 100))
       }
       active_recipes[[name]] <- rec_i$best_individual
-      active_models[[name]] <- rec_i$best_model
+      if (!is.null(rec_i$best_model)) {
+        active_models[[name]] <- rec_i$best_model
+      }
       cs_reuse <- if (!is.null(rec_i$cat_schema)) rec_i$cat_schema else ind_i$cat_schema
       if (!is.null(cs_reuse)) {
         active_cat_schemas[[name]] <- cs_reuse
@@ -653,7 +695,20 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
         message(sprintf("  [%s] Evaluator: %s | Weight: %5.1f%% | Lazily training final model on full dataset...", name, eval_i, weights[[name]] * 100))
       }
 
-      dt_i <- data.table::copy(dt_full)
+      cand_info <- cand_metadata[[name]]
+      rec_i <- cand_info$recipe
+      cand_threads <- if (!is.null(threads)) {
+        threads
+      } else if (!is.null(ind_i$threads)) {
+        ind_i$threads
+      } else if (!is.null(rec_i$threads)) {
+        rec_i$threads
+      } else {
+        first_recipe$threads
+      }
+      if (is.null(cand_threads)) cand_threads <- default_threads()
+
+      dt_i <- shallow_copy_dt(dt_full)
       res_full <- apply_individual(ind_i, dt_i, NULL, target_col, state_cache = state_cache,
                                    allow_prune = TRUE, full_data = dt_full, validate_genes = FALSE)
       if (!is.null(res_full$full)) dt_full <- res_full$full
@@ -664,8 +719,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       features <- c(applied_ind$numeric_cols, applied_ind$categorical_cols, applied_ind$datetime_cols, gene_cols)
       features <- setdiff(features, target_col)
 
-      cs_i <- ind_i$cat_schema
-      x_full <- .sanitize_feature_matrix(res_full$train[, features, with = FALSE], cat_schema = cs_i)
+      x_full <- .sanitize_feature_matrix(res_full$train[, features, with = FALSE], threads = cand_threads)
       if (!is.null(attr(x_full, "cat_schema", exact = TRUE))) {
         active_cat_schemas[[name]] <- attr(x_full, "cat_schema", exact = TRUE)
       }
@@ -677,8 +731,6 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       }
 
       # Train model using candidate's specific evaluator and best params
-      cand_info <- cand_metadata[[name]]
-      rec_i <- cand_info$recipe
       tt_mode_i <- if (!is.null(rec_i$target_transform)) rec_i$target_transform else "none"
       use_tt_i <- identical(task, "regression") && !identical(tt_mode_i, "none")
       use_smear_i <- metric_uses_smearing(metric, task)
@@ -716,7 +768,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
           as.integer(ind_i$best_iteration)
         }
         final_args_i <- apply_iteration_target(final_args_i, target_iters, eval_i)
-      } else if (unwrap_evaluator(eval_i) == "realmlp") {
+      } else if (unwrap_evaluator(eval_i) %in% c("realmlp", "tabm")) {
         final_args_i <- apply_iteration_target(final_args_i, NULL, eval_i)
       }
 
@@ -724,16 +776,6 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       final_eval_i <- resolved_eval_i$evaluator
       final_args_i <- resolved_eval_i$extra_args
 
-      cand_threads <- if (!is.null(threads)) {
-        threads
-      } else if (!is.null(ind_i$threads)) {
-        ind_i$threads
-      } else if (!is.null(rec_i$threads)) {
-        rec_i$threads
-      } else {
-        first_recipe$threads
-      }
-      if (is.null(cand_threads)) cand_threads <- default_threads()
       final_args_i$compute_importances <- FALSE
 
       res_m <- do.call(train_model, .merge_call_args(
@@ -747,7 +789,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       ))
       active_models[[name]] <- res_m$model
       if (use_tt_i && !is.null(tt_state_i)) {
-        if (identical(tt_state_i$method, "log1p")) {
+        if (isTRUE(use_smear_i) && identical(tt_state_i$method, "log1p")) {
           oof_y_i <- if (!is.null(ind_i$y_val)) ind_i$y_val else rec_i$best_individual$y_val
           oof_pt_i <- if (!is.null(ind_i$val_preds_trans)) ind_i$val_preds_trans else rec_i$best_individual$val_preds_trans
           if (!is.null(oof_pt_i) && !is.null(oof_y_i) && length(oof_pt_i) == length(oof_y_i)) {

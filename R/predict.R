@@ -62,17 +62,18 @@ predict.evo_ensemble <- function(object, newdata, ...) {
   dt_base <- shallow_copy_dt(data.table::as.data.table(newdata))
   out_dt <- shallow_copy_dt(dt_base)
   all_features <- character(0)
+  ens_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   for (name in names(object$active_recipes)) {
     ind_i <- object$active_recipes[[name]]
-    dt_i <- shallow_copy_dt(dt_base)
+    dt_i <- shallow_copy_dt(out_dt)
     res_i <- apply_individual(ind_i, dt_i, val_data = NULL, target_col = NULL,
-                              allow_prune = TRUE, state_cache = NULL, full_data = NULL)
+                              allow_prune = TRUE, state_cache = ens_state_cache, full_data = NULL)
     sub_dt <- res_i$train
     new_cols <- setdiff(names(sub_dt), names(out_dt))
     if (length(new_cols) > 0) {
       for (col in new_cols) {
-        out_dt[[col]] <- sub_dt[[col]]
+        data.table::set(out_dt, j = col, value = sub_dt[[col]])
       }
     }
     feats_i <- extract_individual_features(res_i$ind, target_col = object$target_col, unique = TRUE)
@@ -165,7 +166,7 @@ predict_model.evo_recipe <- function(object, newdata, bag_folds = NULL, ...) {
   features_dt <- stats::predict(object, newdata)
   
   # Step 2: Convert to clean numeric matrix
-  x_new <- .sanitize_feature_matrix(features_dt, cat_schema = object$cat_schema)
+  x_new <- .sanitize_feature_matrix(features_dt, threads = th, cat_schema = object$cat_schema)
   
   # Step 3: Run prediction
   evaluator_entry <- get_evaluator(object$evaluator)
@@ -195,7 +196,9 @@ predict_model.evo_recipe <- function(object, newdata, bag_folds = NULL, ...) {
 #' @rdname predict_model
 #' @export
 predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
-  if (is.null(object$active_models) || length(object$active_models) == 0) {
+  has_active_models <- !is.null(object$active_models) && length(object$active_models) > 0
+  has_active_folds <- !is.null(object$active_fold_models) && length(object$active_fold_models) > 0
+  if (!has_active_models && !has_active_folds) {
     stop("No active models available in evo_ensemble object.")
   }
 
@@ -267,7 +270,7 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
         }
       }
       feat_dt <- res_i$train[, features, with = FALSE]
-      x_new <- .sanitize_feature_matrix(feat_dt, cat_schema = cs_i)
+      x_new <- .sanitize_feature_matrix(feat_dt, threads = th, cat_schema = cs_i)
 
       preds_i <- do.call(evaluator_entry$predict_func, c(
         list(model = mod_i, x_new = x_new, task = object$task, threads = th),

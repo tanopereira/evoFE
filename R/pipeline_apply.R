@@ -73,7 +73,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
   # If we are fitting and it's stateful
   if (!has_cached_state && !is.null(t_def$fit_func)) {
     if (use_global_fit) {
-      if (!col_exists_full && all(gene$input_cols %in% names(full_data))) {
+      if (all(gene$input_cols %in% names(full_data))) {
         state <- t_def$fit_func(full_data, gene, target_col = NULL)
         gene$state <- state
         target_cache <- if (!is.null(eff_global_cache)) eff_global_cache else state_cache

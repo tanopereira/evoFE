@@ -35,6 +35,7 @@
 #' @param sd_penalty Non-negative numeric multiplier or \code{"none"} (default \code{0}) penalizing cross-validation fold standard error (\code{sd(fold_scores) / sqrt(K)}).
 #' @param global_unsupervised Logical. If TRUE (default), unsupervised stateful transformers (e.g. UMAP, PCA, Lumbermark, Genie) are fit globally on the full input feature matrix X to ensure invariant cluster IDs and manifold coordinates across CV folds with zero target leakage, while supervised transformers remain strictly per-fold. Set to FALSE for strict per-fold unsupervised fitting.
 #' @param fitness_cache Optional environment mapping schema keys to cached evaluated individuals and pruned gene states across generations.
+#' @param retain_fold_models Logical. If TRUE, attaches trained per-fold models to \code{ind$fold_models} in CV mode instead of cleaning them up.
 #' @param ... Additional arguments passed to the underlying evaluator training functions.
 #' @return The input \code{evo_individual} with its \code{fitness} field set to
 #'   the computed score (higher is better), \code{importances} set to a named
@@ -56,7 +57,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
                              target_transform = getOption("evoFE.target_transform", "none"),
                              sd_penalty = getOption("evoFE.sd_penalty", 0),
                              global_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
-                             fitness_cache = NULL, ...) {
+                             fitness_cache = NULL, retain_fold_models = FALSE, ...) {
   if (!is.na(ind$fitness)) {
     return(ind)
   }
@@ -198,10 +199,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     preds_trans <- res_model$predictions
     preds <- preds_trans
     if (use_tt && !is.null(tt_state_split)) {
-      tt_state_split <- .estimate_model_train_smearing(
-        tt_state_split, evaluator, res_model$model, x_train,
-        train_fold_feat[[target_col]], task = task, threads = threads
-      )
+      if (isTRUE(use_smear)) {
+        tt_state_split <- .estimate_model_train_smearing(
+          tt_state_split, evaluator, res_model$model, x_train,
+          train_fold_feat[[target_col]], task = task, threads = threads
+        )
+      }
       preds <- .invert_target_transform(preds_trans, tt_state_split, use_smearing = use_smear)
     }
 
@@ -283,8 +286,10 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     k_folds <- length(unique_folds)
     metrics <- rep(NA_real_, k_folds)
     fold_importances <- list()
-    last_fit_genes <- NULL
+    fold_gene_lists <- list()
     last_cat_schema <- NULL
+    keep_fold_models <- isTRUE(retain_fold_models)
+    retained_models <- if (keep_fold_models) vector("list", k_folds) else NULL
 
     n_total <- nrow(dt)
     if (task == "multiclass") {
@@ -353,7 +358,9 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 
       train_fold_feat <- res$train
       val_fold_feat <- res$val
-      if (!is.null(res$ind)) last_fit_genes <- res$ind$genes
+      if (!is.null(res$ind)) {
+        fold_gene_lists[[length(fold_gene_lists) + 1L]] <- res$ind$genes
+      }
 
       features <- extract_individual_features(res$ind, target_col = target_col)
       dt_sub_tr <- train_fold_feat[, features, with = FALSE]
@@ -400,6 +407,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           NULL
         }
         fold_data[[fi]] <- list(
+          ind_f = if (keep_fold_models) strip_loo_state(res$ind) else NULL,
           x_train = x_train,
           y_train = y_train,
           y_train_raw = train_fold_feat[[target_col]],
@@ -434,10 +442,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           if (length(val_idx) == length(preds_trans)) {
             oof_preds_trans[val_idx] <- preds_trans
           }
-          tt_state_fi <- .estimate_model_train_smearing(
-            tt_state_fi, evaluator, res_model$model, x_train,
-            train_fold_feat[[target_col]], task = task, threads = threads
-          )
+          if (isTRUE(use_smear)) {
+            tt_state_fi <- .estimate_model_train_smearing(
+              tt_state_fi, evaluator, res_model$model, x_train,
+              train_fold_feat[[target_col]], task = task, threads = threads
+            )
+          }
           preds <- .invert_target_transform(preds_trans, tt_state_fi, use_smearing = use_smear)
         }
         if (!is.null(res_model$importances)) {
@@ -478,10 +488,22 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           }
         }
 
-        # Clean up the model if the evaluator provides a cleanup function (e.g. to prevent TF memory leaks)
-        eval_entry <- get_evaluator(evaluator)
-        if (!is.null(eval_entry$cleanup_func) && !is.null(res_model$model)) {
-          eval_entry$cleanup_func(res_model$model)
+        if (keep_fold_models && !is.null(res_model$model)) {
+          retained_models[[fi]] <- list(
+            ind = strip_loo_state(res$ind),
+            model = res_model$model,
+            evaluator = unwrap_evaluator(evaluator),
+            best_iteration = iter_val,
+            cat_schema = fold_cat_schema,
+            target_transform_state = tt_state_fi,
+            use_smearing = use_smear
+          )
+        } else {
+          # Clean up the model if the evaluator provides a cleanup function (e.g. to prevent TF memory leaks)
+          eval_entry <- get_evaluator(evaluator)
+          if (!is.null(eval_entry$cleanup_func) && !is.null(res_model$model)) {
+            eval_entry$cleanup_func(res_model$model)
+          }
         }
       }
     }
@@ -493,7 +515,8 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           x_train = NULL, y_train = NULL, x_val = NULL, y_val = NULL,
           task = task, evaluator = evaluator, threads = threads,
           num_class = num_class, metric = metric, verbose = verbose,
-          best_params = ind$best_params, fold_data = valid_fold_data, ...
+          best_params = ind$best_params, fold_data = valid_fold_data,
+          retain_fold_models = keep_fold_models, ...
         )
 
         if (!is.null(res_model$best_params)) {
@@ -507,14 +530,17 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           res_m <- res_model$fold_res[[i]]
           preds_trans <- res_m$predictions
           preds <- preds_trans
-          if (use_tt && !is.null(fd$tt_state)) {
+          tt_st <- fd$tt_state
+          if (use_tt && !is.null(tt_st)) {
             if (length(fd$val_idx) == length(preds_trans)) {
               oof_preds_trans[fd$val_idx] <- preds_trans
             }
-            tt_st <- .estimate_model_train_smearing(
-              fd$tt_state, evaluator, res_m$model, fd$x_train,
-              fd$y_train_raw, task = task, threads = threads
-            )
+            if (isTRUE(use_smear)) {
+              tt_st <- .estimate_model_train_smearing(
+                tt_st, evaluator, res_m$model, fd$x_train,
+                fd$y_train_raw, task = task, threads = threads
+              )
+            }
             preds <- .invert_target_transform(preds_trans, tt_st, use_smearing = use_smear)
           }
           val_idx <- fd$val_idx
@@ -554,7 +580,17 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
             oof_y[val_idx] <- y_val_encoded
           }
 
-          if (!is.null(eval_entry$cleanup_func) && !is.null(res_m$model)) {
+          if (keep_fold_models && !is.null(res_m$model) && !is.null(fd$ind_f)) {
+            retained_models[[orig_fi]] <- list(
+              ind = fd$ind_f,
+              model = res_m$model,
+              evaluator = unwrap_evaluator(evaluator),
+              best_iteration = iter_val,
+              cat_schema = fd$cat_schema,
+              target_transform_state = tt_st,
+              use_smearing = use_smear
+            )
+          } else if (!is.null(eval_entry$cleanup_func) && !is.null(res_m$model)) {
             eval_entry$cleanup_func(res_m$model)
           }
         }
@@ -566,7 +602,8 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     raw_score <- if (length(finite_metrics) == 0) -Inf else mean(finite_metrics)
     ind$fold_metrics <- metrics
     ind$raw_fold_sd <- if (length(finite_metrics) >= 2L) stats::sd(finite_metrics) else 0.0
-    base_fm <- getOption("evoFE.baseline_fold_metrics", NULL)
+    base_fm_opt <- getOption("evoFE.baseline_fold_metrics", NULL)
+    base_fm <- if (is.list(base_fm_opt)) base_fm_opt[[unwrap_evaluator(evaluator)]] else base_fm_opt
     if (!is.null(base_fm) && length(base_fm) == length(metrics)) {
       diffs <- metrics - base_fm
       fin_diffs <- diffs[is.finite(diffs)]
@@ -587,9 +624,16 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       ind$train_size <- as.integer(round(mean(fold_train_sizes)))
     }
 
-    # Propagate fitted gene states from the last successful fold and compute complexity penalty
-    # on the exact feature set trained before pruning any dead-weight leaf genes
-    if (!is.null(last_fit_genes)) ind$genes <- last_fit_genes
+    # Preserve surviving genes across folds (latest surviving state per output_col)
+    if (length(fold_gene_lists) > 0L) {
+      merged_genes <- list()
+      for (fg in fold_gene_lists) {
+        for (gg in fg) {
+          merged_genes[[gg$output_col]] <- gg
+        }
+      }
+      ind$genes <- unname(merged_genes)
+    }
     if (!is.null(last_cat_schema)) ind$cat_schema <- last_cat_schema
 
     ind <- apply_complexity_penalty(
@@ -624,6 +668,9 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       ind$sd_penalty_val <- 0.0
     }
 
+    if (keep_fold_models) {
+      ind$fold_models <- retained_models[!vapply(retained_models, is.null, logical(1))]
+    }
     ind$holdout_fitness <- NULL
   }
 
@@ -644,16 +691,23 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 #' @keywords internal
 #' @noRd
 .aggregate_fold_importances <- function(fold_importances) {
-  all_feats <- unique(unlist(lapply(fold_importances, names)))
+  valid_folds <- fold_importances[!vapply(fold_importances, is.null, logical(1))]
+  if (length(valid_folds) == 0L) {
+    return(numeric(0))
+  }
+  all_feats <- unique(unlist(lapply(valid_folds, names), use.names = FALSE))
   if (length(all_feats) == 0L) {
     return(numeric(0))
   }
-  vapply(all_feats, function(feat) {
-    vals <- vapply(fold_importances, function(fold) {
-      if (feat %in% names(fold)) fold[[feat]] else 0
-    }, numeric(1))
-    mean(vals)
-  }, numeric(1))
+  k <- length(valid_folds)
+  acc <- stats::setNames(numeric(length(all_feats)), all_feats)
+  for (fold in valid_folds) {
+    nms <- names(fold)
+    if (length(nms) > 0L) {
+      acc[nms] <- acc[nms] + as.numeric(fold)
+    }
+  }
+  acc / k
 }
 
 #' @keywords internal

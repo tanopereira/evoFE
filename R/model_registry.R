@@ -25,8 +25,7 @@ evo_evaluators <- new.env(parent = emptyenv())
   if (length(dim(sh)) == 3) {
     # 3D Array: [N, num_classes, num_feats + 1] (CatBoost/XGBoost Multiclass)
     sh_feats <- sh[, , 1:num_feats, drop = FALSE]
-    sh_sum <- apply(abs(sh_feats), c(1, 3), sum)
-    imp <- colMeans(sh_sum)
+    imp <- colMeans(rowSums(aperm(abs(sh_feats), c(1L, 3L, 2L)), dims = 2L))
   } else if (length(dim(sh)) == 2) {
     if (ncol(sh) == num_feats + 1) {
       # 2D Matrix: [N, num_feats + 1] (Regression/Binary)
@@ -442,7 +441,7 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   "kernel", "max_irls_iter", "irls_tol",
   "mtry_ratio", "num.trees", "splitrule", "min.node.size", "sample.fraction",
   "num.random.splits", "respect.unordered.factors", "save.memory", "replace",
-  "max.depth", "compute_importances"
+  "max.depth", "compute_importances", ".pre_sanitized", "retain_fold_models"
 )
 
 # Combine raw margin predictions with offset and apply link inverse
@@ -584,9 +583,13 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   if (!is.null(extra_params$n_rounds)) nrounds <- as.integer(extra_params$n_rounds)
   if (!is.null(extra_params$nrounds)) nrounds <- as.integer(extra_params$nrounds)
 
-  x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+  if (!isTRUE(extra_params$.pre_sanitized)) {
+    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+  }
   cs <- attr(x_train, "cat_schema", exact = TRUE)
-  x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+  if (!isTRUE(extra_params$.pre_sanitized)) {
+    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+  }
   cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
   cat_cols <- cat_info$cols
 
@@ -907,7 +910,8 @@ register_evaluator(
 
 .xgb_make_dmatrix <- function(data, label = NULL, cat_cols = integer(0L),
                              feature_types = NULL, base_margin = NULL, nthread = 1L) {
-  if (!is.null(cat_cols) && length(cat_cols) > 0L) {
+  if (!is.null(cat_cols) && length(cat_cols) > 0L &&
+      !(isTRUE(attr(data, "sanitized", exact = TRUE)) && !is.null(attr(data, "cat_schema", exact = TRUE)))) {
     for (j in cat_cols) {
       if (j >= 1L && j <= ncol(data)) {
         col_v <- data[, j]
@@ -947,9 +951,13 @@ register_evaluator(
     if (!is.null(extra_params$n_rounds)) nrounds <- as.integer(extra_params$n_rounds)
     if (!is.null(extra_params$nrounds)) nrounds <- as.integer(extra_params$nrounds)
 
-    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
     cat_cols <- cat_info$cols
     ft <- if (length(cat_cols) > 0L) {
@@ -1050,16 +1058,19 @@ register_evaluator(
 
     control_params <- .evaluator_control_params
     extra_params <- extra_params[!names(extra_params) %in% control_params]
+    has_eta <- "eta" %in% names(extra_params) && !is.null(extra_params$eta)
+    has_lr <- "learning_rate" %in% names(extra_params) && !is.null(extra_params$learning_rate)
     for (name in names(extra_params)) {
       params[[name]] <- extra_params[[name]]
     }
+    if (has_lr && !has_eta) {
+      params$eta <- extra_params$learning_rate
+    }
+    params$learning_rate <- NULL
 
-    if (length(cat_cols) > 0L) {
-      # Categoricals require tree_method "hist" or "approx" in xgboost
-      if (is.null(params$tree_method) || identical(params$tree_method, "exact") ||
-          identical(params$tree_method, "auto")) {
-        params$tree_method <- "hist"
-      }
+    if (is.null(params$tree_method) || identical(params$tree_method, "auto") ||
+        (length(cat_cols) > 0L && identical(params$tree_method, "exact"))) {
+      params$tree_method <- "hist"
     }
 
     if (identical(params$booster, "gblinear")) {
@@ -1146,6 +1157,9 @@ register_evaluator(
       } else {
         stats::predict(model, dval)
       }
+      if (identical(task, "multiclass") && !is.matrix(p) && !is.null(num_class) && num_class > 0L) {
+        p <- matrix(p, ncol = as.integer(num_class), byrow = TRUE)
+      }
       if (is.null(dval_metric)) rm(dval)
       p
     } else {
@@ -1159,17 +1173,22 @@ register_evaluator(
           n_tr <- nrow(x_train)
           if (n_tr > 2000L) {
             sub_idx <- with_seed(seed_val, sample.int(n_tr, 2000L))
-            sub_margin <- if (!is.null(offs$train)) {
-              if (is.matrix(offs$train)) offs$train[sub_idx, , drop = FALSE] else offs$train[sub_idx]
-            } else {
-              NULL
-            }
-            dsub <- .xgb_make_dmatrix(
-              data = .slice_feature_matrix(x_train, sub_idx),
-              cat_cols = cat_cols,
-              feature_types = ft,
-              base_margin = sub_margin,
-              nthread = threads
+            dsub <- tryCatch(
+              xgboost::slice(dtrain, sub_idx),
+              error = function(e) {
+                sub_margin <- if (!is.null(offs$train)) {
+                  if (is.matrix(offs$train)) offs$train[sub_idx, , drop = FALSE] else offs$train[sub_idx]
+                } else {
+                  NULL
+                }
+                .xgb_make_dmatrix(
+                  data = .slice_feature_matrix(x_train, sub_idx),
+                  cat_cols = cat_cols,
+                  feature_types = ft,
+                  base_margin = sub_margin,
+                  nthread = threads
+                )
+              }
             )
             sh <- stats::predict(model, dsub, predcontrib = TRUE, iterationrange = best_it_range)
             rm(dsub)
@@ -1288,9 +1307,13 @@ register_evaluator(
     }
     threads <- max(1L, threads_val)
 
-    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
     cat_cols <- cat_info$cols
 
@@ -1577,7 +1600,8 @@ register_evaluator(
       tryCatch(
         {
           n_tr <- nrow(x_train)
-          pool_imp <- if (n_tr > 2000L) {
+          is_sub <- (n_tr > 2000L)
+          pool_imp <- if (is_sub) {
             sub_idx <- with_seed(seed_val, sample.int(n_tr, 2000L))
             sub_base <- if (!is.null(offs$train)) {
               if (is.matrix(offs$train)) offs$train[sub_idx, , drop = FALSE] else offs$train[sub_idx]
@@ -1595,9 +1619,18 @@ register_evaluator(
             dtrain
           }
           sh <- catboost::catboost.get_feature_importance(model, pool = pool_imp, type = "ShapValues", thread_count = threads)
+          if (is_sub) rm(pool_imp)
           .extract_shap_importances(sh, ncol(x_train), colnames(x_train))
         },
-        error = function(e) NULL
+        error = function(e) {
+          tryCatch(
+            {
+              raw_imp <- catboost::catboost.get_feature_importance(model, pool = dtrain, type = "PredictionValuesChange", thread_count = threads)
+              stats::setNames(as.numeric(raw_imp), colnames(x_train))
+            },
+            error = function(e2) NULL
+          )
+        }
       )
     } else {
       NULL
@@ -1661,10 +1694,10 @@ register_evaluator(
   cm_eff <- if (!is.null(cm_arg)) cm_arg else canonical_metric_name("default", task)
 
   loss_mat <- NULL
-  if (!is.function(metric_arg) && identical(task, "regression") && cm_eff %in% c("rmse", "cal_rmse")) {
+  if (!is.function(metric_arg) && identical(task, "regression") && identical(cm_eff, "rmse")) {
     yv <- as.numeric(y_val)
     loss_mat <- (p_all - yv)^2
-  } else if (!is.function(metric_arg) && identical(task, "regression") && cm_eff %in% c("mae", "cal_mae")) {
+  } else if (!is.function(metric_arg) && identical(task, "regression") && identical(cm_eff, "mae")) {
     yv <- as.numeric(y_val)
     loss_mat <- abs(p_all - yv)
   } else if (!is.function(metric_arg) && identical(task, "classification") && identical(cm_eff, "logloss")) {
@@ -1773,9 +1806,13 @@ register_evaluator(
     }
     val_mat <- if (!is.null(x_val)) x_val else NULL
   } else {
-    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
     imp_tr <- .impute_and_col_stats(x_train, compute_sd = compute_imp, threads = threads)
     x_mat <- imp_tr$mat
     col_means <- imp_tr$col_means
@@ -1904,8 +1941,13 @@ register_evaluator(
       } else {
         k <- if (!is.null(eff_nc) && eff_nc > 0L) eff_nc else 2L
         preds <- matrix(0.0, nrow = nrow(val_mat), ncol = k)
-        cls_idx <- suppressWarnings(as.integer(as.character(single_class)))
-        col_idx <- if (!is.na(cls_idx) && cls_idx >= 1L && cls_idx <= k) cls_idx else 1L
+        cls_pos <- if (!is.null(y_levels)) match(as.character(single_class), as.character(y_levels)) else NA_integer_
+        if (!is.na(cls_pos) && cls_pos >= 1L && cls_pos <= k) {
+          col_idx <- cls_pos
+        } else {
+          cls_idx <- suppressWarnings(as.integer(as.character(single_class)))
+          col_idx <- if (!is.na(cls_idx) && cls_idx >= 0L && cls_idx < k) cls_idx + 1L else if (!is.na(cls_idx) && cls_idx == k) k else 1L
+        }
         preds[, col_idx] <- 1.0
       }
     }
@@ -2149,8 +2191,14 @@ register_evaluator(
     } else if (task == "multiclass") {
       k <- if (!is.null(model$num_class)) as.integer(model$num_class) else 2L
       out_mat <- matrix(0.0, nrow = n_new, ncol = k)
-      cls_idx <- suppressWarnings(as.integer(as.character(model$degenerate_class)))
-      col_idx <- if (!is.na(cls_idx) && cls_idx >= 1L && cls_idx <= k) cls_idx else 1L
+      y_lvls_m <- model$offset_levels
+      cls_pos <- if (!is.null(y_lvls_m)) match(as.character(model$degenerate_class), as.character(y_lvls_m)) else NA_integer_
+      if (!is.na(cls_pos) && cls_pos >= 1L && cls_pos <= k) {
+        col_idx <- cls_pos
+      } else {
+        cls_idx <- suppressWarnings(as.integer(as.character(model$degenerate_class)))
+        col_idx <- if (!is.na(cls_idx) && cls_idx >= 0L && cls_idx < k) cls_idx + 1L else if (!is.na(cls_idx) && cls_idx == k) k else 1L
+      }
       out_mat[, col_idx] <- 1.0
       return(out_mat)
     }
@@ -2492,8 +2540,16 @@ register_evaluator(
       0L
     }
 
-    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
-    x_val   <- .sanitize_feature_matrix(x_val, threads = threads)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
+    cs <- attr(x_train, "cat_schema", exact = TRUE)
+    if (is.null(cs) && !is.null(extra_params$cat_schema)) {
+      cs <- extra_params$cat_schema
+    }
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
 
     imp <- .realmlp_impute_matrix(x_train)
     x_train  <- imp$mat
@@ -2584,6 +2640,7 @@ register_evaluator(
 
     wrapped_model <- list(
       model_state = fit_res$model_state,
+      cat_schema = cs,
       col_meds = col_meds,
       levels_target = levels_target,
       best_iteration = best_it,
@@ -2599,7 +2656,18 @@ register_evaluator(
   },
 
   predict_func = function(model, x_new, task, ...) {
-    x_new <- .sanitize_feature_matrix(x_new)
+    extra_args <- list(...)
+    th <- resolve_param_aliases(extra_args)$threads
+    n_threads <- if (!is.null(th)) {
+      as.integer(th)
+    } else if (!is.null(model$threads)) {
+      as.integer(model$threads)
+    } else {
+      default_threads()
+    }
+    if (!isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
+      x_new <- .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
+    }
 
     if (anyNA(x_new)) {
       col_meds <- model$col_meds
@@ -2616,15 +2684,6 @@ register_evaluator(
       }
     }
 
-    extra_args <- list(...)
-    th <- resolve_param_aliases(extra_args)$threads
-    n_threads <- if (!is.null(th)) {
-      as.integer(th)
-    } else if (!is.null(model$threads)) {
-      as.integer(model$threads)
-    } else {
-      default_threads()
-    }
     raw_preds <- rcpp_realmlp_predict(model$model_state, x_new, threads = n_threads)
 
     if (task == "regression") {
@@ -2648,7 +2707,7 @@ register_evaluator(
 # Exact lookup for glmnet regularization selection parameter (`lm_s` or `s`).
 # Uses `[[` instead of `$` so R list partial matching never resolves `s` to `seed`.
 .pick_glmnet_s <- function(extra_params, default = "lambda.min") {
-  for (k in c("lm_s", "s")) {
+  for (k in c("s", "lm_s")) {
     val <- extra_params[[k]]
     if (!is.null(val) &&
         length(val) == 1L &&
@@ -2691,9 +2750,13 @@ register_evaluator(
     th <- .pick_first_param(extra_params, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), threads)
     threads <- as.integer(th)
 
-    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
 
     n_knots <- as.integer(.pick_first_param(extra_params, "n_knots", 5L))
     degree <- as.integer(.pick_first_param(extra_params, "degree", 2L))
@@ -2772,14 +2835,14 @@ register_evaluator(
     th <- .pick_first_param(extra_params, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), threads)
     threads <- max(1L, as.integer(th))
 
-    if (!(is.matrix(x_train) && is.double(x_train))) {
+    if (!isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
-    if (!is.null(x_val) && !(is.matrix(x_val) && is.double(x_val))) {
+    if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
       x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
     }
 
@@ -2922,7 +2985,7 @@ register_evaluator(
     } else {
       default_threads()
     }
-    x_san <- if (is.matrix(x_new) && is.double(x_new)) {
+    x_san <- if (isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
       x_new
     } else {
       .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
@@ -3021,14 +3084,14 @@ register_evaluator(
       param_keys = c("tabm_verbose", "nn_verbose")
     )
 
-    if (!(is.matrix(x_train) && is.double(x_train))) {
+    if (!isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
-    if (!is.null(x_val) && !(is.matrix(x_val) && is.double(x_val))) {
+    if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
       x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
     }
 
@@ -3131,7 +3194,7 @@ register_evaluator(
     } else {
       default_threads()
     }
-    x_san <- if (is.matrix(x_new) && is.double(x_new)) {
+    x_san <- if (isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
       x_new
     } else {
       .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
@@ -3200,8 +3263,16 @@ register_evaluator(
       } else {
         cat_pos <- cat_pos + 1L
         k_orig <- cat_info$cardinalities[idx_c]
-        lv <- if (!is.null(cs_levels) && idx_c <= length(cs_levels) && length(cs_levels[[idx_c]]) >= k_orig) {
-          as.character(cs_levels[[idx_c]][seq_len(k_orig)])
+        nm_j <- in_names[j]
+        lv_entry <- if (!is.null(cs_levels) && !is.null(names(cs_levels)) && nm_j %in% names(cs_levels)) {
+          cs_levels[[nm_j]]
+        } else if (!is.null(cs_levels) && idx_c <= length(cs_levels)) {
+          cs_levels[[idx_c]]
+        } else {
+          NULL
+        }
+        lv <- if (!is.null(lv_entry) && length(lv_entry) >= k_orig) {
+          as.character(lv_entry[seq_len(k_orig)])
         } else {
           paste0("L", seq_len(k_orig))
         }
@@ -3307,9 +3378,13 @@ register_evaluator(
       nrounds
     )))
 
-    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    if (!isTRUE(extra_params$.pre_sanitized)) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
 
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
     prep_tr <- .ranger_prepare_input(x_train, cat_info = cat_info, threads = threads)

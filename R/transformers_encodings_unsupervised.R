@@ -1,6 +1,14 @@
 # Unsupervised categorical encoders: frequency, one-hot, hashing, n-gram & similarity encodings.
 # Split out of transformers.R; loaded after it (alphabetical file order).
 
+.extract_3grams <- function(s) {
+  if (is.na(s) || nchar(s) == 0L) return(character(0))
+  s_clean <- paste0("^", tolower(s), "$")
+  n <- nchar(s_clean)
+  if (n < 3L) return(s_clean)
+  substring(s_clean, 1:(n - 2L), 3:n)
+}
+
 .fit_frequency_mapping <- function(x) {
   if (is.factor(x) || is.character(x)) {
     x <- as.character(x)
@@ -213,15 +221,7 @@ evo_transformers$similarity_encode <- create_transformer(
     counts <- sort(table(valid_x), decreasing = TRUE)
     prototypes <- names(counts)[1:min(5L, length(counts))]
 
-    get_3grams <- function(s) {
-      if (is.na(s) || nchar(s) == 0) return(character(0))
-      s_clean <- paste0("^", tolower(s), "$")
-      n <- nchar(s_clean)
-      if (n < 3) return(s_clean)
-      substring(s_clean, 1:(n - 2), 3:n)
-    }
-
-    proto_3grams <- lapply(prototypes, get_3grams)
+    proto_3grams <- lapply(prototypes, .extract_3grams)
     list(
       prototypes = prototypes,
       proto_3grams = proto_3grams,
@@ -240,16 +240,9 @@ evo_transformers$similarity_encode <- create_transformer(
     proto_len <- length(proto_grams)
 
     compute_sim <- function(str_vec) {
-      get_3grams <- function(s) {
-        if (is.na(s) || nchar(s) == 0) return(character(0))
-        s_clean <- paste0("^", tolower(s), "$")
-        n <- nchar(s_clean)
-        if (n < 3) return(s_clean)
-        substring(s_clean, 1:(n - 2), 3:n)
-      }
       compute_single <- function(s) {
         if (is.na(s) || nchar(s) == 0) return(0)
-        g <- get_3grams(s)
+        g <- .extract_3grams(s)
         if (length(g) == 0 && proto_len == 0) return(1)
         if (length(g) == 0 || proto_len == 0) return(0)
         intersection <- length(intersect(g, proto_grams))
@@ -299,17 +292,23 @@ evo_transformers$minhash_encode <- create_transformer(
 
     compute_minhash <- function(str_vec) {
       v_hash <- digest::getVDigest(algo = "xxhash32")
-      compute_single <- function(s) {
-        if (is.na(s) || nchar(s) == 0) return(0)
-        s_clean <- paste0("^", tolower(s), "$")
-        n <- nchar(s_clean)
-        grams <- if (n < 3) s_clean else substring(s_clean, 1:(n - 2), 3:n)
-        h_hex <- v_hash(paste0(grams, "_", seed), serialize = FALSE)
-        hashes <- strtoi(substr(h_hex, 1, 7), base = 16L)
-        min(hashes) / 268435455
-      }
       u_s <- unique(str_vec)
-      u_res <- vapply(u_s, compute_single, numeric(1), USE.NAMES = FALSE)
+      gram_list <- lapply(u_s, .extract_3grams)
+      lens <- lengths(gram_list)
+      u_res <- numeric(length(u_s))
+      pos_nz <- which(lens > 0L)
+      if (length(pos_nz) > 0L) {
+        all_grams <- unlist(gram_list[pos_nz], use.names = FALSE)
+        uniq_grams <- unique(all_grams)
+        h_hex <- v_hash(paste0(uniq_grams, "_", seed), serialize = FALSE)
+        uniq_hashes <- strtoi(substr(h_hex, 1L, 7L), base = 16L) / 268435455
+        mapped_h <- uniq_hashes[match(all_grams, uniq_grams)]
+        starts <- cumsum(c(1L, lens[pos_nz][-length(pos_nz)]))
+        ends <- starts + lens[pos_nz] - 1L
+        u_res[pos_nz] <- vapply(seq_along(pos_nz), function(k) {
+          min(mapped_h[starts[k]:ends[k]])
+        }, numeric(1))
+      }
       u_res[match(str_vec, u_s)]
     }
 
@@ -341,50 +340,32 @@ evo_transformers$gap_encode <- create_transformer(
     valid_x <- x[!is.na(x) & x != ""]
     if (length(valid_x) == 0) return(list(valid = FALSE))
 
-    get_3grams <- function(s) {
-      if (is.na(s) || nchar(s) == 0) return(character(0))
-      s_clean <- paste0("^", tolower(s), "$")
-      n <- nchar(s_clean)
-      if (n < 3) return(s_clean)
-      substring(s_clean, 1:(n - 2), 3:n)
-    }
-
     # Deduplicate unique categories to extract grams and count frequencies
     u_valid_x <- unique(valid_x)
-    cat_counts <- table(valid_x)
-    u_counts <- as.numeric(cat_counts[u_valid_x])
-    u_grams <- lapply(u_valid_x, get_3grams)
+    u_counts <- as.numeric(tabulate(match(valid_x, u_valid_x), nbins = length(u_valid_x)))
+    u_grams <- lapply(u_valid_x, .extract_3grams)
+    lens <- lengths(u_grams)
+    pos_nz <- which(lens > 0L)
+    if (length(pos_nz) == 0L) return(list(valid = FALSE))
 
-    gram_counts_map <- new.env(hash = TRUE, parent = emptyenv())
-    for (i in seq_along(u_valid_x)) {
-      g <- u_grams[[i]]
-      if (length(g) > 0) {
-        tab <- table(g)
-        cnt <- u_counts[i]
-        for (gn in names(tab)) {
-          prev <- if (exists(gn, envir = gram_counts_map, inherits = FALSE)) get(gn, envir = gram_counts_map) else 0
-          assign(gn, prev + as.numeric(tab[[gn]]) * cnt, envir = gram_counts_map)
-        }
-      }
-    }
-    all_grams <- ls(gram_counts_map)
-    if (length(all_grams) == 0) return(list(valid = FALSE))
-    gram_freqs <- vapply(all_grams, function(gn) get(gn, envir = gram_counts_map), numeric(1))
-    top_grams <- names(sort(gram_freqs, decreasing = TRUE))[1:min(30L, length(all_grams))]
+    flat_grams <- unlist(u_grams[pos_nz], use.names = FALSE)
+    flat_weights <- rep.int(u_counts[pos_nz], lens[pos_nz])
+    u_all_grams <- unique(flat_grams)
+    rs <- rowsum(flat_weights, group = match(flat_grams, u_all_grams), reorder = TRUE)
+    gram_freqs <- as.numeric(rs[, 1L])
+    names(gram_freqs) <- u_all_grams[as.integer(rownames(rs))]
+    top_grams <- names(sort(gram_freqs, decreasing = TRUE))[seq_len(min(30L, length(gram_freqs)))]
 
-    # Build unique n-gram counts matrix
+    # Build unique n-gram counts matrix cleanly
     mat_u <- matrix(0, nrow = length(u_valid_x), ncol = length(top_grams))
     colnames(mat_u) <- top_grams
-    for (i in seq_along(u_valid_x)) {
-      g <- u_grams[[i]]
-      if (length(g) > 0) {
-        tab <- table(g)
-        match_idx <- match(names(tab), top_grams)
-        valid_m <- !is.na(match_idx)
-        if (any(valid_m)) {
-          mat_u[i, match_idx[valid_m]] <- as.numeric(tab[valid_m])
-        }
-      }
+    top_idx <- match(flat_grams, top_grams)
+    keep_t <- !is.na(top_idx)
+    if (any(keep_t)) {
+      row_rep <- rep.int(pos_nz, lens[pos_nz])[keep_t]
+      col_rep <- top_idx[keep_t]
+      mat_u[] <- as.numeric(tabulate((col_rep - 1L) * length(u_valid_x) + row_rep,
+                                     nbins = length(u_valid_x) * length(top_grams)))
     }
 
     total_n <- length(x)
@@ -414,27 +395,21 @@ evo_transformers$gap_encode <- create_transformer(
     top_grams <- state$top_grams
 
     compute_proj <- function() {
-      get_3grams <- function(s) {
-        if (is.na(s) || nchar(s) == 0) return(character(0))
-        s_clean <- paste0("^", tolower(s), "$")
-        n <- nchar(s_clean)
-        if (n < 3) return(s_clean)
-        substring(s_clean, 1:(n - 2), 3:n)
-      }
       u_x <- unique(x)
-      mat_u <- matrix(0, nrow = length(u_x), ncol = length(top_grams))
-      for (i in seq_along(u_x)) {
-        s <- u_x[i]
-        if (!is.na(s) && nchar(s) > 0) {
-          g <- get_3grams(s)
-          if (length(g) > 0) {
-            tab <- table(g)
-            match_idx <- match(names(tab), top_grams)
-            valid_m <- !is.na(match_idx)
-            if (any(valid_m)) {
-              mat_u[i, match_idx[valid_m]] <- as.numeric(tab[valid_m])
-            }
-          }
+      n_ux <- length(u_x)
+      mat_u <- matrix(0, nrow = n_ux, ncol = length(top_grams))
+      u_grams <- lapply(u_x, .extract_3grams)
+      lens <- lengths(u_grams)
+      pos_nz <- which(lens > 0L)
+      if (length(pos_nz) > 0L) {
+        flat_grams <- unlist(u_grams[pos_nz], use.names = FALSE)
+        top_idx <- match(flat_grams, top_grams)
+        keep_t <- !is.na(top_idx)
+        if (any(keep_t)) {
+          row_rep <- rep.int(pos_nz, lens[pos_nz])[keep_t]
+          col_rep <- top_idx[keep_t]
+          mat_u[] <- as.numeric(tabulate((col_rep - 1L) * n_ux + row_rep,
+                                         nbins = n_ux * length(top_grams)))
         }
       }
       mat_centered_u <- sweep(mat_u, 2, state$col_means, "-")

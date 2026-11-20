@@ -1,32 +1,164 @@
 # Dimension-reduction transformers: PCA, SVD, UMAP, MCA, FAMD, BG-PCA (+ supervised variants).
 # Split out of transformers.R; loaded after it (alphabetical file order).
 
+.extract_num_mat_dr <- function(data, cols) {
+  if (length(cols) == 0L) {
+    return(matrix(numeric(0), nrow = nrow(data), ncol = 0L))
+  }
+  sub_df <- if (data.table::is.data.table(data)) {
+    data[, cols, with = FALSE]
+  } else {
+    data[, cols, drop = FALSE]
+  }
+  x <- data.matrix(sub_df)
+  if (!is.double(x)) storage.mode(x) <- "double"
+  x
+}
+
+.cat_cols_to_sparse_ohe <- function(data, cat_cols, max_levels = 256L) {
+  N <- nrow(data)
+  if (N == 0L || length(cat_cols) == 0L) {
+    return(list(Z_sp = NULL, training_levels = list(), C_col = numeric(0)))
+  }
+  training_levels <- vector("list", length(cat_cols))
+  names(training_levels) <- cat_cols
+  i_list <- list()
+  j_list <- list()
+  offset <- 0L
+
+  for (col in cat_cols) {
+    raw_col <- data[[col]]
+    if (is.factor(raw_col)) {
+      f_lvls <- levels(raw_col)
+      f_codes <- as.integer(raw_col)
+      valid <- !is.na(f_codes) & f_codes >= 1L & f_codes <= length(f_lvls)
+      cnt <- tabulate(f_codes[valid], nbins = length(f_lvls))
+      present_idx <- which(cnt > 0L)
+      if (length(present_idx) > 0L) {
+        if (length(present_idx) > max_levels) {
+          ord <- order(-cnt[present_idx], f_lvls[present_idx])
+          present_idx <- present_idx[ord[seq_len(max_levels)]]
+        }
+        lvls <- sort(f_lvls[present_idx], method = "radix")
+        col_idx <- match(f_lvls, lvls)[f_codes]
+      } else {
+        lvls <- character(0)
+        col_idx <- rep(NA_integer_, N)
+      }
+    } else {
+      x <- as.character(raw_col)
+      valid <- !is.na(x)
+      if (any(valid)) {
+        xv <- x[valid]
+        u <- unique(xv)
+        if (length(u) > max_levels) {
+          cnt <- tabulate(match(xv, u), nbins = length(u))
+          ord <- order(-cnt, u)
+          u <- u[ord[seq_len(max_levels)]]
+        }
+        lvls <- sort(u, method = "radix")
+        col_idx <- match(x, lvls)
+      } else {
+        lvls <- character(0)
+        col_idx <- rep(NA_integer_, N)
+      }
+    }
+
+    ok <- which(!is.na(col_idx))
+    if (length(ok) > 0L && length(lvls) > 0L) {
+      i_list[[length(i_list) + 1L]] <- ok
+      j_list[[length(j_list) + 1L]] <- col_idx[ok] + offset
+      offset <- offset + length(lvls)
+      training_levels[[col]] <- lvls
+    } else {
+      training_levels[[col]] <- character(0)
+    }
+  }
+
+  if (offset == 0L) {
+    return(list(Z_sp = NULL, training_levels = training_levels, C_col = numeric(0)))
+  }
+
+  ii <- unlist(i_list, use.names = FALSE)
+  jj <- unlist(j_list, use.names = FALSE)
+  if (requireNamespace("Matrix", quietly = TRUE)) {
+    Z_sp <- Matrix::sparseMatrix(i = ii, j = jj, x = 1.0, dims = c(N, offset))
+    C_col <- as.numeric(Matrix::colSums(Z_sp))
+  } else {
+    Z_sp <- matrix(0.0, nrow = N, ncol = offset)
+    if (length(ii) > 0L) {
+      Z_sp[cbind(ii, jj)] <- 1.0
+    }
+    C_col <- colSums(Z_sp)
+  }
+
+  list(Z_sp = Z_sp, training_levels = training_levels, C_col = C_col)
+}
+
+.precompute_cat_proj <- function(V_cat, scale_vec, p_vec) {
+  W_cat <- sweep(V_cat, 1L, sqrt(scale_vec), "/")
+  offset <- as.numeric(crossprod(p_vec, W_cat))
+  list(W_cat = W_cat, offset = offset)
+}
+
+.project_cat_lookup <- function(data, cat_cols, training_levels, W_cat, offset) {
+  N_new <- nrow(data)
+  nv <- ncol(W_cat)
+  if (N_new == 0L || nv == 0L) {
+    return(matrix(0.0, nrow = N_new, ncol = nv))
+  }
+  out <- matrix(rep(-offset, each = N_new), nrow = N_new, ncol = nv)
+  col_off <- 0L
+  for (col in cat_cols) {
+    lvls <- training_levels[[col]]
+    n_lvls <- length(lvls)
+    if (n_lvls == 0L) next
+    raw_col <- data[[col]]
+    idx <- if (is.factor(raw_col)) {
+      match(levels(raw_col), lvls)[as.integer(raw_col)]
+    } else {
+      match(as.character(raw_col), lvls)
+    }
+    ok <- which(!is.na(idx))
+    if (length(ok) > 0L) {
+      out[ok, ] <- out[ok, , drop = FALSE] + W_cat[col_off + idx[ok], , drop = FALSE]
+    }
+    col_off <- col_off + n_lvls
+  }
+  out
+}
+
+.hash_dr_input <- function(data, cols) {
+  digest::digest(lapply(cols, function(col) data[[col]]), algo = "xxhash64")
+}
+
 evo_transformers$pca <- create_transformer(
   name = "pca",
   type = "multivariate",
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
     input_cols <- gene$input_cols
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    if (nrow(data) == 0L || length(input_cols) == 0L) {
+      return(list(model = NULL, valid = FALSE))
+    }
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
     tryCatch({
-      pca_model <- stats::prcomp(x, center = TRUE, scale. = TRUE)
+      pca_model <- stats::prcomp(x, center = TRUE, scale. = TRUE, retx = FALSE)
       list(model = pca_model, valid = TRUE, preds_cache = new.env(hash = TRUE, parent = emptyenv()))
     }, error = function(e) {
       list(model = NULL, valid = FALSE)
     })
   },
   apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
     input_cols <- gene$input_cols
     comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
     if (is.null(state) || !state$valid) return(rep(0, nrow(data)))
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
-    
+
     if (is.null(state$preds_cache)) {
-      # Fallback in case state didn't initialize it
       preds <- stats::predict(state$model, x)
     } else {
       x_key <- digest::digest(x, algo = "xxhash64")
@@ -37,7 +169,7 @@ evo_transformers$pca <- create_transformer(
         assign(x_key, preds, envir = state$preds_cache)
       }
     }
-    
+
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     preds[, comp_idx]
   },
@@ -51,10 +183,11 @@ evo_transformers$truncated_svd <- create_transformer(
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
     input_cols <- gene$input_cols
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    if (nrow(data) == 0L || length(input_cols) == 0L) {
+      return(list(v = NULL, valid = FALSE))
+    }
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
     tryCatch({
       C <- max(2L, as.integer(round(log2(ncol(x)))))
       res <- svd(x, nu = 0, nv = min(C, ncol(x)))
@@ -64,14 +197,13 @@ evo_transformers$truncated_svd <- create_transformer(
     })
   },
   apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
     input_cols <- gene$input_cols
     comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
     if (is.null(state) || !state$valid) return(rep(0, nrow(data)))
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
-    
-    # Calculate full projection (all nv columns)
+
     if (is.null(state$preds_cache)) {
       preds <- x %*% state$v
     } else {
@@ -83,16 +215,12 @@ evo_transformers$truncated_svd <- create_transformer(
         assign(x_key, preds, envir = state$preds_cache)
       }
     }
-    
+
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     as.vector(preds[, comp_idx])
   },
   name_generator = function(gene) .gene_col_name(gene, "svd")
 )
-
-
-
-
 
 # UMAP Dimension Reduction
 evo_transformers$umap <- create_transformer(
@@ -101,10 +229,12 @@ evo_transformers$umap <- create_transformer(
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
     input_cols <- gene$input_cols
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    if (nrow(data) == 0L || length(input_cols) == 0L) {
+      return(list(model = NULL, valid = FALSE))
+    }
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
-    
+
     verbose <- is_verbose()
     if (!requireNamespace("uwot", quietly = TRUE)) {
       if (verbose) message("  [UMAP Fit] Failed: uwot package is not available")
@@ -114,27 +244,27 @@ evo_transformers$umap <- create_transformer(
     if (is.null(x_s)) {
       x_s <- x
     }
-    
+
     n_neighbors <- if (!is.null(gene$params$n_neighbors)) gene$params$n_neighbors else 15
     if (nrow(x_s) < n_neighbors) {
       n_neighbors <- max(2, nrow(x_s) - 1)
     }
-    
+
     dens_scale <- if (!is.null(gene$params$dens_scale)) gene$params$dens_scale else 0
-    
+
     t0 <- Sys.time()
     tryCatch({
       threads <- getOption("evoFE.threads", 1)
       C <- max(2L, as.integer(round(log2(ncol(x_s)))))
-      model <- uwot::umap(x_s, n_neighbors = n_neighbors, n_components = C, 
-                          dens_scale = dens_scale, ret_model = TRUE, 
+      model <- uwot::umap(x_s, n_neighbors = n_neighbors, n_components = C,
+                          dens_scale = dens_scale, ret_model = TRUE,
                           n_threads = threads, n_sgd_threads = "auto",
                           verbose = FALSE, init = "random")
       if (verbose) {
         message(sprintf("  [UMAP Fit] umap on %d rows. %d neighbors (dens_scale = %.2f). %.3f s",
                         nrow(x_s), n_neighbors, dens_scale, as.numeric(difftime(Sys.time(), t0, units = "secs"))))
       }
-      
+
       preds_cache <- new.env(hash = TRUE, parent = emptyenv())
       list(
         model = model,
@@ -151,6 +281,7 @@ evo_transformers$umap <- create_transformer(
     })
   },
   apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
     input_cols <- gene$input_cols
     comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
     verbose <- is_verbose()
@@ -164,10 +295,9 @@ evo_transformers$umap <- create_transformer(
       if (verbose) message("  [UMAP Apply] uwot package is not available.")
       return(rep(0, nrow(data)))
     }
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
-    
+
     compute <- function() {
       if (nrow(x) == nrow(state$x_train) && all(x == state$x_train)) {
         if (verbose) {
@@ -186,7 +316,7 @@ evo_transformers$umap <- create_transformer(
         preds
       }
     }
-    
+
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
@@ -198,7 +328,7 @@ evo_transformers$umap <- create_transformer(
         assign(x_key, preds, envir = state$preds_cache)
       }
     }
-    
+
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     preds[, comp_idx]
   },
@@ -213,17 +343,18 @@ evo_transformers$random_projection <- create_transformer(
   fit_func = function(data, gene, target_col = NULL) {
     input_cols <- gene$input_cols
     P <- length(input_cols)
+    if (P == 0L) return(list(w = NULL))
     w <- stats::rnorm(P)
     w_norm <- sqrt(sum(w^2))
     w <- if (w_norm == 0) rep(1 / sqrt(P), P) else w / w_norm
     list(w = w)
   },
   apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
     input_cols <- gene$input_cols
     if (is.null(state) || is.null(state$w)) return(rep(0, nrow(data)))
-    x <- as.matrix(data[, input_cols, with = FALSE])
+    x <- .extract_num_mat_dr(data, input_cols)
     x[!is.finite(x)] <- 0
-    storage.mode(x) <- "double"
     as.vector(x %*% state$w)
   },
   name_generator = function(gene) .gene_col_name(gene, "rp")
@@ -239,57 +370,36 @@ evo_transformers$mca <- create_transformer(
     input_cols <- gene$input_cols
     D <- length(input_cols)
     N <- nrow(data)
-    
-    training_levels <- list()
-    for (col in input_cols) {
-      training_levels[[col]] <- sort(unique(as.character(data[[col]])))
-    }
-    
-    cols_list <- list()
-    for (col in input_cols) {
-      x <- as.character(data[[col]])
-      levels <- training_levels[[col]]
-      mat <- matrix(0, nrow = N, ncol = length(levels))
-      colnames(mat) <- paste0(col, "_", levels)
-      valid_idx <- which(!is.na(x) & x %in% levels)
-      if (length(valid_idx) > 0) {
-        x_fact <- factor(x, levels = levels)
-        mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
-      }
-      cols_list[[col]] <- mat
-    }
-    Z <- do.call(cbind, cols_list)
-    
-    C_col <- colSums(Z)
-    valid_cols <- C_col > 0
-    if (sum(valid_cols) == 0) {
-      return(list(valid = FALSE))
-    }
-    
-    Z <- Z[, valid_cols, drop = FALSE]
-    C_col <- C_col[valid_cols]
-    
-    training_levels_filtered <- list()
-    for (col in input_cols) {
-      levels <- training_levels[[col]]
-      sub_cols <- paste0(col, "_", levels)
-      keep_levels <- levels[sub_cols %in% colnames(Z)]
-      training_levels_filtered[[col]] <- keep_levels
-    }
-    
-    Z_centered <- sweep(Z, 2, C_col / N, "-")
-    A <- sweep(Z_centered, 2, sqrt(C_col), "/")
-    
+    if (N == 0L || D == 0L) return(list(valid = FALSE))
+
+    ohe <- .cat_cols_to_sparse_ohe(data, input_cols, max_levels = 256L)
+    if (is.null(ohe$Z_sp)) return(list(valid = FALSE))
+
+    Z_sp <- ohe$Z_sp
+    C_col <- ohe$C_col
+    K <- length(C_col)
+    if (K == 0L || any(C_col <= 0)) return(list(valid = FALSE))
+
     tryCatch({
-      C <- max(2L, as.integer(round(log2(ncol(Z)))))
-      nv <- min(C, ncol(Z) - D)
-      if (nv < 2) nv <- 2
-      nv <- min(nv, ncol(Z))
-      
-      res <- svd(A, nu = 0, nv = nv)
+      ZtZ <- if (inherits(Z_sp, "Matrix")) as.matrix(Matrix::crossprod(Z_sp)) else crossprod(Z_sp)
+      inv_sqrt_c <- 1.0 / sqrt(C_col)
+      G <- (ZtZ - tcrossprod(C_col) / N) * tcrossprod(inv_sqrt_c)
+      G <- 0.5 * (G + t(G))
+
+      C <- max(2L, as.integer(round(log2(K))))
+      nv <- min(C, K - D)
+      if (nv < 2L) nv <- 2L
+      nv <- min(nv, N, K)
+      if (nv < 1L) return(list(valid = FALSE))
+
+      eig <- eigen(G, symmetric = TRUE)
+      V <- eig$vectors[, seq_len(nv), drop = FALSE]
+      cat_proj <- .precompute_cat_proj(V, C_col, C_col / N)
+
       list(
-        v = res$v,
-        training_levels = training_levels_filtered,
+        v = V,
+        cat_proj = cat_proj,
+        training_levels = ohe$training_levels,
         C_col = C_col,
         N = N,
         D = D,
@@ -301,36 +411,26 @@ evo_transformers$mca <- create_transformer(
     })
   },
   apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
     input_cols <- gene$input_cols
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || !isTRUE(state$valid)) return(rep(0, nrow(data)))
-    
-    N_new <- nrow(data)
-    cols_list <- list()
-    for (col in input_cols) {
-      x <- as.character(data[[col]])
-      levels <- state$training_levels[[col]]
-      mat <- matrix(0, nrow = N_new, ncol = length(levels))
-      colnames(mat) <- paste0(col, "_", levels)
-      valid_idx <- which(!is.na(x) & x %in% levels)
-      if (length(valid_idx) > 0) {
-        x_fact <- factor(x, levels = levels)
-        mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
-      }
-      cols_list[[col]] <- mat
-    }
-    Z <- do.call(cbind, cols_list)
-    
+
     compute <- function() {
-      Z_centered <- sweep(Z, 2, state$C_col / state$N, "-")
-      A <- sweep(Z_centered, 2, sqrt(state$C_col), "/")
-      (1 / sqrt(state$D)) * (A %*% state$v)
+      cat_proj <- if (!is.null(state$cat_proj)) {
+        state$cat_proj
+      } else {
+        .precompute_cat_proj(state$v, state$C_col, state$C_col / state$N)
+      }
+      (1 / sqrt(state$D)) * .project_cat_lookup(
+        data, input_cols, state$training_levels, cat_proj$W_cat, cat_proj$offset
+      )
     }
-    
+
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
-      x_key <- digest::digest(Z, algo = "xxhash64")
+      x_key <- .hash_dr_input(data, input_cols)
       if (exists(x_key, envir = state$preds_cache)) {
         preds <- get(x_key, envir = state$preds_cache)
       } else {
@@ -338,7 +438,7 @@ evo_transformers$mca <- create_transformer(
         assign(x_key, preds, envir = state$preds_cache)
       }
     }
-    
+
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     as.vector(preds[, comp_idx])
   },
@@ -354,78 +454,77 @@ evo_transformers$famd <- create_transformer(
   fit_func = function(data, gene, target_col = NULL) {
     input_cols <- gene$input_cols
     N <- nrow(data)
-    
-    is_num <- sapply(input_cols, function(col) is.numeric(data[[col]]))
+    if (N == 0L || length(input_cols) == 0L) return(list(valid = FALSE))
+
+    is_num <- vapply(input_cols, function(col) is.numeric(data[[col]]), logical(1L))
     num_cols <- input_cols[is_num]
     cat_cols <- input_cols[!is_num]
-    
-    if (length(num_cols) == 0 && length(cat_cols) == 0) {
+    if (length(num_cols) == 0L && length(cat_cols) == 0L) {
       return(list(valid = FALSE))
     }
-    
+
     mu <- numeric(0)
     sigma <- numeric(0)
-    Z_num <- matrix(0, nrow = N, ncol = 0)
-    if (length(num_cols) > 0) {
-      scaled_res <- matrix_impute_and_scale(data[, num_cols, with = FALSE])
+    P_num <- length(num_cols)
+    Z_num <- NULL
+    if (P_num > 0L) {
+      scaled_res <- matrix_impute_and_scale(.extract_num_mat_dr(data, num_cols))
       mu <- scaled_res$mu
       sigma <- scaled_res$sigma
       Z_num <- scaled_res$X
     }
-    
+
     training_levels <- list()
-    Z_cat <- matrix(0, nrow = N, ncol = 0)
+    Z_sp <- NULL
     C_col <- numeric(0)
     p_col <- numeric(0)
-    
-    if (length(cat_cols) > 0) {
-      for (col in cat_cols) {
-        training_levels[[col]] <- sort(unique(as.character(data[[col]])))
-      }
-      
-      cols_list <- list()
-      for (col in cat_cols) {
-        x <- as.character(data[[col]])
-        levels <- training_levels[[col]]
-        mat <- matrix(0, nrow = N, ncol = length(levels))
-        colnames(mat) <- paste0(col, "_", levels)
-        valid_idx <- which(!is.na(x) & x %in% levels)
-        if (length(valid_idx) > 0) {
-          x_fact <- factor(x, levels = levels)
-          mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
-        }
-        cols_list[[col]] <- mat
-      }
-      Z_cat_raw <- do.call(cbind, cols_list)
-      C_col <- colSums(Z_cat_raw)
-      valid_cat_cols <- C_col > 0
-      
-      if (sum(valid_cat_cols) > 0) {
-        Z_cat_raw <- Z_cat_raw[, valid_cat_cols, drop = FALSE]
-        C_col <- C_col[valid_cat_cols]
-        p_col <- C_col / N
-        
-        Z_cat_centered <- sweep(Z_cat_raw, 2, p_col, "-")
-        Z_cat <- sweep(Z_cat_centered, 2, sqrt(p_col), "/")
-        
-        for (col in cat_cols) {
-          levels <- training_levels[[col]]
-          sub_cols <- paste0(col, "_", levels)
-          keep_levels <- levels[sub_cols %in% colnames(Z_cat_raw)]
-          training_levels[[col]] <- keep_levels
-        }
-      }
+    if (length(cat_cols) > 0L) {
+      ohe <- .cat_cols_to_sparse_ohe(data, cat_cols, max_levels = 256L)
+      training_levels <- ohe$training_levels
+      Z_sp <- ohe$Z_sp
+      C_col <- ohe$C_col
+      if (length(C_col) > 0L) p_col <- C_col / N
     }
-    
-    Z <- cbind(Z_num, Z_cat)
-    if (ncol(Z) == 0) return(list(valid = FALSE))
-    
+
+    K <- length(p_col)
+    P_tot <- P_num + K
+    if (P_tot == 0L) return(list(valid = FALSE))
+
     tryCatch({
-      C <- max(2L, as.integer(round(log2(ncol(Z)))))
-      nv <- min(C, ncol(Z))
-      res <- svd(Z, nu = 0, nv = nv)
+      G_nn <- if (P_num > 0L) crossprod(Z_num) else NULL
+      G_cc <- if (K > 0L) {
+        ZtZ <- if (inherits(Z_sp, "Matrix")) as.matrix(Matrix::crossprod(Z_sp)) else crossprod(Z_sp)
+        inv_sqrt_p <- 1.0 / sqrt(p_col)
+        (ZtZ - tcrossprod(C_col) / N) * tcrossprod(inv_sqrt_p)
+      } else {
+        NULL
+      }
+
+      if (P_num > 0L && K > 0L) {
+        ZnZc <- if (inherits(Z_sp, "Matrix")) as.matrix(Matrix::crossprod(Z_num, Z_sp)) else crossprod(Z_num, Z_sp)
+        G_nc <- sweep(ZnZc - tcrossprod(colSums(Z_num), p_col), 2L, sqrt(p_col), "/")
+        G <- rbind(cbind(G_nn, G_nc), cbind(t(G_nc), G_cc))
+      } else if (P_num > 0L) {
+        G <- G_nn
+      } else {
+        G <- G_cc
+      }
+
+      G <- 0.5 * (G + t(G))
+      C <- max(2L, as.integer(round(log2(P_tot))))
+      nv <- min(C, N, P_tot)
+      if (nv < 1L) return(list(valid = FALSE))
+
+      eig <- eigen(G, symmetric = TRUE)
+      V <- eig$vectors[, seq_len(nv), drop = FALSE]
+      V_num <- if (P_num > 0L) V[seq_len(P_num), , drop = FALSE] else matrix(0.0, nrow = 0L, ncol = nv)
+      V_cat <- if (K > 0L) V[P_num + seq_len(K), , drop = FALSE] else matrix(0.0, nrow = 0L, ncol = nv)
+      cat_proj <- if (K > 0L) .precompute_cat_proj(V_cat, p_col, p_col) else NULL
+
       list(
-        v = res$v,
+        v = V,
+        V_num = V_num,
+        cat_proj = cat_proj,
         mu = mu,
         sigma = sigma,
         training_levels = training_levels,
@@ -440,47 +539,41 @@ evo_transformers$famd <- create_transformer(
     })
   },
   apply_func = function(data, gene, state = NULL) {
-    input_cols <- gene$input_cols
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
+    if (nrow(data) == 0L) return(numeric(0))
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || !isTRUE(state$valid)) return(rep(0, nrow(data)))
-    
+
     N_new <- nrow(data)
-    
-    Z_num <- matrix(0, nrow = N_new, ncol = 0)
-    if (length(state$num_cols) > 0) {
-      scaled_res <- matrix_impute_and_scale(data[, state$num_cols, with = FALSE], stats = state)
-      Z_num <- scaled_res$X
-    }
-    
-    Z_cat <- matrix(0, nrow = N_new, ncol = 0)
-    if (length(state$cat_cols) > 0 && length(state$p_col) > 0) {
-      cols_list <- list()
-      for (col in state$cat_cols) {
-        x <- as.character(data[[col]])
-        levels <- state$training_levels[[col]]
-        mat <- matrix(0, nrow = N_new, ncol = length(levels))
-        valid_idx <- which(!is.na(x) & x %in% levels)
-        if (length(valid_idx) > 0) {
-          x_fact <- factor(x, levels = levels)
-          mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
-        }
-        cols_list[[col]] <- mat
-      }
-      Z_cat_raw <- do.call(cbind, cols_list)
-      Z_cat_centered <- sweep(Z_cat_raw, 2, state$p_col, "-")
-      Z_cat <- sweep(Z_cat_centered, 2, sqrt(state$p_col), "/")
-    }
-    
-    Z <- cbind(Z_num, Z_cat)
-    
     compute <- function() {
-      Z %*% state$v
+      nv <- ncol(state$v)
+      preds <- matrix(0.0, nrow = N_new, ncol = nv)
+      if (length(state$num_cols) > 0L) {
+        Z_num <- matrix_impute_and_scale(.extract_num_mat_dr(data, state$num_cols), stats = state)$X
+        V_num <- if (!is.null(state$V_num)) {
+          state$V_num
+        } else {
+          state$v[seq_len(length(state$num_cols)), , drop = FALSE]
+        }
+        preds <- preds + Z_num %*% V_num
+      }
+      if (length(state$cat_cols) > 0L && length(state$p_col) > 0L) {
+        cat_proj <- if (!is.null(state$cat_proj)) {
+          state$cat_proj
+        } else {
+          V_cat <- state$v[length(state$num_cols) + seq_len(length(state$p_col)), , drop = FALSE]
+          .precompute_cat_proj(V_cat, state$p_col, state$p_col)
+        }
+        preds <- preds + .project_cat_lookup(
+          data, state$cat_cols, state$training_levels, cat_proj$W_cat, cat_proj$offset
+        )
+      }
+      preds
     }
-    
+
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
-      x_key <- digest::digest(Z, algo = "xxhash64")
+      x_key <- .hash_dr_input(data, c(state$num_cols, state$cat_cols))
       if (exists(x_key, envir = state$preds_cache)) {
         preds <- get(x_key, envir = state$preds_cache)
       } else {
@@ -488,7 +581,7 @@ evo_transformers$famd <- create_transformer(
         assign(x_key, preds, envir = state$preds_cache)
       }
     }
-    
+
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     as.vector(preds[, comp_idx])
   },
@@ -506,55 +599,50 @@ evo_transformers$between_group_pca <- create_transformer(
     cat_col <- input_cols[1]
     num_cols <- input_cols[-1]
     N <- nrow(data)
-    
-    if (length(num_cols) == 0) return(list(valid = FALSE))
-    
-    scaled_res <- matrix_impute_and_scale(data[, num_cols, with = FALSE])
+    if (N == 0L || length(num_cols) == 0L) return(list(valid = FALSE))
+
+    scaled_res <- matrix_impute_and_scale(.extract_num_mat_dr(data, num_cols))
     mu <- scaled_res$mu
     sigma <- scaled_res$sigma
     Z_num <- scaled_res$X
-    
+
     cat_vals <- as.character(data[[cat_col]])
     cat_vals[is.na(cat_vals)] <- "NA"
-    
-    dt <- data.table::data.table(cat = cat_vals, Z_num)
-    group_means <- dt[, lapply(.SD, mean), by = cat]
-    
-    dt_mean <- group_means[dt[, .(cat)], on = "cat"]
-    Z_mean <- as.matrix(dt_mean[, -1, with = FALSE])
-    
+    grp_f <- factor(cat_vals)
+    g_cnt <- as.numeric(tabulate(as.integer(grp_f), nbins = nlevels(grp_f)))
+    W <- rowsum(Z_num, group = grp_f, reorder = TRUE) / sqrt(g_cnt)
+
     tryCatch({
-      C <- max(2L, as.integer(round(log2(ncol(Z_mean)))))
-      nv <- min(C, ncol(Z_mean))
-      res <- svd(Z_mean, nu = 0, nv = nv)
+      C <- max(2L, as.integer(round(log2(ncol(W)))))
+      nv <- min(C, nrow(W), ncol(W))
+      if (nv < 1L) return(list(valid = FALSE))
+      res <- svd(W, nu = 0, nv = nv)
       list(
         v = res$v,
         mu = mu,
         sigma = sigma,
         num_cols = num_cols,
         valid = TRUE,
-        preds_cache = new.env(hash = TRUE, parent = emptyenv()))
+        preds_cache = new.env(hash = TRUE, parent = emptyenv())
+      )
     }, error = function(e) {
       list(valid = FALSE)
     })
   },
   apply_func = function(data, gene, state = NULL) {
-    input_cols <- gene$input_cols
-    num_cols <- input_cols[-1]
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
+    if (nrow(data) == 0L) return(numeric(0))
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || !isTRUE(state$valid)) return(rep(0, nrow(data)))
-    
-    scaled_res <- matrix_impute_and_scale(data[, state$num_cols, with = FALSE], stats = state)
-    Z_num <- scaled_res$X
-    
+
     compute <- function() {
-      Z_num %*% state$v
+      scaled_res <- matrix_impute_and_scale(.extract_num_mat_dr(data, state$num_cols), stats = state)
+      scaled_res$X %*% state$v
     }
-    
+
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
-      x_key <- digest::digest(Z_num, algo = "xxhash64")
+      x_key <- .hash_dr_input(data, state$num_cols)
       if (exists(x_key, envir = state$preds_cache)) {
         preds <- get(x_key, envir = state$preds_cache)
       } else {
@@ -562,7 +650,7 @@ evo_transformers$between_group_pca <- create_transformer(
         assign(x_key, preds, envir = state$preds_cache)
       }
     }
-    
+
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     as.vector(preds[, comp_idx])
   },
@@ -579,39 +667,48 @@ evo_transformers$supervised_bgpca <- create_transformer(
     if (is.null(target_col)) return(list(valid = FALSE))
     input_cols <- gene$input_cols
     N <- nrow(data)
-    if (length(input_cols) == 0) return(list(valid = FALSE))
+    if (N == 0L || length(input_cols) == 0L) return(list(valid = FALSE))
 
-    scaled_res <- matrix_impute_and_scale(data[, input_cols, with = FALSE])
+    scaled_res <- matrix_impute_and_scale(.extract_num_mat_dr(data, input_cols))
     mu <- scaled_res$mu
     sigma <- scaled_res$sigma
     Z <- scaled_res$X
 
     grps <- .target_to_groups(data[[target_col]])
-    dt <- data.table::data.table(grp = grps, Z)
-    group_means <- dt[, lapply(.SD, mean), by = grp]
-    dt_mean <- group_means[dt[, .(grp)], on = "grp"]
-    Z_mean <- as.matrix(dt_mean[, -1, with = FALSE])
+    grps[is.na(grps)] <- "NA"
+    grp_f <- factor(grps)
+    g_cnt <- as.numeric(tabulate(as.integer(grp_f), nbins = nlevels(grp_f)))
+    W <- rowsum(Z, group = grp_f, reorder = TRUE) / sqrt(g_cnt)
 
     tryCatch({
-      C <- max(2L, as.integer(round(log2(ncol(Z_mean)))))
-      nv <- min(C, ncol(Z_mean))
-      res <- svd(Z_mean, nu = 0, nv = nv)
-      list(v = res$v, mu = mu, sigma = sigma, valid = TRUE,
-           preds_cache = new.env(hash = TRUE, parent = emptyenv()))
+      C <- max(2L, as.integer(round(log2(ncol(W)))))
+      nv <- min(C, nrow(W), ncol(W))
+      if (nv < 1L) return(list(valid = FALSE))
+      res <- svd(W, nu = 0, nv = nv)
+      list(
+        v = res$v,
+        mu = mu,
+        sigma = sigma,
+        valid = TRUE,
+        preds_cache = new.env(hash = TRUE, parent = emptyenv())
+      )
     }, error = function(e) list(valid = FALSE))
   },
   apply_func = function(data, gene, state = NULL) {
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
+    if (nrow(data) == 0L) return(numeric(0))
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || !isTRUE(state$valid)) return(rep(0, nrow(data)))
     input_cols <- gene$input_cols
-    scaled_res <- matrix_impute_and_scale(data[, input_cols, with = FALSE], stats = state)
-    Z <- scaled_res$X
 
-    compute <- function() Z %*% state$v
+    compute <- function() {
+      scaled_res <- matrix_impute_and_scale(.extract_num_mat_dr(data, input_cols), stats = state)
+      scaled_res$X %*% state$v
+    }
+
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
-      x_key <- digest::digest(Z, algo = "xxhash64")
+      x_key <- .hash_dr_input(data, input_cols)
       if (exists(x_key, envir = state$preds_cache)) {
         preds <- get(x_key, envir = state$preds_cache)
       } else {
@@ -636,85 +733,69 @@ evo_transformers$supervised_mca <- create_transformer(
     input_cols <- gene$input_cols
     N <- nrow(data)
     D <- length(input_cols)
+    if (N == 0L || D == 0L) return(list(valid = FALSE))
 
-    training_levels <- list()
-    for (col in input_cols) {
-      training_levels[[col]] <- sort(unique(as.character(data[[col]])))
-    }
-
-    cols_list <- list()
-    for (col in input_cols) {
-      x <- as.character(data[[col]])
-      levels <- training_levels[[col]]
-      mat <- matrix(0, nrow = N, ncol = length(levels))
-      colnames(mat) <- paste0(col, "_", levels)
-      valid_idx <- which(!is.na(x) & x %in% levels)
-      if (length(valid_idx) > 0) {
-        x_fact <- factor(x, levels = levels)
-        mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
-      }
-      cols_list[[col]] <- mat
-    }
-    Z <- do.call(cbind, cols_list)
-
-    C_col <- colSums(Z)
-    valid_cols <- C_col > 0
-    if (sum(valid_cols) == 0) return(list(valid = FALSE))
-    Z <- Z[, valid_cols, drop = FALSE]
-    C_col <- C_col[valid_cols]
-
-    training_levels_filtered <- list()
-    for (col in input_cols) {
-      levels <- training_levels[[col]]
-      sub_cols <- paste0(col, "_", levels)
-      training_levels_filtered[[col]] <- levels[sub_cols %in% colnames(Z)]
-    }
-
-    Z_centered <- sweep(Z, 2, C_col / N, "-")
-    A <- sweep(Z_centered, 2, sqrt(C_col), "/")
+    ohe <- .cat_cols_to_sparse_ohe(data, input_cols, max_levels = 256L)
+    if (is.null(ohe$Z_sp)) return(list(valid = FALSE))
+    Z_sp <- ohe$Z_sp
+    C_col <- ohe$C_col
+    if (length(C_col) == 0L || any(C_col <= 0)) return(list(valid = FALSE))
+    p_col <- C_col / N
 
     grps <- .target_to_groups(data[[target_col]])
-    dt <- data.table::data.table(grp = grps, A)
-    group_means <- dt[, lapply(.SD, mean), by = grp]
-    dt_mean <- group_means[dt[, .(grp)], on = "grp"]
-    A_mean <- as.matrix(dt_mean[, -1, with = FALSE])
+    grps[is.na(grps)] <- "NA"
+    grp_f <- factor(grps)
+    G <- nlevels(grp_f)
+    g_idx <- as.integer(grp_f)
+    g_cnt <- as.numeric(tabulate(g_idx, nbins = G))
 
     tryCatch({
-      C <- max(2L, as.integer(round(log2(ncol(A_mean)))))
-      nv <- min(C, ncol(A_mean))
-      res <- svd(A_mean, nu = 0, nv = nv)
-      list(v = res$v, training_levels = training_levels_filtered,
-           C_col = C_col, N = N, D = D, valid = TRUE,
-           preds_cache = new.env(hash = TRUE, parent = emptyenv()))
+      S_raw <- if (inherits(Z_sp, "Matrix")) {
+        H_sp <- Matrix::sparseMatrix(i = seq_len(N), j = g_idx, x = 1.0, dims = c(N, G))
+        as.matrix(Matrix::crossprod(H_sp, Z_sp))
+      } else {
+        rowsum(Z_sp, group = grp_f, reorder = TRUE)
+      }
+      W <- sweep((S_raw - tcrossprod(g_cnt, p_col)) / sqrt(g_cnt), 2L, sqrt(C_col), "/")
+      C <- max(2L, as.integer(round(log2(ncol(W)))))
+      nv <- min(C, nrow(W), ncol(W))
+      if (nv < 1L) return(list(valid = FALSE))
+      res <- svd(W, nu = 0, nv = nv)
+      cat_proj <- .precompute_cat_proj(res$v, C_col, p_col)
+
+      list(
+        v = res$v,
+        cat_proj = cat_proj,
+        training_levels = ohe$training_levels,
+        C_col = C_col,
+        N = N,
+        D = D,
+        valid = TRUE,
+        preds_cache = new.env(hash = TRUE, parent = emptyenv())
+      )
     }, error = function(e) list(valid = FALSE))
   },
   apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
     input_cols <- gene$input_cols
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || !isTRUE(state$valid)) return(rep(0, nrow(data)))
 
-    N_new <- nrow(data)
-    cols_list <- list()
-    for (col in input_cols) {
-      x <- as.character(data[[col]])
-      levels <- state$training_levels[[col]]
-      mat <- matrix(0, nrow = N_new, ncol = length(levels))
-      valid_idx <- which(!is.na(x) & x %in% levels)
-      if (length(valid_idx) > 0) {
-        x_fact <- factor(x, levels = levels)
-        mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
+    compute <- function() {
+      cat_proj <- if (!is.null(state$cat_proj)) {
+        state$cat_proj
+      } else {
+        .precompute_cat_proj(state$v, state$C_col, state$C_col / state$N)
       }
-      cols_list[[col]] <- mat
+      (1 / sqrt(state$D)) * .project_cat_lookup(
+        data, input_cols, state$training_levels, cat_proj$W_cat, cat_proj$offset
+      )
     }
-    Z <- do.call(cbind, cols_list)
-    Z_centered <- sweep(Z, 2, state$C_col / state$N, "-")
-    A <- sweep(Z_centered, 2, sqrt(state$C_col), "/")
 
-    compute <- function() (1 / sqrt(state$D)) * (A %*% state$v)
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
-      x_key <- digest::digest(Z, algo = "xxhash64")
+      x_key <- .hash_dr_input(data, input_cols)
       if (exists(x_key, envir = state$preds_cache)) {
         preds <- get(x_key, envir = state$preds_cache)
       } else {
@@ -738,110 +819,130 @@ evo_transformers$supervised_famd <- create_transformer(
     if (is.null(target_col)) return(list(valid = FALSE))
     input_cols <- gene$input_cols
     N <- nrow(data)
+    if (N == 0L || length(input_cols) == 0L) return(list(valid = FALSE))
 
-    is_num <- sapply(input_cols, function(col) is.numeric(data[[col]]))
+    is_num <- vapply(input_cols, function(col) is.numeric(data[[col]]), logical(1L))
     num_cols <- input_cols[is_num]
     cat_cols <- input_cols[!is_num]
-    if (length(num_cols) == 0 && length(cat_cols) == 0) return(list(valid = FALSE))
+    if (length(num_cols) == 0L && length(cat_cols) == 0L) return(list(valid = FALSE))
 
-    mu <- numeric(0); sigma <- numeric(0)
-    Z_num <- matrix(0, nrow = N, ncol = 0)
-    if (length(num_cols) > 0) {
-      scaled_res <- matrix_impute_and_scale(data[, num_cols, with = FALSE])
+    mu <- numeric(0)
+    sigma <- numeric(0)
+    P_num <- length(num_cols)
+    Z_num <- NULL
+    if (P_num > 0L) {
+      scaled_res <- matrix_impute_and_scale(.extract_num_mat_dr(data, num_cols))
       mu <- scaled_res$mu
       sigma <- scaled_res$sigma
       Z_num <- scaled_res$X
     }
 
     training_levels <- list()
-    Z_cat <- matrix(0, nrow = N, ncol = 0)
+    Z_sp <- NULL
+    C_col <- numeric(0)
     p_col <- numeric(0)
-    if (length(cat_cols) > 0) {
-      for (col in cat_cols) training_levels[[col]] <- sort(unique(as.character(data[[col]])))
-      cols_list <- list()
-      for (col in cat_cols) {
-        x <- as.character(data[[col]])
-        levels <- training_levels[[col]]
-        mat <- matrix(0, nrow = N, ncol = length(levels))
-        colnames(mat) <- paste0(col, "_", levels)
-        valid_idx <- which(!is.na(x) & x %in% levels)
-        if (length(valid_idx) > 0) {
-          x_fact <- factor(x, levels = levels)
-          mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
-        }
-        cols_list[[col]] <- mat
-      }
-      Z_cat_raw <- do.call(cbind, cols_list)
-      C_col <- colSums(Z_cat_raw)
-      valid_cat_cols <- C_col > 0
-      if (sum(valid_cat_cols) > 0) {
-        Z_cat_raw <- Z_cat_raw[, valid_cat_cols, drop = FALSE]
-        C_col <- C_col[valid_cat_cols]
-        p_col <- C_col / N
-        Z_cat_centered <- sweep(Z_cat_raw, 2, p_col, "-")
-        Z_cat <- sweep(Z_cat_centered, 2, sqrt(p_col), "/")
-        for (col in cat_cols) {
-          levels <- training_levels[[col]]
-          sub_cols <- paste0(col, "_", levels)
-          training_levels[[col]] <- levels[sub_cols %in% colnames(Z_cat_raw)]
-        }
-      }
+    if (length(cat_cols) > 0L) {
+      ohe <- .cat_cols_to_sparse_ohe(data, cat_cols, max_levels = 256L)
+      training_levels <- ohe$training_levels
+      Z_sp <- ohe$Z_sp
+      C_col <- ohe$C_col
+      if (length(C_col) > 0L) p_col <- C_col / N
     }
 
-    Z <- cbind(Z_num, Z_cat)
-    if (ncol(Z) == 0) return(list(valid = FALSE))
+    K <- length(p_col)
+    P_tot <- P_num + K
+    if (P_tot == 0L) return(list(valid = FALSE))
 
     grps <- .target_to_groups(data[[target_col]])
-    dt <- data.table::data.table(grp = grps, Z)
-    group_means <- dt[, lapply(.SD, mean), by = grp]
-    dt_mean <- group_means[dt[, .(grp)], on = "grp"]
-    Z_mean <- as.matrix(dt_mean[, -1, with = FALSE])
+    grps[is.na(grps)] <- "NA"
+    grp_f <- factor(grps)
+    G <- nlevels(grp_f)
+    g_idx <- as.integer(grp_f)
+    g_cnt <- as.numeric(tabulate(g_idx, nbins = G))
 
     tryCatch({
-      C <- max(2L, as.integer(round(log2(ncol(Z_mean)))))
-      nv <- min(C, ncol(Z_mean))
-      res <- svd(Z_mean, nu = 0, nv = nv)
-      list(v = res$v, mu = mu, sigma = sigma,
-           training_levels = training_levels, p_col = p_col,
-           num_cols = num_cols, cat_cols = cat_cols, valid = TRUE,
-           preds_cache = new.env(hash = TRUE, parent = emptyenv()))
+      W_num <- if (P_num > 0L) rowsum(Z_num, group = grp_f, reorder = TRUE) / sqrt(g_cnt) else NULL
+      W_cat <- if (K > 0L) {
+        S_raw <- if (inherits(Z_sp, "Matrix")) {
+          H_sp <- Matrix::sparseMatrix(i = seq_len(N), j = g_idx, x = 1.0, dims = c(N, G))
+          as.matrix(Matrix::crossprod(H_sp, Z_sp))
+        } else {
+          rowsum(Z_sp, group = grp_f, reorder = TRUE)
+        }
+        sweep((S_raw - tcrossprod(g_cnt, p_col)) / sqrt(g_cnt), 2L, sqrt(p_col), "/")
+      } else {
+        NULL
+      }
+
+      W <- if (!is.null(W_num) && !is.null(W_cat)) {
+        cbind(W_num, W_cat)
+      } else if (!is.null(W_num)) {
+        W_num
+      } else {
+        W_cat
+      }
+
+      C <- max(2L, as.integer(round(log2(ncol(W)))))
+      nv <- min(C, nrow(W), ncol(W))
+      if (nv < 1L) return(list(valid = FALSE))
+
+      res <- svd(W, nu = 0, nv = nv)
+      V <- res$v
+      V_num <- if (P_num > 0L) V[seq_len(P_num), , drop = FALSE] else matrix(0.0, nrow = 0L, ncol = nv)
+      V_cat <- if (K > 0L) V[P_num + seq_len(K), , drop = FALSE] else matrix(0.0, nrow = 0L, ncol = nv)
+      cat_proj <- if (K > 0L) .precompute_cat_proj(V_cat, p_col, p_col) else NULL
+
+      list(
+        v = V,
+        V_num = V_num,
+        cat_proj = cat_proj,
+        mu = mu,
+        sigma = sigma,
+        training_levels = training_levels,
+        p_col = p_col,
+        num_cols = num_cols,
+        cat_cols = cat_cols,
+        valid = TRUE,
+        preds_cache = new.env(hash = TRUE, parent = emptyenv())
+      )
     }, error = function(e) list(valid = FALSE))
   },
   apply_func = function(data, gene, state = NULL) {
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
+    if (nrow(data) == 0L) return(numeric(0))
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || !isTRUE(state$valid)) return(rep(0, nrow(data)))
 
     N_new <- nrow(data)
-    Z_num <- matrix(0, nrow = N_new, ncol = 0)
-    if (length(state$num_cols) > 0) {
-      scaled_res <- matrix_impute_and_scale(data[, state$num_cols, with = FALSE], stats = state)
-      Z_num <- scaled_res$X
-    }
-    Z_cat <- matrix(0, nrow = N_new, ncol = 0)
-    if (length(state$cat_cols) > 0 && length(state$p_col) > 0) {
-      cols_list <- list()
-      for (col in state$cat_cols) {
-        x <- as.character(data[[col]])
-        levels <- state$training_levels[[col]]
-        mat <- matrix(0, nrow = N_new, ncol = length(levels))
-        valid_idx <- which(!is.na(x) & x %in% levels)
-        if (length(valid_idx) > 0) {
-          x_fact <- factor(x, levels = levels)
-          mat[cbind(valid_idx, as.integer(x_fact[valid_idx]))] <- 1
+    compute <- function() {
+      nv <- ncol(state$v)
+      preds <- matrix(0.0, nrow = N_new, ncol = nv)
+      if (length(state$num_cols) > 0L) {
+        Z_num <- matrix_impute_and_scale(.extract_num_mat_dr(data, state$num_cols), stats = state)$X
+        V_num <- if (!is.null(state$V_num)) {
+          state$V_num
+        } else {
+          state$v[seq_len(length(state$num_cols)), , drop = FALSE]
         }
-        cols_list[[col]] <- mat
+        preds <- preds + Z_num %*% V_num
       }
-      Z_cat_raw <- do.call(cbind, cols_list)
-      Z_cat_centered <- sweep(Z_cat_raw, 2, state$p_col, "-")
-      Z_cat <- sweep(Z_cat_centered, 2, sqrt(state$p_col), "/")
+      if (length(state$cat_cols) > 0L && length(state$p_col) > 0L) {
+        cat_proj <- if (!is.null(state$cat_proj)) {
+          state$cat_proj
+        } else {
+          V_cat <- state$v[length(state$num_cols) + seq_len(length(state$p_col)), , drop = FALSE]
+          .precompute_cat_proj(V_cat, state$p_col, state$p_col)
+        }
+        preds <- preds + .project_cat_lookup(
+          data, state$cat_cols, state$training_levels, cat_proj$W_cat, cat_proj$offset
+        )
+      }
+      preds
     }
-    Z <- cbind(Z_num, Z_cat)
 
-    compute <- function() Z %*% state$v
     if (is.null(state$preds_cache)) {
       preds <- compute()
     } else {
-      x_key <- digest::digest(Z, algo = "xxhash64")
+      x_key <- .hash_dr_input(data, c(state$num_cols, state$cat_cols))
       if (exists(x_key, envir = state$preds_cache)) {
         preds <- get(x_key, envir = state$preds_cache)
       } else {

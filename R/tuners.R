@@ -17,7 +17,7 @@ make_tunable(
 make_tunable(
   base_model_name = "xgboost",
   param_ranges = list(
-    eta = list(type = "numeric", lower = 0.01, upper = 0.3, log = TRUE),
+    learning_rate = list(type = "numeric", lower = 0.01, upper = 0.3, log = TRUE),
     max_depth = list(type = "integer", lower = 3, upper = 10),
     subsample = list(type = "numeric", lower = 0.5, upper = 1.0),
     colsample_bytree = list(type = "numeric", lower = 0.5, upper = 1.0)
@@ -49,7 +49,7 @@ make_tunable(
   base_model_name = "lm",
   param_ranges = list(
     alpha = list(type = "numeric", lower = 0.0, upper = 1.0),
-    lambda = list(type = "numeric", lower = 1e-6, upper = 1.0, log = TRUE)
+    s = list(type = "discrete", values = c("lambda.min", "lambda.1se"))
   ),
   tuner_name = "lm_mbo"
 )
@@ -173,7 +173,6 @@ make_tunable(
   base_model_name = "spline_lm",
   param_ranges = list(
     alpha = list(type = "numeric", lower = 0.0, upper = 1.0),
-    lambda = list(type = "numeric", lower = 1e-6, upper = 10.0, log = TRUE),
     n_knots = list(type = "integer", lower = 3L, upper = 12L),
     degree = list(type = "integer", lower = 1L, upper = 3L)
   ),
@@ -184,7 +183,7 @@ make_tunable(
   base_model_name = "spline_lm",
   param_ranges = list(
     alpha = list(type = "numeric", lower = 0.0, upper = 1.0),
-    lambda = list(type = "numeric", lower = 1e-6, upper = 10.0, log = TRUE),
+    s = list(type = "discrete", values = c("lambda.min", "lambda.1se")),
     n_knots = list(type = "integer", lower = 3L, upper = 15L),
     degree = list(type = "discrete", values = c(1L, 2L, 3L)),
     include_linear = list(type = "discrete", values = c(TRUE, FALSE))

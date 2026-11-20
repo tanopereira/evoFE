@@ -119,7 +119,6 @@ sanitize_feature_matrix <- function(x, threads = default_threads(), cat_schema =
   threads <- as.integer(threads)
 
   was_df <- is.data.frame(x)
-  out_schema <- NULL
   if (was_df) {
     if (!is.null(cat_schema)) {
       x <- .align_cat_schema(x, cat_schema)
@@ -135,25 +134,28 @@ sanitize_feature_matrix <- function(x, threads = default_threads(), cat_schema =
         if (is_dt) data.table::set(x, j = cn, value = fac_v) else x[[cn]] <- fac_v
       }
     }
-    is_fac <- vapply(x, is.factor, logical(1))
-    cat_idx <- which(is_fac)
-    if (length(cat_idx) > 0L) {
-      cat_names <- names(x)[cat_idx]
-      if (is.null(cat_names)) cat_names <- paste0("V", cat_idx)
-      cat_lvls <- lapply(cat_idx, function(idx) levels(x[[idx]]))
-      names(cat_lvls) <- cat_names
-      cat_cards <- vapply(cat_lvls, length, integer(1))
-      out_schema <- list(
-        cols = as.integer(cat_idx),
-        names = as.character(cat_names),
-        levels = cat_lvls,
-        cardinalities = cat_cards
-      )
-    }
   }
 
   res <- rcpp_sanitize_feature_matrix(x, threads)
   if (is.null(res)) {
+    out_schema <- NULL
+    if (was_df) {
+      is_fac <- vapply(x, is.factor, logical(1))
+      cat_idx <- which(is_fac)
+      if (length(cat_idx) > 0L) {
+        cat_names <- names(x)[cat_idx]
+        if (is.null(cat_names)) cat_names <- paste0("V", cat_idx)
+        cat_lvls <- lapply(cat_idx, function(idx) levels(x[[idx]]))
+        names(cat_lvls) <- cat_names
+        cat_cards <- vapply(cat_lvls, length, integer(1))
+        out_schema <- list(
+          cols = as.integer(cat_idx),
+          names = as.character(cat_names),
+          levels = cat_lvls,
+          cardinalities = cat_cards
+        )
+      }
+    }
     if (!is.matrix(x)) {
       x <- if (is.data.frame(x)) data.matrix(x) else as.matrix(x)
     }
@@ -161,13 +163,14 @@ sanitize_feature_matrix <- function(x, threads = default_threads(), cat_schema =
       storage.mode(x) <- "double"
     }
     res <- rcpp_sanitize_feature_matrix(x, threads)
+    if (!is.null(res) && !is.null(out_schema)) {
+      attr(res, "cat_schema") <- out_schema
+    }
   }
 
-  if (!was_df && is.null(out_schema) && !is.null(cat_schema) && !is.null(cat_schema$cols) && length(cat_schema$cols) > 0L) {
-    out_schema <- cat_schema
-  }
-  if (!is.null(res) && !is.null(out_schema)) {
-    attr(res, "cat_schema") <- out_schema
+  if (!was_df && is.null(attr(res, "cat_schema", exact = TRUE)) &&
+      !is.null(cat_schema) && !is.null(cat_schema$cols) && length(cat_schema$cols) > 0L) {
+    attr(res, "cat_schema") <- cat_schema
   }
   res
 }
@@ -476,7 +479,13 @@ apply_complexity_penalty <- function(raw_score,
     )
     ind$penalty <- pen
     if (task == "regression") {
-      ind$fitness <- if (raw_score <= 0) raw_score * (1 + pen) else raw_score * (1 - pen)
+      ceil_val <- metric_ideal_ceiling(metric, task)
+      if (!is.null(ceil_val) && is.finite(ceil_val) && ceil_val > 0) {
+        error_gap <- max(0.0, ceil_val - raw_score)
+        ind$fitness <- raw_score - error_gap * pen
+      } else {
+        ind$fitness <- if (raw_score <= 0) raw_score * (1 + pen) else raw_score * (1 - pen)
+      }
     } else {
       error_gap <- max(0, min(1.0, 1.0 - raw_score))
       ind$fitness <- raw_score - error_gap * pen
@@ -569,6 +578,11 @@ matrix_impute_and_scale <- function(X, stats = NULL) {
   if (ncol(X) == 0L || nrow(X) == 0L) {
     return(list(X = X, stats = stats, mu = numeric(0), sigma = numeric(0)))
   }
+  if (!is.double(X)) storage.mode(X) <- "double"
+  bad_all <- !is.finite(X)
+  if (any(bad_all)) {
+    X[bad_all] <- NA_real_
+  }
 
   if (is.null(stats)) {
     mu <- colMeans(X, na.rm = TRUE)
@@ -587,7 +601,7 @@ matrix_impute_and_scale <- function(X, stats = NULL) {
   }
 
   for (j in seq_len(ncol(X))) {
-    bad_idx <- is.na(X[, j]) | !is.finite(X[, j])
+    bad_idx <- is.na(X[, j])
     if (any(bad_idx)) {
       X[bad_idx, j] <- mu[j]
     }
@@ -1173,17 +1187,16 @@ rank_transform_predictions <- function(p) {
         ik <- ik[ik > bmin + 1e-12 & ik < bmax - 1e-12]
         if (length(ik) > n_knots && n_knots > 0L) ik <- ik[seq_len(n_knots)]
         deg_eff <- max(1L, min(degree, u_n - 1L))
-        B <- tryCatch(
-          splines::bs(vs, knots = ik, degree = deg_eff,
-                      Boundary.knots = c(bmin, bmax), intercept = FALSE),
+        full_knots <- c(rep(bmin, deg_eff + 1L), ik, rep(bmax, deg_eff + 1L))
+        sp_full <- tryCatch(
+          splines::splineDesign(knots = full_knots, x = vs, ord = deg_eff + 1L,
+                                outer.ok = TRUE, sparse = TRUE),
           error = function(e) NULL
         )
-        if (!is.null(B) && ncol(B) > 0L) {
+        if (!is.null(sp_full) && ncol(sp_full) > 1L) {
           has_spline <- TRUE
           knots_vec <- ik
-          B_mat <- unclass(B)
-          dimnames(B_mat) <- NULL
-          sp_B <- .to_dgc(B_mat)
+          sp_B <- methods::as(sp_full[, -1L, drop = FALSE], "dgCMatrix")
         }
       }
 
@@ -1262,11 +1275,10 @@ rank_transform_predictions <- function(p) {
     }
     if (isTRUE(sp$has_spline)) {
       vs_clamp <- pmin(pmax(vs, sp$bmin), sp$bmax)
-      B <- splines::bs(vs_clamp, knots = sp$knots, degree = sp$degree,
-                       Boundary.knots = c(sp$bmin, sp$bmax), intercept = FALSE)
-      B_mat <- unclass(B)
-      dimnames(B_mat) <- NULL
-      blocks[[length(blocks) + 1L]] <- .to_dgc(B_mat)
+      full_knots <- c(rep(sp$bmin, sp$degree + 1L), sp$knots, rep(sp$bmax, sp$degree + 1L))
+      sp_full <- splines::splineDesign(knots = full_knots, x = vs_clamp,
+                                       ord = sp$degree + 1L, outer.ok = TRUE, sparse = TRUE)
+      blocks[[length(blocks) + 1L]] <- methods::as(sp_full[, -1L, drop = FALSE], "dgCMatrix")
     }
   }
   for (cs in state$cat_specs) {
