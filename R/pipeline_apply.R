@@ -129,7 +129,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
     } else {
       new_col_train <- NULL
       if (!is.null(target_col) && is_supervised && !is.null(state)) {
-        if (gene$transformer_name == "target_encode_multiclass" && !is.null(state$loo_train_list)) {
+        if (!is.null(state$loo_train_list)) {
           comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
           if (comp_idx <= length(state$loo_train_list) && length(state$loo_train_list[[comp_idx]]) == nrow(train_data)) {
             new_col_train <- state$loo_train_list[[comp_idx]]

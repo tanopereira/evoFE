@@ -185,8 +185,8 @@ test_that("evaluate_pop fits unsupervised transformers on full dataset when shar
   expect_true(cached_key %in% ls(state_cache))
   cached_state <- get(cached_key, envir = state_cache)
   # Global state center and scale match the full 100-row dataset
-  expect_equal(unname(cached_state$model$center), unname(full_pca$center), tolerance = 1e-6)
-  expect_equal(unname(cached_state$model$scale), unname(full_pca$scale), tolerance = 1e-6)
+  expect_equal(unname(cached_state$mu), unname(full_pca$center), tolerance = 1e-6)
+  expect_equal(unname(cached_state$sigma), unname(full_pca$scale), tolerance = 1e-6)
 })
 
 test_that("global_unsupervised slices subsets by .row_id and persists in full_data", {

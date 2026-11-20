@@ -102,8 +102,8 @@ test_that("numeric_freq learns frequency counts and projects to unseen test data
   # Train counts: 500 -> 3, 1200 -> 2, 300 -> 1
   expect_equal(res$train[[g_freq$output_col]], c(3, 3, 3, 2, 2, 1))
 
-  # Test counts: 500 -> 3, 1200 -> 2, 9999 -> median of (1, 2, 3) = 2
-  expect_equal(res$val[[g_freq$output_col]], c(3, 2, 2))
+  # Test counts: 500 -> 3, 1200 -> 2, 9999 -> unseen maps to 0.0
+  expect_equal(res$val[[g_freq$output_col]], c(3, 2, 0))
 })
 
 

@@ -1,3 +1,25 @@
+#' Fill Missing Feature Columns Using Categorical Schema Levels or Zero
+#'
+#' @keywords internal
+#' @noRd
+.fill_missing_features <- function(dt, features, cat_schema = NULL) {
+  missing_feats <- setdiff(features, names(dt))
+  if (length(missing_feats) == 0L) return(dt)
+  cat_names <- if (!is.null(cat_schema) && !is.null(cat_schema$names)) cat_schema$names else character(0L)
+  cs_levels <- if (!is.null(cat_schema)) cat_schema$levels else NULL
+  n_rows <- nrow(dt)
+  for (mf in missing_feats) {
+    is_cat <- (mf %in% cat_names) || (!is.null(cs_levels) && mf %in% names(cs_levels))
+    if (is_cat) {
+      lvls_mf <- if (!is.null(cs_levels) && mf %in% names(cs_levels)) cs_levels[[mf]] else character(0L)
+      dt[, (mf) := factor(rep(NA_character_, n_rows), levels = lvls_mf)]
+    } else {
+      dt[, (mf) := 0.0]
+    }
+  }
+  dt
+}
+
 #' Apply feature engineering recipe to new data
 #'
 #' @param object An evo_recipe object
@@ -37,12 +59,8 @@ predict.evo_recipe <- function(object, newdata, ...) {
   applied_ind <- res$ind
 
   features <- extract_individual_features(applied_ind, target_col = object$target_col, unique = TRUE)
-  missing_feats <- setdiff(features, names(res$train))
-  if (length(missing_feats) > 0L) {
-    for (mf in missing_feats) {
-      res$train[, (mf) := 0.0]
-    }
-  }
+  cs <- if (!is.null(object$cat_schema)) object$cat_schema else applied_ind$cat_schema
+  res$train <- .fill_missing_features(res$train, features, cat_schema = cs)
   res$train[, features, with = FALSE]
 }
 
@@ -80,12 +98,27 @@ predict.evo_ensemble <- function(object, newdata, ...) {
     all_features <- union(all_features, feats_i)
   }
 
-  missing_features <- setdiff(all_features, names(out_dt))
-  if (length(missing_features) > 0L) {
-    for (mf in missing_features) {
-      out_dt[, (mf) := 0.0]
+  combined_cat_schema <- NULL
+  if (!is.null(object$active_cat_schemas) && length(object$active_cat_schemas) > 0L) {
+    all_cat_names <- character(0L)
+    all_cat_levels <- list()
+    for (cs_entry in object$active_cat_schemas) {
+      if (!is.null(cs_entry) && !is.null(cs_entry$names)) {
+        all_cat_names <- union(all_cat_names, cs_entry$names)
+      }
+      if (!is.null(cs_entry) && !is.null(cs_entry$levels)) {
+        for (nm in names(cs_entry$levels)) {
+          if (is.null(all_cat_levels[[nm]])) {
+            all_cat_levels[[nm]] <- cs_entry$levels[[nm]]
+          }
+        }
+      }
+    }
+    if (length(all_cat_names) > 0L || length(all_cat_levels) > 0L) {
+      combined_cat_schema <- list(names = all_cat_names, levels = all_cat_levels)
     }
   }
+  out_dt <- .fill_missing_features(out_dt, all_features, cat_schema = combined_cat_schema)
   out_dt[, all_features, with = FALSE]
 }
 
@@ -257,18 +290,7 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
       } else {
         NULL
       }
-      missing_feats <- setdiff(features, names(res_i$train))
-      if (length(missing_feats) > 0L) {
-        cat_names_i <- if (!is.null(cs_i) && !is.null(cs_i$names)) cs_i$names else character(0)
-        for (mf in missing_feats) {
-          if (mf %in% cat_names_i) {
-            lvls_mf <- cs_i$levels[[mf]]
-            res_i$train[, (mf) := factor(rep(NA_character_, nrow(res_i$train)), levels = lvls_mf)]
-          } else {
-            res_i$train[, (mf) := 0.0]
-          }
-        }
-      }
+      res_i$train <- .fill_missing_features(res_i$train, features, cat_schema = cs_i)
       feat_dt <- res_i$train[, features, with = FALSE]
       x_new <- .sanitize_feature_matrix(feat_dt, threads = th, cat_schema = cs_i)
 

@@ -203,15 +203,20 @@ testthat::test_that("pooled_target_encode, target_quantile_encode LOO and strict
     y = c(100.0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14)
   )
 
+  folds <- evoFE:::.make_oof_folds(dt$y, data = dt)
   g_pte <- create_gene("pooled_target_encode", "cat")
   r_pte <- apply_gene(g_pte, data.table::copy(dt), data.table::copy(dt), target_col = "y", validate_genes = FALSE)
-  expect_equal(r_pte$train[[g_pte$output_col]][1], mean(dt$y), tolerance = 1e-10)
+  expect_equal(r_pte$train[[g_pte$output_col]][1], mean(dt$y[folds != folds[1]]), tolerance = 1e-10)
   expect_gt(r_pte$val[[g_pte$output_col]][1], r_pte$train[[g_pte$output_col]][1])
 
   g_tqe <- create_gene("target_quantile_encode", "cat")
   g_tqe$params$q <- 0.5
   r_tqe <- apply_gene(g_tqe, data.table::copy(dt), data.table::copy(dt), target_col = "y", validate_genes = FALSE)
-  expect_equal(r_tqe$train[[g_tqe$output_col]][1], stats::median(dt$y), tolerance = 1e-10)
+  expect_equal(
+    r_tqe$train[[g_tqe$output_col]][1],
+    as.numeric(stats::quantile(dt$y[folds != folds[1]], probs = 0.5, names = FALSE)),
+    tolerance = 1e-10
+  )
   expect_gt(r_tqe$val[[g_tqe$output_col]][1], r_tqe$train[[g_tqe$output_col]][1])
 
   # Strict metric validation rejects unknown metrics instead of silently falling back

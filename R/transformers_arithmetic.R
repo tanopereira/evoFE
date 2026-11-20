@@ -445,3 +445,26 @@ evo_transformers$row_na_count <- create_transformer(
   allow_replace = FALSE
 )
 
+evo_transformers$signed_log <- create_transformer(
+  name = "signed_log",
+  type = "unary",
+  input_type = "numeric",
+  apply_func = function(data, gene, state = NULL) {
+    x <- as.numeric(data[[gene$input_cols[1]]])
+    sign(x) * log1p(abs(x))
+  },
+  name_generator = function(gene) .gene_col_name(gene, "slog")
+)
+
+evo_transformers$is_na <- create_transformer(
+  name = "is_na",
+  type = "unary",
+  input_type = "any",
+  output_type = "numeric",
+  apply_func = function(data, gene, state = NULL) {
+    v <- data[[gene$input_cols[1]]]
+    as.numeric(if (is.numeric(v)) !is.finite(v) else is.na(v))
+  },
+  name_generator = function(gene) .gene_col_name(gene, "isna")
+)
+

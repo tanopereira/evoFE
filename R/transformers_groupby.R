@@ -409,3 +409,23 @@ evo_transformers$groupby_nunique <- create_transformer(
   apply_func = .apply_groupby_lookup,
   name_generator = function(gene) .gene_col_name(gene, "gbnu")
 )
+
+# Group-by Valid Observation Count (cat1 -> count of finite numeric observations)
+evo_transformers$groupby_count <- create_transformer(
+  name = "groupby_count",
+  type = "mixed_binary",
+  input_type = "mixed",
+  fit_func = function(data, gene, target_col = NULL) {
+    input_cols <- gene$input_cols
+    cat_col <- input_cols[1]
+    num_col <- input_cols[2]
+    c_val <- as.character(data[[cat_col]])
+    c_val[is.na(c_val)] <- ".__NA__"
+    dt <- data.table::data.table(c = c_val, n = .to_numeric(data[[num_col]]))
+    mapping <- dt[, .(val = as.numeric(sum(is.finite(n)))), by = c]
+    data.table::setkey(mapping, c)
+    list(mapping = mapping, default_val = 0)
+  },
+  apply_func = .apply_groupby_lookup,
+  name_generator = function(gene) .gene_col_name(gene, "gbcnt")
+)

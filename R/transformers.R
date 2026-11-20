@@ -293,6 +293,20 @@ is_verbose <- function() {
   suppressWarnings(as.numeric(as.character(x)))
 }
 
+.extract_numeric_matrix <- function(data, cols) {
+  if (length(cols) == 0L) {
+    return(matrix(numeric(0), nrow = nrow(data), ncol = 0L))
+  }
+  sub_df <- if (data.table::is.data.table(data)) {
+    data[, cols, with = FALSE]
+  } else {
+    data[, cols, drop = FALSE]
+  }
+  x <- data.matrix(sub_df)
+  if (!is.double(x)) storage.mode(x) <- "double"
+  x
+}
+
 .is_datetime_col <- function(x) {
   if (inherits(x, c("POSIXt", "Date"))) {
     return(TRUE)
@@ -448,7 +462,7 @@ is_verbose <- function() {
 #' Sample initial parameters for a transformer
 #' @keywords internal
 #' @noRd
-sample_transformer_params <- function(transformer_name, input_cols = character(0)) {
+sample_transformer_params <- function(transformer_name, input_cols = character(0), num_class = NULL, data = NULL) {
   params <- list()
   if (transformer_name %in% c("pca", "truncated_svd", "umap")) {
     C <- max(2L, as.integer(round(log2(length(input_cols)))))
@@ -457,7 +471,13 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
       params$n_neighbors <- max(2L, stats::rpois(1, 15))
       params$dens_scale <- round(stats::runif(1, 0, 1), 2)
     }
-  } else if (transformer_name %in% c("similarity_encode", "mca", "famd", "between_group_pca", "supervised_bgpca", "supervised_mca", "supervised_famd")) {
+  } else if (transformer_name == "supervised_bgpca") {
+    C <- max(1L, min(4L, as.integer(round(log2(max(2L, length(input_cols)))))))
+    if (!is.null(num_class) && is.numeric(num_class) && num_class >= 2L) {
+      C <- min(C, max(1L, as.integer(num_class) - 1L))
+    }
+    params$comp_idx <- .sample_one(seq_len(C))
+  } else if (transformer_name %in% c("similarity_encode", "mca", "famd", "between_group_pca", "supervised_mca", "supervised_famd")) {
     params$comp_idx <- .sample_one(1:5)
   } else if (transformer_name == "minhash_encode") {
     params$comp_idx <- .sample_one(1:8)
@@ -477,7 +497,13 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
       params$gini_threshold <- round(stats::runif(1, 0.1, 0.9), 2)
     }
   } else if (transformer_name == "one_hot_encode") {
-    params$comp_idx <- .sample_one(1:6)
+    if (!is.null(data) && length(input_cols) >= 1L && input_cols[1L] %in% names(data)) {
+      k_obs <- length(unique(stats::na.omit(data[[input_cols[1L]]])))
+      cands <- if (k_obs <= 2L) seq_len(max(1L, k_obs)) else c(seq_len(min(5L, k_obs)), 6L)
+      params$comp_idx <- .sample_one(cands)
+    } else {
+      params$comp_idx <- .sample_one(1:6)
+    }
   } else if (transformer_name == "genie") {
     params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
     params$gini_threshold <- round(stats::runif(1, 0.1, 0.9), 2)
@@ -499,7 +525,11 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
   } else if (transformer_name %in% c("round_transform", "decimal_digit")) {
     params$digits <- .sample_one(.transformer_discrete_param_space(transformer_name, "digits"))
   } else if (transformer_name == "target_encode_multiclass") {
-    params$comp_idx <- .sample_one(1:5)
+    if (!is.null(num_class) && is.numeric(num_class) && num_class >= 2L) {
+      params$comp_idx <- .sample_one(seq_len(as.integer(num_class)))
+    } else {
+      params$comp_idx <- .sample_one(1:5)
+    }
   } else if (transformer_name == "power") {
     params$p <- .sample_one(.transformer_discrete_param_space(transformer_name, "p"))
   } else if (transformer_name == "displaced_log") {

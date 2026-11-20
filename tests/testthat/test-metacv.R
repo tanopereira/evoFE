@@ -572,14 +572,14 @@ test_that("UMAP refits state when target_col is provided instead of reusing stal
   })
   expect_true(!is.null(res1$gene$state$model))
   expect_equal(nrow(res1$gene$state$x_train), 25)
-  expect_true(mean(res1$gene$state$x_train[, "x1"]) < 10)
+  expect_true(res1$gene$state$mu[["x1"]] < 10)
 
   # Applying to d2 with target_col MUST refit the manifold on d2 rather than reusing d1
   res2 <- withr::with_options(list(evoFE.redundancy_cor_threshold = 1.0), {
     apply_gene(res1$gene, d2, val_data = NULL, target_col = "y")
   })
   expect_true(!is.null(res2$gene$state$model))
-  expect_true(mean(res2$gene$state$x_train[, "x1"]) > 50)
+  expect_true(res2$gene$state$mu[["x1"]] > 50)
 })
 
 test_that("MetaCV with full_individual migration executes cleanly without state contamination", {

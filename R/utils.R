@@ -1120,6 +1120,41 @@ rank_transform_predictions <- function(p) {
   )
 }
 
+#' Select Top-K Most Frequent Categorical Codes for Bounded OHE
+#'
+#' @keywords internal
+#' @noRd
+.select_top_cat_codes <- function(x_col, card, max_cat_levels) {
+  card <- max(0L, as.integer(card))
+  max_cat_levels <- max(1L, as.integer(max_cat_levels))
+  if (card <= max_cat_levels) {
+    return(list(K_keep = card, keep_codes = NULL))
+  }
+  code <- suppressWarnings(as.integer(floor(x_col)))
+  valid <- !is.na(code) & code >= 1L & code <= card
+  cnt <- tabulate(code[valid], nbins = card)
+  ord <- order(-cnt, seq_len(card))
+  keep_codes <- as.integer(ord[seq_len(max_cat_levels)])
+  list(K_keep = length(keep_codes), keep_codes = keep_codes)
+}
+
+#' Map Raw 1-Based Categorical Codes to Top-K Indices + Catch-All Bin
+#'
+#' @keywords internal
+#' @noRd
+.map_cat_codes <- function(x_col, K_keep, keep_codes = NULL) {
+  K_keep <- as.integer(K_keep)
+  code <- suppressWarnings(as.integer(floor(x_col)))
+  if (!is.null(keep_codes)) {
+    m <- match(code, keep_codes)
+    m[is.na(m)] <- K_keep + 1L
+    return(as.integer(m))
+  }
+  bad <- is.na(code) | code < 1L | code > K_keep
+  code[bad] <- K_keep + 1L
+  as.integer(code)
+}
+
 #' Build Sparse B-Spline + Categorical OHE Design Matrix
 #'
 #' @keywords internal
@@ -1229,16 +1264,22 @@ rank_transform_predictions <- function(p) {
     cat_specs <- list()
     for (idx_c in seq_along(cat_set)) {
       j <- cat_set[idx_c]
-      K_keep <- min(cat_info$cardinalities[idx_c], max_cat_levels)
-      code <- suppressWarnings(as.integer(floor(x[, j])))
-      bad <- is.na(code) | code < 1L | code > K_keep
-      code[bad] <- K_keep + 1L
-      sp_cat <- Matrix::sparseMatrix(i = seq_len(n), j = code, x = 1.0,
-                                     dims = c(n, K_keep + 1L))
+      sel <- .select_top_cat_codes(x[, j], cat_info$cardinalities[idx_c], max_cat_levels)
+      K_keep <- sel$K_keep
+      sp_cat <- if (n > 0L) {
+        code <- .map_cat_codes(x[, j], K_keep, sel$keep_codes)
+        Matrix::sparseMatrix(i = seq_len(n), j = code, x = 1.0, dims = c(n, K_keep + 1L))
+      } else {
+        Matrix::sparseMatrix(i = integer(0L), j = integer(0L), x = numeric(0L), dims = c(0L, K_keep + 1L))
+      }
       blocks[[length(blocks) + 1L]] <- sp_cat
       col_group <- c(col_group, rep(j, K_keep + 1L))
       out_names <- c(out_names, paste0(in_names[j], "__cat", seq_len(K_keep + 1L)))
-      cat_specs[[length(cat_specs) + 1L]] <- list(orig_col = j, K_keep = K_keep)
+      cat_specs[[length(cat_specs) + 1L]] <- list(
+        orig_col = j,
+        K_keep = K_keep,
+        keep_codes = sel$keep_codes
+      )
     }
 
     design <- if (length(blocks) > 0L) {
@@ -1283,12 +1324,13 @@ rank_transform_predictions <- function(p) {
   }
   for (cs in state$cat_specs) {
     K_keep <- cs$K_keep
-    code <- suppressWarnings(as.integer(floor(x[, cs$orig_col])))
-    bad <- is.na(code) | code < 1L | code > K_keep
-    code[bad] <- K_keep + 1L
-    blocks[[length(blocks) + 1L]] <- Matrix::sparseMatrix(
-      i = seq_len(n), j = code, x = 1.0, dims = c(n, K_keep + 1L)
-    )
+    sp_cat <- if (n > 0L) {
+      code <- .map_cat_codes(x[, cs$orig_col], K_keep, cs$keep_codes)
+      Matrix::sparseMatrix(i = seq_len(n), j = code, x = 1.0, dims = c(n, K_keep + 1L))
+    } else {
+      Matrix::sparseMatrix(i = integer(0L), j = integer(0L), x = numeric(0L), dims = c(0L, K_keep + 1L))
+    }
+    blocks[[length(blocks) + 1L]] <- sp_cat
   }
 
   design <- if (length(blocks) > 0L) {

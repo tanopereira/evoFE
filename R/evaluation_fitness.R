@@ -417,6 +417,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           y_val_raw = val_fold_feat[[target_col]],
           fold_idx = fi,
           tt_state = tt_state_fi,
+          use_smearing = use_smear,
           cat_schema = fold_cat_schema,
           offset_args = fold_offset_pair
         )
@@ -522,6 +523,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         if (!is.null(res_model$best_params)) {
           ind$best_params <- res_model$best_params
         }
+        if (!is.null(res_model$best_lambda) && is.numeric(res_model$best_lambda) &&
+            length(res_model$best_lambda) == 1L && is.finite(res_model$best_lambda) &&
+            res_model$best_lambda > 0) {
+          if (is.null(ind$best_params)) ind$best_params <- list()
+          if (is.null(ind$best_params$lambda)) ind$best_params$lambda <- as.numeric(res_model$best_lambda)
+        }
 
         eval_entry <- get_evaluator(evaluator)
         for (i in seq_along(valid_fold_data)) {
@@ -530,12 +537,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           res_m <- res_model$fold_res[[i]]
           preds_trans <- res_m$predictions
           preds <- preds_trans
-          tt_st <- fd$tt_state
+          tt_st <- if (!is.null(res_m$tt_state)) res_m$tt_state else fd$tt_state
           if (use_tt && !is.null(tt_st)) {
             if (length(fd$val_idx) == length(preds_trans)) {
               oof_preds_trans[fd$val_idx] <- preds_trans
             }
-            if (isTRUE(use_smear)) {
+            if (isTRUE(use_smear) && is.null(res_m$tt_state)) {
               tt_st <- .estimate_model_train_smearing(
                 tt_st, evaluator, res_m$model, fd$x_train,
                 fd$y_train_raw, task = task, threads = threads

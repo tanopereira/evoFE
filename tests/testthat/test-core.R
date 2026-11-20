@@ -1963,15 +1963,17 @@ test_that("pooled_target_encode transformer works correctly", {
   # var_A = 10/9 * (0.8 * 0.2) = 0.1777778
   # var_B = 10/9 * (0.3 * 0.7) = 0.2333333
   # pooled within variance (var_within) = (9 * var_A + 9 * var_B) / 18 = 0.2055556
-  # between variance (var_between) = var(c(0.8, 0.3)) = 0.125
-  # k = 0.2055556 / 0.125 = 1.644444
-  # Out-of-sample (val): A smoothed = (10 * 0.8 + k * 0.55) / (10 + k) = 0.7646946
-  #                      B smoothed = (10 * 0.3 + k * 0.55) / (10 + k) = 0.3353054
+  # between variance via exact unbalanced ANOVA moments:
+  #   MSB = (10 * (0.8 - 0.55)^2 + 10 * (0.3 - 0.55)^2) / 1 = 1.25
+  #   var_between = (MSB - var_within) / 10 = (1.25 - 0.2055556) / 10 = 0.1044444
+  # k = 0.2055556 / 0.1044444 = 1.968085
+  # Out-of-sample (val): A smoothed = (10 * 0.8 + k * 0.55) / (10 + k) = 0.7588869
+  #                      B smoothed = (10 * 0.3 + k * 0.55) / (10 + k) = 0.3411131
   # In-sample OOF (train): computed out-of-fold (strictly leak-free across target values within each fold)
   val_a <- res$val[[gene$output_col]][1]
   val_b <- res$val[[gene$output_col]][11]
-  expect_equal(val_a, 0.7646946, tolerance = 1e-5)
-  expect_equal(val_b, 0.3353054, tolerance = 1e-5)
+  expect_equal(val_a, 0.7588869, tolerance = 1e-5)
+  expect_equal(val_b, 0.3411131, tolerance = 1e-5)
   tr_vals <- res$train[[gene$output_col]]
   expect_true(all(tr_vals >= 0 & tr_vals <= 1))
   expect_gt(mean(tr_vals[1:10]), mean(tr_vals[11:20]))
@@ -3350,4 +3352,313 @@ test_that("Stage 4 Gen-0 retains and reuses fold_models when bag_folds = TRUE", 
   expect_length(p_single, 15L)
   expect_true(all(is.finite(p_bag)) && all(is.finite(p_single)))
 })
+
+test_that("Batch 3A: make_tunable use_fold_data smearing, best_lambda, and TreeSHAP importances work", {
+  skip_if_not_installed("mlr3mbo")
+  skip_if_not_installed("paradox")
+  skip_if_not_installed("bbotk")
+  skip_if_not_installed("glmnet")
+  skip_if_not_installed("lightgbm")
+
+  set.seed(101)
+  n <- 90L
+  dat <- data.table::data.table(
+    x1 = stats::rnorm(n),
+    x2 = stats::rnorm(n),
+    x3 = stats::rnorm(n)
+  )
+  dat[, y := exp(1.2 + 0.9 * x1 - 0.5 * x2 + stats::rnorm(n, sd = 0.25))]
+
+  # 1. lm_mbo during evolution preserves best_lambda & non-NULL importances with log1p smearing
+  ind_lm <- create_individual(list(), numeric_cols = c("x1", "x2", "x3"))
+  eval_lm <- evaluate_fitness(
+    ind_lm, dat, target_col = "y", task = "regression",
+    evaluator = "lm_mbo", metric = "rmse", cv_folds = 3L,
+    target_transform = "log1p",
+    mbo_iters = 2L, mbo_init_design = 3L, threads = 1L,
+    verbose = FALSE
+  )
+  expect_true(is.finite(eval_lm$fitness))
+  expect_true(!is.null(eval_lm$importances))
+  expect_true(all(c("x1", "x2", "x3") %in% names(eval_lm$importances)))
+  expect_true(is.numeric(eval_lm$best_params$lambda) && eval_lm$best_params$lambda > 0)
+
+  # 2. lightgbm_mbo with use_fold_data + log1p smearing extracts post-MBO TreeSHAP importances
+  ind_lgb <- create_individual(list(), numeric_cols = c("x1", "x2", "x3"))
+  eval_lgb <- evaluate_fitness(
+    ind_lgb, dat, target_col = "y", task = "regression",
+    evaluator = "lightgbm_mbo", metric = "rmse", cv_folds = 3L,
+    target_transform = "log1p",
+    mbo_iters = 1L, mbo_init_design = 2L, nrounds = 20L, learning_rate = 0.1,
+    threads = 1L, verbose = FALSE
+  )
+  expect_true(is.finite(eval_lgb$fitness))
+  expect_true(!is.null(eval_lgb$importances))
+  expect_gt(eval_lgb$importances[["x1"]], 0)
+
+  # 3. Stage 4 defaults compute_importances = FALSE (overridable by custom_evaluator_args)
+  cfg_fast <- evoFE:::.competition_preset_config("fast")
+  s4_def <- evoFE:::.evaluator_stage_args("lightgbm_mbo", stage = 4L, cfg = cfg_fast, n_rows = 100L)
+  expect_identical(s4_def$compute_importances, FALSE)
+  s4_ovr <- evoFE:::.evaluator_stage_args(
+    "lightgbm_mbo", stage = 4L, cfg = cfg_fast, n_rows = 100L,
+    custom_evaluator_args = list(stage4 = list(lightgbm_mbo = list(compute_importances = TRUE)))
+  )
+  expect_identical(s4_ovr$compute_importances, TRUE)
+})
+
+test_that("Batch 3A: supervised_bgpca/mca/famd use K-fold OOF, rank cap (G - 1), and prune excess comp_idx", {
+  set.seed(202)
+  n <- 120L
+  df_mc <- data.table::data.table(
+    x1 = stats::rnorm(n),
+    x2 = stats::rnorm(n),
+    x3 = stats::rnorm(n),
+    c1 = factor(sample(c("A", "B", "C", "D"), n, replace = TRUE)),
+    c2 = factor(sample(c("X", "Y", "Z"), n, replace = TRUE)),
+    y_mc = factor(sample(c("c1", "c2", "c3"), n, replace = TRUE)),
+    y_bin = sample(0:1, n, replace = TRUE)
+  )
+
+  # Multiclass G = 3 -> rank <= G - 1 = 2 and K-fold OOF loo_train_list populated
+  for (tname in c("supervised_bgpca", "supervised_mca", "supervised_famd")) {
+    in_c <- switch(tname,
+      supervised_bgpca = c("x1", "x2", "x3"),
+      supervised_mca   = c("c1", "c2"),
+      supervised_famd  = c("x1", "x2", "c1", "c2")
+    )
+    g1 <- create_gene(tname, in_c)
+    g1$params$comp_idx <- 1L
+    st_mc <- evo_transformers[[tname]]$fit_func(df_mc, g1, "y_mc")
+    expect_true(isTRUE(st_mc$valid))
+    expect_lte(ncol(st_mc$v), 2L)
+    expect_true(!is.null(st_mc$loo_train_list))
+    expect_length(st_mc$loo_train_list, ncol(st_mc$v))
+    expect_length(st_mc$loo_train_list[[1L]], n)
+
+    # Binary G = 2 -> rank <= 1; comp_idx = 2 returns zeros and is pruned when allow_prune = TRUE
+    g2 <- create_gene(tname, in_c)
+    g2$params$comp_idx <- 2L
+    st_bin <- evo_transformers[[tname]]$fit_func(df_mc, g2, "y_bin")
+    expect_true(isTRUE(st_bin$valid))
+    expect_equal(ncol(st_bin$v), 1L)
+    out2 <- evo_transformers[[tname]]$apply_func(df_mc[1:20, ], g2, st_bin)
+    expect_equal(out2, rep(0.0, 20L))
+
+    num_in <- intersect(in_c, c("x1", "x2", "x3"))
+    cat_in <- intersect(in_c, c("c1", "c2"))
+    ind_bin <- create_individual(list(g2), numeric_cols = num_in, categorical_cols = cat_in)
+    res_pruned <- apply_individual(ind_bin, shallow_copy_dt(df_mc), target_col = "y_bin", allow_prune = TRUE)
+    expect_length(res_pruned$ind$genes, 0L)
+  }
+})
+
+test_that("Batch 3A: pca zero-var guard and mst_score/genie/truncated_svd scale invariance", {
+  set.seed(303)
+  n <- 100L
+  df_base <- data.table::data.table(
+    a = stats::rnorm(n),
+    b = stats::rnorm(n),
+    c_const = rep(7.0, n),
+    y = stats::rnorm(n)
+  )
+  df_scaled <- data.table::copy(df_base)
+  df_scaled[, b := b * 1e5]
+
+  g_pca <- create_gene("pca", c("a", "b", "c_const"))
+  g_pca$params$comp_idx <- 1L
+  r_pca <- apply_gene(g_pca, shallow_copy_dt(df_base), shallow_copy_dt(df_base[1:10, ]), target_col = "y")
+  expect_true(all(is.finite(r_pca$train[[g_pca$output_col]])))
+  expect_true(all(is.finite(r_pca$val[[g_pca$output_col]])))
+
+  for (tname in c("mst_score", "truncated_svd")) {
+    g <- create_gene(tname, c("a", "b"))
+    r1 <- apply_gene(g, shallow_copy_dt(df_base), shallow_copy_dt(df_base[1:25, ]), target_col = "y")
+    r2 <- apply_gene(g, shallow_copy_dt(df_scaled), shallow_copy_dt(df_scaled[1:25, ]), target_col = "y")
+    expect_equal(abs(r1$train[[g$output_col]]), abs(r2$train[[g$output_col]]), tolerance = 1e-5)
+    expect_equal(abs(r1$val[[g$output_col]]), abs(r2$val[[g$output_col]]), tolerance = 1e-5)
+  }
+
+  skip_if_not_installed("genieclust")
+  g_genie <- create_gene("genie", c("a", "b"))
+  r_g1 <- apply_gene(g_genie, shallow_copy_dt(df_base), target_col = "y")
+  r_g2 <- apply_gene(g_genie, shallow_copy_dt(df_scaled), target_col = "y")
+  expect_equal(r_g1$train[[g_genie$output_col]], r_g2$train[[g_genie$output_col]])
+})
+
+test_that("Batch 3A: knn_target_encode strict OOF, pooled EB shrinkage, NA TE/TQE, and OHE fallback work", {
+  # 1. knn_target_encode zero same-fold / same-group leakage
+  set.seed(404)
+  n_bulk <- 55L
+  dt_knn <- data.table::data.table(
+    x1 = c(rep(50.0, 5L), seq(0, 10, length.out = n_bulk)),
+    x2 = c(rep(50.0, 5L), stats::rnorm(n_bulk)),
+    y  = c(rep(1000.0, 5L), stats::runif(n_bulk, 0, 1))
+  )
+  data.table::setattr(dt_knn, ".oof_folds", c(rep(1L, 5L), rep(2:5, length.out = n_bulk)))
+  g_knn <- create_gene("knn_target_encode", c("x1", "x2"))
+  g_knn$params$k <- 3L
+  st_knn <- evo_transformers$knn_target_encode$fit_func(dt_knn, g_knn, "y")
+  expect_true(isTRUE(st_knn$valid))
+  expect_true(all(st_knn$loo_train[1:5] <= 1.0))
+
+  # 2. pooled_target_encode pure-noise / MSB <= MSW shrinks to global prior
+  dt_noise <- data.table::data.table(
+    cat = rep(paste0("G", seq_len(20L)), each = 2L),
+    y = rep(c(0, 1), times = 20L)
+  )
+  g_pte <- create_gene("pooled_target_encode", "cat")
+  r_pte <- apply_gene(g_pte, data.table::copy(dt_noise), data.table::copy(dt_noise),
+                      target_col = "y", validate_genes = FALSE)
+  expect_equal(r_pte$val[[g_pte$output_col]], rep(0.5, nrow(dt_noise)), tolerance = 1e-12)
+
+  # 3. target_quantile_encode & cat_interaction_target_encode preserve distinct NA level
+  dt_na <- data.table::data.table(
+    c1 = c(rep(NA_character_, 20L), rep("A", 20L), rep("B", 20L)),
+    c2 = c(rep(NA_character_, 20L), rep("X", 20L), rep("Y", 20L)),
+    y  = c(rep(100.0, 20L), rep(0.0, 40L))
+  )
+  g_tqe <- create_gene("target_quantile_encode", "c1")
+  g_tqe$params$q <- 0.5
+  r_tqe <- apply_gene(g_tqe, data.table::copy(dt_na), data.table::data.table(c1 = c(NA_character_, "A", "B")), target_col = "y")
+  expect_gt(r_tqe$val[[g_tqe$output_col]][1L], 50.0)
+  expect_lt(r_tqe$val[[g_tqe$output_col]][2L], 10.0)
+
+  g_cite <- create_gene("cat_interaction_target_encode", c("c1", "c2"))
+  r_cite <- apply_gene(
+    g_cite,
+    data.table::copy(dt_na),
+    data.table::data.table(c1 = c(NA_character_, "A"), c2 = c(NA_character_, "X")),
+    target_col = "y"
+  )
+  # n = 20 rows for "A___X" with y = 0, global_mean = 33.333, smoothing = 10 -> 11.111 vs NA group > 70
+  expect_gt(r_cite$val[[g_cite$output_col]][1L], 50.0)
+  expect_equal(r_cite$val[[g_cite$output_col]][2L], (10.0 * mean(dt_na$y)) / 30.0, tolerance = 1e-10)
+
+  # 4. one_hot_encode uniform 25-level fallback keeps top 5
+  dt_u <- data.table::data.table(
+    cat = factor(rep(paste0("L", sprintf("%02d", 1:25)), each = 4L))
+  )
+  g_ohe <- create_gene("one_hot_encode", "cat")
+  g_ohe$params$comp_idx <- 1L
+  st_ohe <- evo_transformers$one_hot_encode$fit_func(dt_u, g_ohe)
+  expect_length(st_ohe$top_categories, 5L)
+  out_ohe <- evo_transformers$one_hot_encode$apply_func(dt_u, g_ohe, st_ohe)
+  expect_equal(sum(out_ohe), 4.0)
+})
+
+test_that("Batch 3A: is_na, signed_log, groupby_count and taxonomy presets work", {
+  dt <- data.table::data.table(
+    num = c(10.0, NA_real_, Inf, -10.0, -Inf),
+    grp = c("A", "A", NA_character_, "B", "B"),
+    y = seq_len(5L)
+  )
+  dt_val <- data.table::data.table(
+    num = c(1.0, NA_real_),
+    grp = c("A", "UNSEEN"),
+    y = c(1L, 2L)
+  )
+
+  g_na <- create_gene("is_na", "num")
+  expect_equal(evo_transformers$is_na$apply_func(dt, g_na), c(0, 1, 1, 0, 1))
+  g_nac <- create_gene("is_na", "grp")
+  expect_equal(evo_transformers$is_na$apply_func(dt, g_nac), c(0, 0, 1, 0, 0))
+
+  g_slog <- create_gene("signed_log", "num")
+  out_slog <- evo_transformers$signed_log$apply_func(data.table::data.table(num = c(-10, 0, 10)), g_slog)
+  expect_equal(out_slog, c(-log1p(10), 0, log1p(10)), tolerance = 1e-12)
+
+  g_cnt <- create_gene("groupby_count", c("grp", "num"))
+  r_cnt <- apply_gene(g_cnt, dt, val_data = dt_val, target_col = "y", validate_genes = FALSE)
+  # grp="A" has 1 finite value (10.0; NA is not finite), grp="B" has 1 finite value (-10.0; -Inf is not finite)
+  expect_equal(r_cnt$train[[g_cnt$output_col]], c(1, 1, 0, 1, 1))
+  expect_equal(r_cnt$val[[g_cnt$output_col]], c(1, 0))
+
+  basic_t <- evoFE:::resolve_allowed_transformers("basic")
+  robust_t <- evoFE:::resolve_allowed_transformers("robust")
+  expected_shared <- c("is_na", "signed_log", "groupby_count", "datetime_extract", "datetime_cyclic", "date_diff")
+  expect_true(all(expected_shared %in% basic_t))
+  expect_true(all(expected_shared %in% robust_t))
+  expect_true("target_encode_multiclass" %in% robust_t)
+})
+
+test_that("Batch 3A: lm categorical OHE, top-K frequency OHE, offset warnings, and typed missing fill work", {
+  skip_if_not_installed("glmnet")
+  skip_if_not_installed("splines")
+
+  # 1. lm handles non-monotone categorical regression via OHE and aggregates importances
+  set.seed(505)
+  n_tr <- 180L
+  n_va <- 60L
+  lvls <- c("A", "B", "C")
+  eff <- c(A = 10.0, B = -20.0, C = 10.0)
+  make_cat_df <- function(n) {
+    c1 <- factor(sample(lvls, n, replace = TRUE), levels = lvls)
+    x1 <- stats::rnorm(n)
+    y <- as.numeric(eff[as.character(c1)]) + 2.0 * x1 + stats::rnorm(n, sd = 0.2)
+    list(df = data.frame(x1 = x1, c1 = c1), y = y)
+  }
+  tr_dat <- make_cat_df(n_tr)
+  va_dat <- make_cat_df(n_va)
+
+  fit_lm <- train_model(
+    tr_dat$df, tr_dat$y, x_val = va_dat$df, y_val = va_dat$y,
+    task = "regression", evaluator = "lm", threads = 1L
+  )
+  expect_true(isTRUE(fit_lm$model$is_lm_ohe))
+  expect_gt(stats::cor(fit_lm$predictions, va_dat$y), 0.98)
+  expect_gt(fit_lm$importances[["c1"]], 0)
+  p_te <- get_evaluator("lm")$predict_func(fit_lm$model, va_dat$df, task = "regression", threads = 1L)
+  expect_equal(as.numeric(p_te), as.numeric(fit_lm$predictions), tolerance = 1e-8)
+
+  # 2. Top-K frequency OHE keeps frequent "Z_common" over rare "A_rare" when max_cat_levels = 2L
+  c_vec <- c(rep("Z_common", 50L), rep("M_common", 40L), rep("A_rare", 2L), rep("B_rare", 2L))
+  lvls_freq <- sort(unique(c_vec))
+  df_freq <- data.frame(c1 = factor(c_vec, levels = lvls_freq), x1 = stats::rnorm(length(c_vec)))
+  y_freq <- ifelse(c_vec == "Z_common", 5.0, ifelse(c_vec == "M_common", -5.0, 0.0))
+
+  x_san <- evoFE:::.sanitize_feature_matrix(df_freq, threads = 1L)
+  cs <- attr(x_san, "cat_schema", exact = TRUE)
+  sp_des <- evoFE:::.build_sparse_spline_design(x_san, cat_schema = cs, max_cat_levels = 2L)
+  z_code <- match("Z_common", cs$levels$c1)
+  m_code <- match("M_common", cs$levels$c1)
+  expect_setequal(sp_des$state$cat_specs[[1L]]$keep_codes, c(z_code, m_code))
+
+  rff_des <- evoFE:::.build_categorical_ohe_or_matrix(x_san, cat_schema = cs, max_cat_levels = 2L, threads = 1L)
+  expect_setequal(rff_des$state$cat_specs[[1L]]$keep_codes, c(z_code, m_code))
+
+  # 3. Non-offset warning emitted on realmlp, tabm, and ranger
+  x_num <- matrix(stats::rnorm(60L), ncol = 3L)
+  colnames(x_num) <- paste0("v", 1:3)
+  y_num <- stats::rnorm(20L)
+  expect_warning(
+    train_model(x_num, y_num, task = "regression", evaluator = "realmlp", epochs = 2L, offset = rep(1.0, 20L), threads = 1L),
+    "does not support native offsets"
+  )
+  expect_warning(
+    train_model(x_num, y_num, task = "regression", evaluator = "tabm", epochs = 2L, k_ensemble = 2L, d_block = 8L, n_blocks = 1L, offset = rep(1.0, 20L), threads = 1L),
+    "does not support native offsets"
+  )
+  if (requireNamespace("ranger", quietly = TRUE)) {
+    expect_warning(
+      train_model(x_num, y_num, task = "regression", evaluator = "ranger", num.trees = 5L, init_score = rep(1.0, 20L), threads = 1L),
+      "does not support native offsets"
+    )
+  }
+
+  # 4. predict.evo_recipe fills missing categorical features as typed factor(NA, levels = ...)
+  recipe_mock <- structure(
+    list(
+      best_individual = create_individual(list(), numeric_cols = "x1", categorical_cols = "c1"),
+      target_col = "y",
+      cat_schema = cs
+    ),
+    class = "evo_recipe"
+  )
+  out_missing <- stats::predict(recipe_mock, data.table::data.table(x1 = c(1.0, 2.0)))
+  expect_true(is.factor(out_missing$c1))
+  expect_equal(levels(out_missing$c1), cs$levels$c1)
+  expect_true(all(is.na(out_missing$c1)))
+})
+
 

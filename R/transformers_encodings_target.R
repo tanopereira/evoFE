@@ -34,15 +34,22 @@
     y_clean = ifelse(has_y, y, 0.0),
     y_obs = as.integer(has_y)
   )
+  tot_sum <- sum(dt_f$y_clean)
+  tot_n <- sum(dt_f$y_obs)
+  fold_globals <- dt_f[, .(fg_sum = sum(y_clean), fg_n = sum(y_obs)), by = f]
+  fold_globals[, g_oof := ifelse(tot_n - fg_n > 0L, (tot_sum - fg_sum) / (tot_n - fg_n), global_mean)]
+
   f_stats <- dt_f[, .(f_sum = sum(y_clean), f_n = sum(y_obs)), by = .(x, f)]
   f_stats[stats, `:=`(
     oof_sum = i.sum_y - f_sum,
     oof_n   = pmax(0, i.n - f_n)
   ), on = "x"]
+  f_stats[fold_globals, g_oof := i.g_oof, on = "f"]
+  f_stats[is.na(g_oof) | !is.finite(g_oof), g_oof := global_mean]
   f_stats[, oof_val := ifelse(
     oof_n > 0,
-    (oof_sum + smoothing * global_mean) / (oof_n + smoothing),
-    global_mean
+    (oof_sum + smoothing * g_oof) / (oof_n + smoothing),
+    g_oof
   )]
   oof_vals <- f_stats[dt_f[, .(x, f)], on = .(x, f)]$oof_val
   oof_vals[!is.finite(oof_vals)] <- global_mean
@@ -202,9 +209,19 @@ evo_transformers$pooled_target_encode <- create_transformer(
     }
     if (is.na(var_within)) var_within <- var_y
     
-    # Estimate variance of category means (between-group variance, tau^2)
-    var_between <- stats::var(stats$mean, na.rm = TRUE)
-    if (is.na(var_between)) var_between <- 0
+    # Estimate bias-corrected between-group variance (unbalanced one-way ANOVA moments)
+    valid_st <- stats[n > 0L & is.finite(mean)]
+    G <- nrow(valid_st)
+    N_tot <- sum(valid_st$n)
+    if (G > 1L && N_tot > G) {
+      y_bar <- sum(valid_st$n * valid_st$mean) / N_tot
+      ssb <- sum(valid_st$n * (valid_st$mean - y_bar)^2)
+      msb <- ssb / (G - 1.0)
+      n0 <- (N_tot - sum(as.numeric(valid_st$n)^2) / N_tot) / (G - 1.0)
+      var_between <- if (is.finite(n0) && n0 > 0) max(0.0, (msb - var_within) / n0) else 0.0
+    } else {
+      var_between <- 0.0
+    }
     
     # Compute dynamic smoothing factor k = var_within / var_between
     k <- if (var_between > 0) var_within / var_between else Inf
@@ -430,6 +447,7 @@ evo_transformers$target_quantile_encode <- create_transformer(
   fit_func = function(data, gene, target_col) {
     input_cols <- gene$input_cols
     x <- as.character(data[[input_cols[1]]])
+    x[is.na(x)] <- ".__NA__"
     y <- .normalize_target_for_encoding(data[[target_col]])
     if (is.null(y)) {
       return(list(mapping = NULL, global_q = 0, valid = FALSE))
@@ -454,15 +472,17 @@ evo_transformers$target_quantile_encode <- create_transformer(
     dt_f <- data.table::data.table(x = x, y = y, f = folds)
     for (fk in sort(unique(folds))) {
       in_fk <- which(folds == fk)
+      g_q_oof <- suppressWarnings(as.numeric(stats::quantile(dt_f[f != fk]$y, probs = q, na.rm = TRUE)))
+      if (length(g_q_oof) != 1L || !is.finite(g_q_oof)) g_q_oof <- global_q
       oof_stats <- dt_f[f != fk, .(
         cat_q = as.numeric(stats::quantile(y, probs = q, na.rm = TRUE)),
         n = sum(!is.na(y))
       ), by = x]
-      oof_stats[n > 0, oof_val := (n * cat_q + smoothing * global_q) / (n + smoothing)]
-      oof_stats[n == 0, oof_val := global_q]
+      oof_stats[n > 0, oof_val := (n * cat_q + smoothing * g_q_oof) / (n + smoothing)]
+      oof_stats[n == 0, oof_val := g_q_oof]
       dt_q <- data.table::data.table(x = x[in_fk])
       res_fk <- oof_stats[dt_q, on = "x"]$oof_val
-      res_fk[is.na(res_fk) | !is.finite(res_fk)] <- global_q
+      res_fk[is.na(res_fk) | !is.finite(res_fk)] <- g_q_oof
       loo_vals[in_fk] <- res_fk
     }
     loo_vals[!is.finite(loo_vals)] <- global_q
@@ -476,6 +496,7 @@ evo_transformers$target_quantile_encode <- create_transformer(
     }
     input_cols <- gene$input_cols
     x <- as.character(data[[input_cols[1]]])
+    x[is.na(x)] <- ".__NA__"
     dt <- data.table::data.table(x = x)
     mapping <- state$mapping
 
@@ -496,6 +517,8 @@ evo_transformers$cat_interaction_target_encode <- create_transformer(
     input_cols <- gene$input_cols
     x1 <- as.character(data[[input_cols[1]]])
     x2 <- as.character(data[[input_cols[2]]])
+    x1[is.na(x1)] <- ".__NA__"
+    x2[is.na(x2)] <- ".__NA__"
     x_joint <- paste0(x1, "___", x2)
     .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = 10, key_col = "x_joint", data = data)
   },
@@ -506,6 +529,8 @@ evo_transformers$cat_interaction_target_encode <- create_transformer(
     input_cols <- gene$input_cols
     x1 <- as.character(data[[input_cols[1]]])
     x2 <- as.character(data[[input_cols[2]]])
+    x1[is.na(x1)] <- ".__NA__"
+    x2[is.na(x2)] <- ".__NA__"
     x_joint <- paste0(x1, "___", x2)
     .apply_smoothed_mean_te(x_joint, state, key_col = "x_joint")
   },
@@ -759,12 +784,22 @@ evo_transformers$target_sd_encode <- create_transformer(
       oof_s1 = i.sum_yc - f_s1,
       oof_s2 = i.sum_yc2 - f_s2
     ), on = "x"]
+    u_folds <- sort(unique(folds))
+    fg_dt <- data.table::data.table(
+      f = u_folds,
+      g_sd_oof = vapply(u_folds, function(fk) {
+        val <- .safe_sd(y[folds != fk])
+        if (is.finite(val)) val else global_sd
+      }, numeric(1L))
+    )
+    f_stats[fg_dt, g_sd_oof := i.g_sd_oof, on = "f"]
+    f_stats[is.na(g_sd_oof) | !is.finite(g_sd_oof), g_sd_oof := global_sd]
     f_stats[, sd_oof := ifelse(
       oof_n >= 2L,
       sqrt(pmax(0.0, (oof_s2 - (oof_s1 * oof_s1) / pmax(1L, oof_n)) / pmax(1.0, oof_n - 1.0))),
-      global_sd
+      g_sd_oof
     )]
-    f_stats[, oof_val := (oof_n * sd_oof + smoothing * global_sd) / (oof_n + smoothing)]
+    f_stats[, oof_val := (oof_n * sd_oof + smoothing * g_sd_oof) / (oof_n + smoothing)]
     loo_vals <- f_stats[dt_f[, .(x, f)], on = .(x, f)]$oof_val
     loo_vals[!is.finite(loo_vals)] <- global_sd
     loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
@@ -787,6 +822,62 @@ evo_transformers$target_sd_encode <- create_transformer(
   name_generator = function(gene) .gene_col_name(gene, "tsd")
 )
 
+.knn_dedup_coords <- function(X_query, y_clean, max_ref) {
+  n_rows <- nrow(X_query)
+  coord_cols <- paste0(".__c", seq_len(ncol(X_query)))
+  dt_u <- data.table::as.data.table(X_query)
+  data.table::setnames(dt_u, coord_cols)
+  dt_u[, .y := y_clean]
+  u_stats <- dt_u[, .(.cnt = .N, .sum_y = sum(.y)), by = coord_cols]
+  M <- nrow(u_stats)
+  if (M > max_ref) {
+    ref_idx <- unique(as.integer(round(seq(1L, M, length.out = max_ref))))
+    u_stats <- u_stats[ref_idx]
+  }
+  U_mat <- as.matrix(u_stats[, coord_cols, with = FALSE])
+  storage.mode(U_mat) <- "double"
+  cnt <- u_stats$.cnt
+  list(u_ref = U_mat, ref_cnt = cnt, ref_mean = u_stats$.sum_y / cnt, M = M)
+}
+
+.knn_query_weighted_mean <- function(u_ref, ref_cnt, ref_mean, X_query, k_eff, g_mean) {
+  n_out <- nrow(X_query)
+  if (n_out == 0L) return(numeric(0))
+  n_ref <- nrow(u_ref)
+  if (n_ref == 0L || k_eff < 1L) return(rep(g_mean, n_out))
+  if (n_ref == 1L) {
+    res <- rep((k_eff * ref_mean[1L] + 2.0 * g_mean) / (k_eff + 2.0), n_out)
+    res[!is.finite(res)] <- g_mean
+    return(as.numeric(res))
+  }
+  k_q <- min(as.integer(k_eff), n_ref)
+  nn_res <- tryCatch(quitefastmst::knn_euclid(u_ref, k = k_q, Y = X_query), error = function(e) NULL)
+  if (is.null(nn_res) || is.null(nn_res$nn.index)) {
+    return(rep(g_mean, n_out))
+  }
+  nn_idx <- matrix(nn_res$nn.index, nrow = n_out, ncol = k_q)
+  if (all(ref_cnt == 1L)) {
+    y_neighbors <- matrix(ref_mean[nn_idx], nrow = n_out, ncol = k_q)
+    mean_nn <- rowMeans(y_neighbors)
+  } else {
+    rem_vec <- rep(as.numeric(k_eff), n_out)
+    acc_sum <- numeric(n_out)
+    acc_cnt <- numeric(n_out)
+    for (j in seq_len(k_q)) {
+      idx_j <- nn_idx[, j]
+      w <- pmin(rem_vec, ref_cnt[idx_j])
+      acc_sum <- acc_sum + w * ref_mean[idx_j]
+      acc_cnt <- acc_cnt + w
+      rem_vec <- rem_vec - w
+      if (all(rem_vec <= 0)) break
+    }
+    mean_nn <- ifelse(acc_cnt > 0, acc_sum / acc_cnt, g_mean)
+  }
+  res <- (k_eff * mean_nn + 2.0 * g_mean) / (k_eff + 2.0)
+  res[!is.finite(res)] <- g_mean
+  as.numeric(res)
+}
+
 # k-Nearest Neighbors Target Encoding
 evo_transformers$knn_target_encode <- create_transformer(
   name = "knn_target_encode",
@@ -802,8 +893,7 @@ evo_transformers$knn_target_encode <- create_transformer(
     global_mean <- mean(y, na.rm = TRUE)
     if (!is.finite(global_mean)) global_mean <- 0.0
 
-    X <- as.matrix(data[, input_cols, with = FALSE])
-    if (!is.numeric(X)) storage.mode(X) <- "double"
+    X <- .extract_numeric_matrix(data, input_cols)
     mu <- colMeans(X, na.rm = TRUE)
     sigma <- apply(X, 2, stats::sd, na.rm = TRUE)
     valid_cols <- !is.na(sigma) & is.finite(sigma) & sigma >= 1e-8
@@ -829,102 +919,42 @@ evo_transformers$knn_target_encode <- create_transformer(
     y_clean <- y
     y_clean[is.na(y_clean) | !is.finite(y_clean)] <- global_mean
 
-    # Collapse exact duplicate coordinates so ties are 100% invariant to row order
-    coord_cols <- paste0(".__c", seq_len(ncol(X_query)))
-    dt_u <- data.table::as.data.table(X_query)
-    data.table::setnames(dt_u, coord_cols)
-    dt_u[, `:=`(.y = y_clean, .orig_row = seq_len(N))]
-    u_stats <- dt_u[, .(.cnt = .N, .sum_y = sum(.y)), by = coord_cols]
-    M <- nrow(u_stats)
-    if (M < 2L) {
+    max_ref <- max(2L, as.integer(getOption("evoFE.max_clustering_size", 20000L)))
+    full_ref <- .knn_dedup_coords(X_query, y_clean, max_ref = max_ref)
+    if (full_ref$M < 2L) {
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
     }
-    u_stats[, .gid := seq_len(M)]
-    grp_id <- u_stats[dt_u, on = coord_cols]$.gid
-
-    U_all <- as.matrix(u_stats[, coord_cols, with = FALSE])
-    storage.mode(U_all) <- "double"
-    u_cnt <- u_stats$.cnt
-    u_sum <- u_stats$.sum_y
 
     k_req <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
-    k_eff <- min(k_req, N - 1L)
-    if (k_eff < 1L) k_eff <- 1L
+    k_eff <- max(1L, min(k_req, N - 1L))
 
-    max_ref <- max(2L, as.integer(getOption("evoFE.max_clustering_size", 20000L)))
-    ref_idx <- NULL
-    if (M > max_ref) {
-      ref_idx <- unique(as.integer(round(seq(1L, M, length.out = max_ref))))
-      u_ref <- U_all[ref_idx, , drop = FALSE]
-      ref_cnt <- u_cnt[ref_idx]
-      ref_mean <- u_sum[ref_idx] / ref_cnt
-      k_u <- min(k_eff + 1L, nrow(u_ref))
-      nn_res <- tryCatch(quitefastmst::knn_euclid(u_ref, k = k_u, Y = U_all), error = function(e) NULL)
-    } else {
-      u_ref <- U_all
-      ref_cnt <- u_cnt
-      ref_mean <- u_sum / ref_cnt
-      k_u <- min(k_eff, M - 1L)
-      nn_res <- tryCatch(quitefastmst::knn_euclid(u_ref, k = k_u, Y = NULL), error = function(e) NULL)
-    }
-
-    if (is.null(nn_res) || is.null(nn_res$nn.index)) {
-      return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
-    }
-
+    # Strict out-of-fold KNN reference construction per fold prevents same-fold / same-group / same-block leakage
     folds <- .make_oof_folds(y_clean, data = data)
-    dt_gf <- data.table::data.table(gid = grp_id, f = folds, y = y_clean)
-    gf_stats <- dt_gf[, .(f_cnt = .N, f_sum = sum(y)), by = .(gid, f)]
-    row_gf <- gf_stats[dt_gf[, .(gid, f)], on = .(gid, f)]
-    c_self <- pmax(0, u_cnt[grp_id] - row_gf$f_cnt)
-    s_self <- u_sum[grp_id] - row_gf$f_sum
-
-    min_c_self_m <- integer(M)
-    if (any(u_cnt > 1L)) {
-      max_f_per_g <- gf_stats[, .(max_fc = max(f_cnt)), by = gid]
-      min_c_self_m[max_f_per_g$gid] <- pmax(0L, u_cnt[max_f_per_g$gid] - max_f_per_g$max_fc)
-    }
-
-    nn_idx <- matrix(nn_res$nn.index, nrow = M, ncol = k_u)
-    rem_g <- pmax(0.0, as.numeric(k_eff - min_c_self_m))
-    other_sum <- numeric(M)
-    other_cnt <- numeric(M)
-    if (any(rem_g > 0)) {
-      m_seq <- seq_len(M)
-      for (j in seq_len(k_u)) {
-        rj <- nn_idx[, j]
-        is_self <- if (!is.null(ref_idx)) (ref_idx[rj] == m_seq) else rep(FALSE, M)
-        avail <- ifelse(is_self, 0.0, as.numeric(ref_cnt[rj]))
-        w <- pmin(rem_g, avail)
-        other_sum <- other_sum + w * ref_mean[rj]
-        other_cnt <- other_cnt + w
-        rem_g <- rem_g - w
-        if (all(rem_g <= 0)) break
+    u_f <- sort(unique(folds))
+    loo_vals <- rep(global_mean, N)
+    if (length(u_f) >= 2L) {
+      for (fk in u_f) {
+        in_k <- which(folds == fk)
+        tr_k <- which(folds != fk)
+        if (length(tr_k) == 0L) next
+        g_oof_k <- mean(y_clean[tr_k])
+        if (!is.finite(g_oof_k)) g_oof_k <- global_mean
+        ref_k <- .knn_dedup_coords(X_query[tr_k, , drop = FALSE], y_clean[tr_k], max_ref = max_ref)
+        k_fk <- max(1L, min(k_eff, length(tr_k)))
+        loo_vals[in_k] <- .knn_query_weighted_mean(
+          ref_k$u_ref, ref_k$ref_cnt, ref_k$ref_mean,
+          X_query[in_k, , drop = FALSE], k_fk, g_oof_k
+        )
       }
     }
-
-    o_cnt_row <- other_cnt[grp_id]
-    o_sum_row <- other_sum[grp_id]
-    need_other <- pmax(0.0, as.numeric(k_eff) - c_self)
-    take_other <- pmin(need_other, o_cnt_row)
-    other_part_sum <- ifelse(o_cnt_row > 0, take_other * (o_sum_row / o_cnt_row), 0.0)
-    tot_cnt <- c_self + take_other
-    mean_nn <- ifelse(
-      c_self >= k_eff,
-      s_self / pmax(1, c_self),
-      ifelse(tot_cnt > 0, (s_self + other_part_sum) / tot_cnt, global_mean)
-    )
-
-    s <- 2.0
-    loo_vals <- (k_eff * mean_nn + s * global_mean) / (k_eff + s)
     loo_vals[!is.finite(loo_vals)] <- global_mean
     loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
 
     list(
       valid = TRUE,
-      u_ref = u_ref,
-      ref_cnt = ref_cnt,
-      ref_mean = ref_mean,
+      u_ref = full_ref$u_ref,
+      ref_cnt = full_ref$ref_cnt,
+      ref_mean = full_ref$ref_mean,
       mu = mu,
       sigma = sigma,
       k = k_eff,
@@ -940,8 +970,7 @@ evo_transformers$knn_target_encode <- create_transformer(
       return(rep(g_mean, n_out))
     }
     input_cols <- gene$input_cols
-    X <- as.matrix(data[, input_cols, with = FALSE])
-    if (!is.numeric(X)) storage.mode(X) <- "double"
+    X <- .extract_numeric_matrix(data, input_cols)
 
     for (j in seq_len(ncol(X))) {
       nas <- is.na(X[, j]) | !is.finite(X[, j])
@@ -951,38 +980,7 @@ evo_transformers$knn_target_encode <- create_transformer(
     X_scaled <- sweep(sweep(X, 2, state$mu, "-"), 2, state$sigma, "/")
     X_query <- if (ncol(X_scaled) == 1L) cbind(X_scaled, 0.0) else X_scaled
 
-    k_q <- min(state$k, nrow(state$u_ref))
-    nn_res <- tryCatch({
-      quitefastmst::knn_euclid(state$u_ref, k = k_q, Y = X_query)
-    }, error = function(e) NULL)
-
-    if (is.null(nn_res) || is.null(nn_res$nn.index)) {
-      return(rep(g_mean, n_out))
-    }
-
-    nn_idx <- matrix(nn_res$nn.index, nrow = n_out, ncol = k_q)
-    if (all(state$ref_cnt == 1L)) {
-      y_neighbors <- matrix(state$ref_mean[nn_idx], nrow = n_out, ncol = k_q)
-      mean_nn <- rowMeans(y_neighbors)
-    } else {
-      rem_vec <- rep(as.numeric(state$k), n_out)
-      acc_sum <- numeric(n_out)
-      acc_cnt <- numeric(n_out)
-      for (j in seq_len(k_q)) {
-        idx_j <- nn_idx[, j]
-        w <- pmin(rem_vec, state$ref_cnt[idx_j])
-        acc_sum <- acc_sum + w * state$ref_mean[idx_j]
-        acc_cnt <- acc_cnt + w
-        rem_vec <- rem_vec - w
-        if (all(rem_vec <= 0)) break
-      }
-      mean_nn <- ifelse(acc_cnt > 0, acc_sum / acc_cnt, g_mean)
-    }
-
-    s <- 2.0
-    res <- (state$k * mean_nn + s * g_mean) / (state$k + s)
-    res[!is.finite(res)] <- g_mean
-    as.numeric(res)
+    .knn_query_weighted_mean(state$u_ref, state$ref_cnt, state$ref_mean, X_query, state$k, g_mean)
   },
   name_generator = function(gene) .gene_col_name(gene, "knnte")
 )
@@ -1021,8 +1019,7 @@ evo_transformers$ridge_oof_encode <- create_transformer(
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
     }
 
-    X <- as.matrix(data[, input_cols, with = FALSE])
-    if (!is.numeric(X)) storage.mode(X) <- "double"
+    X <- .extract_numeric_matrix(data, input_cols)
     X_fit <- X[valid_y, , drop = FALSE]
     mu <- colMeans(X_fit, na.rm = TRUE)
     sigma <- apply(X_fit, 2L, stats::sd, na.rm = TRUE)
@@ -1046,47 +1043,47 @@ evo_transformers$ridge_oof_encode <- create_transformer(
     phi_mean <- as.numeric(colMeans(B_fit_raw))
     Phi_all <- sweep(B_all, 2L, phi_mean, "-")
     Phi_fit <- Phi_all[valid_y, , drop = FALSE]
-    y_centered <- y_fit - global_mean
 
     d <- ncol(Phi_fit)
-    P_diag <- diag(rep(lambda, d), nrow = d, ncol = d)
-    XtX_fit <- crossprod(Phi_fit)
-    Xty_fit <- crossprod(Phi_fit, y_centered)
+    # Include an unpenalized intercept column so OOF downdate yields the exact OOF intercept and slopes
+    Phi_aug <- cbind(1.0, Phi_fit)
+    P_diag <- diag(c(0.0, rep(lambda, d)), nrow = d + 1L, ncol = d + 1L)
+    XtX_fit <- crossprod(Phi_aug)
+    Xty_fit <- crossprod(Phi_aug, y_fit)
     A <- XtX_fit + P_diag
     R_chol <- tryCatch(chol(A), error = function(e) NULL)
     if (is.null(R_chol)) {
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
     }
-    A_inv <- chol2inv(R_chol)
-    beta <- as.numeric(A_inv %*% Xty_fit)
+    theta <- as.numeric(chol2inv(R_chol) %*% Xty_fit)
+    intercept <- theta[1L]
+    beta <- theta[-1L]
 
     # K-fold OOF predictions (follows existing CV/MetaCV folds when attached)
     all_folds <- .make_oof_folds(y, data = data)
     folds_fit <- all_folds[valid_y]
     u_f <- sort(unique(folds_fit))
-    loo_vals <- global_mean + as.numeric(Phi_all %*% beta)
+    loo_vals <- intercept + as.numeric(Phi_all %*% beta)
     if (length(u_f) >= 2L) {
       valid_idx <- which(valid_y)
-      sum_y_fit <- sum(y_fit)
       n_fit <- length(y_fit)
       for (fk in u_f) {
         in_k <- which(folds_fit == fk)
         n_oof <- n_fit - length(in_k)
         if (n_oof < 1L) next
-        Phi_k <- Phi_fit[in_k, , drop = FALSE]
+        Phi_k <- Phi_aug[in_k, , drop = FALSE]
         A_k <- (XtX_fit - crossprod(Phi_k)) + P_diag
-        Xty_k <- Xty_fit - crossprod(Phi_k, y_centered[in_k])
-        beta_k <- tryCatch({
+        Xty_k <- Xty_fit - crossprod(Phi_k, y_fit[in_k])
+        theta_k <- tryCatch({
           Rk <- chol(A_k)
           as.numeric(chol2inv(Rk) %*% Xty_k)
         }, error = function(e) {
-          Phi_oof <- Phi_fit[-in_k, , drop = FALSE]
+          Phi_oof <- Phi_aug[-in_k, , drop = FALSE]
           Ak2 <- crossprod(Phi_oof) + P_diag
           Rk2 <- tryCatch(chol(Ak2), error = function(e2) NULL)
-          if (is.null(Rk2)) beta else as.numeric(chol2inv(Rk2) %*% crossprod(Phi_oof, y_centered[-in_k]))
+          if (is.null(Rk2)) theta else as.numeric(chol2inv(Rk2) %*% crossprod(Phi_oof, y_fit[-in_k]))
         })
-        g_oof <- (sum_y_fit - sum(y_fit[in_k])) / n_oof
-        loo_vals[valid_idx[in_k]] <- g_oof + as.numeric(Phi_k %*% beta_k)
+        loo_vals[valid_idx[in_k]] <- as.numeric(Phi_k %*% theta_k)
       }
     }
 
@@ -1109,6 +1106,7 @@ evo_transformers$ridge_oof_encode <- create_transformer(
       phi_mean = phi_mean,
       degree = degree,
       lambda = lambda,
+      intercept = intercept,
       beta = beta,
       clip_bounds = clip_bounds,
       global_mean = global_mean,
@@ -1123,11 +1121,11 @@ evo_transformers$ridge_oof_encode <- create_transformer(
       return(rep(g_mean, n_out))
     }
     input_cols <- gene$input_cols
-    X <- as.matrix(data[, input_cols, with = FALSE])
-    if (!is.numeric(X)) storage.mode(X) <- "double"
+    X <- .extract_numeric_matrix(data, input_cols)
     B_new <- .build_ridge_basis(X[, state$keep_cols, drop = FALSE], state$mu, state$sigma, state$degree)
     Phi_new <- sweep(B_new, 2L, state$phi_mean, "-")
-    preds <- g_mean + as.numeric(Phi_new %*% state$beta)
+    intercept_val <- if (!is.null(state$intercept) && is.finite(state$intercept)) state$intercept else g_mean
+    preds <- intercept_val + as.numeric(Phi_new %*% state$beta)
     if (!is.null(state$clip_bounds) && length(state$clip_bounds) == 2L) {
       preds <- pmin(pmax(preds, state$clip_bounds[1L]), state$clip_bounds[2L])
     }

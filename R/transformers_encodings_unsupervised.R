@@ -17,8 +17,7 @@
   dt <- data.table::data.table(x = x)
   mapping <- dt[, .N, by = x]
   data.table::setkey(mapping, x)
-  def_val <- if (nrow(mapping) > 0) stats::median(mapping$N) else 0
-  list(mapping = mapping, default_val = def_val)
+  list(mapping = mapping, default_val = 0.0)
 }
 
 .apply_frequency_mapping <- function(x, state) {
@@ -123,7 +122,10 @@ evo_transformers$one_hot_encode <- create_transformer(
     # Sorted by frequency descending
     df_freq <- df_freq[order(df_freq$count, decreasing = TRUE), ]
     top_cats <- df_freq$category[df_freq$pct >= 0.05]
-    if (length(top_cats) > 5) {
+    if (length(top_cats) == 0L && nrow(df_freq) > 0L) {
+      top_cats <- df_freq$category[seq_len(min(5L, nrow(df_freq)))]
+    }
+    if (length(top_cats) > 5L) {
       top_cats <- top_cats[1:5]
     }
     

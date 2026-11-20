@@ -250,14 +250,14 @@ test_that("Item 5: ridge_oof_encode matches brute-force fold-OOF to machine prec
     Z <- pmin(pmax(Z, -10.0), 10.0)
     B <- if (deg == 2L) cbind(Z, (Z * Z - 1.0) * sqrt(0.5)) else Z
     Phi <- sweep(B, 2L, st_full$phi_mean, "-")
-    P <- diag(1.0, ncol(Phi))
-    yc <- dt$y - st_full$global_mean
+    Phi_aug <- cbind(1.0, Phi)
+    P_aug <- diag(c(0.0, rep(1.0, ncol(Phi))))
     folds <- evoFE:::.make_oof_folds(dt$y, data = dt)
     for (fk in 1:2) {
       in_k <- which(folds == fk)
-      Phi_oof <- Phi[-in_k, , drop = FALSE]
-      beta_oof <- solve(crossprod(Phi_oof) + P, crossprod(Phi_oof, yc[-in_k]))
-      pred_k <- mean(dt$y[-in_k]) + as.numeric(Phi[in_k, , drop = FALSE] %*% beta_oof)
+      Phi_oof_aug <- Phi_aug[-in_k, , drop = FALSE]
+      beta_oof <- solve(crossprod(Phi_oof_aug) + P_aug, crossprod(Phi_oof_aug, dt$y[-in_k]))
+      pred_k <- as.numeric(Phi_aug[in_k, , drop = FALSE] %*% beta_oof)
       pred_k <- pmin(pmax(pred_k, st_full$clip_bounds[1]), st_full$clip_bounds[2])
       expect_equal(st_full$loo_train[in_k], pred_k, tolerance = 1e-10)
     }

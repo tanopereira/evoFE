@@ -489,6 +489,10 @@
     }
   }
 
+  if (stage == 4L && is.null(args$compute_importances)) {
+    args$compute_importances <- FALSE
+  }
+
   if (stage == 2L && is_tuned) {
     s2_it <- if (!is.null(cfg$s2_mbo_iters)) as.integer(cfg$s2_mbo_iters) else 2L
     s2_id <- if (!is.null(cfg$s2_mbo_init_design)) as.integer(cfg$s2_mbo_init_design) else 3L

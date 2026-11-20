@@ -444,6 +444,21 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   "max.depth", "compute_importances", ".pre_sanitized", "retain_fold_models"
 )
 
+# Warn callers when native offsets are supplied to evaluators that ignore them
+.warn_ignored_offsets <- function(extra_params, evaluator_name) {
+  if (is.null(extra_params) || length(extra_params) == 0L) return(invisible(NULL))
+  for (k in c(.OFFSET_TRAIN_KEYS, .OFFSET_VAL_KEYS)) {
+    if (!is.null(extra_params[[k]])) {
+      warning(sprintf(
+        "Evaluator '%s' does not support native offsets/init_score/base_margin; supplied offset arguments are ignored.",
+        evaluator_name
+      ), call. = FALSE)
+      break
+    }
+  }
+  invisible(NULL)
+}
+
 # Combine raw margin predictions with offset and apply link inverse
 .apply_raw_margin_offset <- function(raw_preds, offset_vec, task, n_rows, num_class = NULL) {
   if (task == "regression") {
@@ -491,9 +506,9 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
     cat_specs <- list()
     ohe_widths <- integer(length(cat_info$cols))
     for (i in seq_along(cat_info$cols)) {
-      K_keep <- min(cat_info$cardinalities[i], max_cat_levels)
-      ohe_widths[i] <- K_keep + 1L
-      cat_specs[[i]] <- list(orig_col = cat_info$cols[i], K_keep = K_keep)
+      sel <- .select_top_cat_codes(x[, cat_info$cols[i]], cat_info$cardinalities[i], max_cat_levels)
+      ohe_widths[i] <- sel$K_keep + 1L
+      cat_specs[[i]] <- list(orig_col = cat_info$cols[i], K_keep = sel$K_keep, keep_codes = sel$keep_codes)
     }
     total_cols <- length(num_cols) + sum(ohe_widths)
     out <- matrix(0.0, nrow = n, ncol = total_cols)
@@ -508,9 +523,7 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
       cs <- cat_specs[[i]]
       w <- cs$K_keep + 1L
       if (n > 0L) {
-        code <- suppressWarnings(as.integer(floor(x[, cs$orig_col])))
-        bad <- is.na(code) | code < 1L | code > cs$K_keep
-        code[bad] <- w
+        code <- .map_cat_codes(x[, cs$orig_col], cs$K_keep, cs$keep_codes)
         out[cbind(seq_len(n), offset + code)] <- 1.0
       }
       col_group[(offset + 1L):(offset + w)] <- cs$orig_col
@@ -549,9 +562,7 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   for (cs in state$cat_specs) {
     w <- cs$K_keep + 1L
     if (n > 0L) {
-      code <- suppressWarnings(as.integer(floor(x[, cs$orig_col])))
-      bad <- is.na(code) | code < 1L | code > cs$K_keep
-      code[bad] <- w
+      code <- .map_cat_codes(x[, cs$orig_col], cs$K_keep, cs$keep_codes)
       out[cbind(seq_len(n), offset + code)] <- 1.0
     }
     offset <- offset + w
@@ -1457,15 +1468,31 @@ register_evaluator(
     )
 
     # 10. Evaluation metric (validate against task and loss function)
+    valid_em <- switch(task,
+      classification = c("Logloss", "CrossEntropy", "AUC", "Accuracy", "Precision", "Recall", "F1", "TotalF1", "MCC", "BrierScore"),
+      multiclass     = c("MultiClass", "MultiClassOneVsAll", "Accuracy", "TotalF1", "Kappa", "WKappa"),
+      c("RMSE", "MAE", "Quantile", "MAPE", "MSLE", "MedianAbsoluteError", "SMAPE", "Huber", "R2")
+    )
     eval_metric <- NULL
     if (!is.null(extra_params$eval_metric) && is.character(extra_params$eval_metric) && length(extra_params$eval_metric) == 1L) {
       em_cand <- extra_params$eval_metric
-      valid_em <- switch(task,
-        classification = c("Logloss", "CrossEntropy", "AUC", "Accuracy", "Precision", "Recall", "F1", "TotalF1", "MCC", "BrierScore"),
-        multiclass     = c("MultiClass", "MultiClassOneVsAll", "Accuracy", "TotalF1", "Kappa", "WKappa"),
-        c("RMSE", "MAE", "Quantile", "MAPE", "MSLE", "MedianAbsoluteError", "SMAPE", "Huber", "R2")
-      )
       if (em_cand %in% valid_em) {
+        eval_metric <- em_cand
+      }
+    } else if (!is.null(metric_arg) && is.character(metric_arg) && length(metric_arg) == 1L && nzchar(metric_arg)) {
+      cm <- canonical_metric_name(metric_arg, task)
+      em_cand <- if (identical(task, "classification")) {
+        switch(cm, auc = "AUC", accuracy = "Accuracy", f1 = "F1", mcc = "MCC", logloss = "Logloss", NULL)
+      } else if (identical(task, "multiclass")) {
+        switch(cm, accuracy = "Accuracy", macro_f1 = "TotalF1", qwk = "WKappa", logloss = "MultiClass", NULL)
+      } else {
+        switch(cm,
+          mae = "MAE", cal_mae = "MAE", mape = "MAPE", smape = "SMAPE", r2 = "R2",
+          rmsle = if (is.numeric(y_train) && all(y_train >= 0, na.rm = TRUE)) "MSLE" else NULL,
+          NULL
+        )
+      }
+      if (!is.null(em_cand) && em_cand %in% valid_em) {
         eval_metric <- em_cand
       }
     }
@@ -1806,11 +1833,14 @@ register_evaluator(
     }
     val_mat <- if (!is.null(x_val)) x_val else NULL
   } else {
-    if (!isTRUE(extra_params$.pre_sanitized)) {
+    if (!isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
-    if (!isTRUE(extra_params$.pre_sanitized)) {
+    if (is.null(cs) && !is.null(extra_params$cat_schema)) {
+      cs <- extra_params$cat_schema
+    }
+    if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
       x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
     }
     imp_tr <- .impute_and_col_stats(x_train, compute_sd = compute_imp, threads = threads)
@@ -2259,17 +2289,210 @@ register_evaluator(
   }
 }
 
+# Build sparse numeric + top-K frequency OHE matrix for lm (returns NULL when zero cat cols)
+.build_lm_ohe_design <- function(x, cat_schema = NULL, state = NULL,
+                                 max_cat_levels = 64L, threads = 1L, extra_args = NULL) {
+  n <- nrow(x)
+  if (is.null(state)) {
+    p_in <- ncol(x)
+    cat_info <- .resolve_cat_cols(x, extra_args = extra_args, cat_schema = cat_schema)
+    if (length(cat_info$cols) == 0L) {
+      return(NULL)
+    }
+    max_cat_levels <- max(1L, as.integer(max_cat_levels))
+    num_cols <- setdiff(seq_len(p_in), cat_info$cols)
+    in_names <- colnames(x)
+    if (is.null(in_names)) in_names <- paste0("V", seq_len(p_in))
+
+    num_means <- numeric(0L)
+    x_num <- if (length(num_cols) > 0L) {
+      imp <- .impute_and_col_stats(x[, num_cols, drop = FALSE], compute_sd = FALSE, threads = threads)
+      num_means <- imp$col_means
+      imp$mat
+    } else {
+      matrix(0.0, nrow = n, ncol = 0L)
+    }
+
+    use_sparse <- requireNamespace("Matrix", quietly = TRUE)
+    blocks <- list()
+    col_group <- integer(0L)
+    out_names <- character(0L)
+    if (length(num_cols) > 0L) {
+      blocks[[1L]] <- if (use_sparse) Matrix::Matrix(x_num, sparse = TRUE) else x_num
+      col_group <- c(col_group, num_cols)
+      out_names <- c(out_names, in_names[num_cols])
+    }
+
+    cat_specs <- vector("list", length(cat_info$cols))
+    for (i in seq_along(cat_info$cols)) {
+      j <- cat_info$cols[i]
+      sel <- .select_top_cat_codes(x[, j], cat_info$cardinalities[i], max_cat_levels)
+      K_keep <- sel$K_keep
+      w <- K_keep + 1L
+      if (use_sparse) {
+        blk <- if (n > 0L) {
+          code <- .map_cat_codes(x[, j], K_keep, sel$keep_codes)
+          Matrix::sparseMatrix(i = seq_len(n), j = code, x = 1.0, dims = c(n, w))
+        } else {
+          Matrix::sparseMatrix(i = integer(0L), j = integer(0L), x = numeric(0L), dims = c(0L, w))
+        }
+      } else {
+        blk <- matrix(0.0, nrow = n, ncol = w)
+        if (n > 0L) {
+          code <- .map_cat_codes(x[, j], K_keep, sel$keep_codes)
+          blk[cbind(seq_len(n), code)] <- 1.0
+        }
+      }
+      blocks[[length(blocks) + 1L]] <- blk
+      col_group <- c(col_group, rep(j, w))
+      out_names <- c(out_names, paste0(in_names[j], "__cat", seq_len(w)))
+      cat_specs[[i]] <- list(orig_col = j, K_keep = K_keep, keep_codes = sel$keep_codes)
+    }
+
+    design <- do.call(cbind, blocks)
+    if (ncol(design) > 0L) colnames(design) <- out_names
+    if (!use_sparse) attr(design, "sanitized") <- TRUE
+
+    return(list(
+      matrix = design,
+      state = list(
+        p_in = p_in,
+        in_names = in_names,
+        num_cols = num_cols,
+        num_means = num_means,
+        cat_specs = cat_specs,
+        col_group = col_group,
+        out_names = out_names,
+        use_sparse = use_sparse
+      )
+    ))
+  }
+
+  use_sparse <- isTRUE(state$use_sparse) && requireNamespace("Matrix", quietly = TRUE)
+  blocks <- list()
+  if (length(state$num_cols) > 0L) {
+    x_num <- .impute_and_col_stats(
+      x[, state$num_cols, drop = FALSE],
+      means = state$num_means,
+      compute_sd = FALSE,
+      threads = threads
+    )$mat
+    blocks[[1L]] <- if (use_sparse) Matrix::Matrix(x_num, sparse = TRUE) else x_num
+  }
+  for (cs in state$cat_specs) {
+    K_keep <- cs$K_keep
+    w <- K_keep + 1L
+    if (use_sparse) {
+      blk <- if (n > 0L) {
+        code <- .map_cat_codes(x[, cs$orig_col], K_keep, cs$keep_codes)
+        Matrix::sparseMatrix(i = seq_len(n), j = code, x = 1.0, dims = c(n, w))
+      } else {
+        Matrix::sparseMatrix(i = integer(0L), j = integer(0L), x = numeric(0L), dims = c(0L, w))
+      }
+    } else {
+      blk <- matrix(0.0, nrow = n, ncol = w)
+      if (n > 0L) {
+        code <- .map_cat_codes(x[, cs$orig_col], K_keep, cs$keep_codes)
+        blk[cbind(seq_len(n), code)] <- 1.0
+      }
+    }
+    blocks[[length(blocks) + 1L]] <- blk
+  }
+  design <- do.call(cbind, blocks)
+  if (ncol(design) > 0L && length(state$out_names) == ncol(design)) {
+    colnames(design) <- state$out_names
+  }
+  if (!use_sparse) attr(design, "sanitized") <- TRUE
+  design
+}
+
 register_evaluator(
   "lm",
   train_func = function(x_train, y_train, x_val = NULL, task = "regression",
                         threads = default_threads(), num_class = NULL, nrounds = 50, ...) {
-    .glmnet_fit_core(
-      x_train = x_train, y_train = y_train, x_val = x_val,
+    extra_params <- list(...)
+    th <- .pick_first_param(extra_params, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), threads)
+    threads <- max(1L, as.integer(th))
+
+    if (inherits(x_train, "sparseMatrix")) {
+      return(.glmnet_fit_core(
+        x_train = x_train, y_train = y_train, x_val = x_val,
+        task = task, threads = threads, num_class = num_class, nrounds = nrounds,
+        ...
+      ))
+    }
+
+    if (!isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
+    cs <- attr(x_train, "cat_schema", exact = TRUE)
+    if (is.null(cs) && !is.null(extra_params$cat_schema)) {
+      cs <- extra_params$cat_schema
+    }
+    if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
+
+    max_cat_levels <- as.integer(.pick_first_param(extra_params, "max_cat_levels", 64L))
+    ohe_tr <- .build_lm_ohe_design(
+      x_train,
+      cat_schema = cs,
+      max_cat_levels = max_cat_levels,
+      threads = threads,
+      extra_args = extra_params
+    )
+    if (is.null(ohe_tr)) {
+      return(.glmnet_fit_core(
+        x_train = x_train, y_train = y_train, x_val = x_val,
+        task = task, threads = threads, num_class = num_class, nrounds = nrounds,
+        ...
+      ))
+    }
+
+    ohe_va <- if (!is.null(x_val)) {
+      .build_lm_ohe_design(x_val, state = ohe_tr$state, threads = threads)
+    } else {
+      NULL
+    }
+    fit_res <- .glmnet_fit_core(
+      x_train = ohe_tr$matrix, y_train = y_train, x_val = ohe_va,
       task = task, threads = threads, num_class = num_class, nrounds = nrounds,
       ...
     )
+    importances <- if (!is.null(fit_res$importances)) {
+      .aggregate_grouped_importances(
+        fit_res$importances,
+        ohe_tr$state$col_group,
+        ncol(x_train),
+        colnames(x_train)
+      )
+    } else {
+      NULL
+    }
+    wrapped <- list(
+      glmnet_model = fit_res$model,
+      lm_ohe_state = ohe_tr$state,
+      cat_schema = cs,
+      is_lm_ohe = TRUE,
+      best_lambda = fit_res$best_lambda
+    )
+    list(
+      model = wrapped,
+      predictions = fit_res$predictions,
+      importances = importances,
+      col_means = fit_res$col_means,
+      best_lambda = fit_res$best_lambda
+    )
   },
   predict_func = function(model, x_new, task, ...) {
+    if (is.list(model) && isTRUE(model$is_lm_ohe)) {
+      extra_args <- list(...)
+      th <- .pick_first_param(extra_args, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), default_threads())
+      th <- max(1L, as.integer(th))
+      x_san <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = model$cat_schema)
+      x_ohe <- .build_lm_ohe_design(x_san, state = model$lm_ohe_state, threads = th)
+      return(.glmnet_predict_core(model = model$glmnet_model, x_new = x_ohe, task = task, ...))
+    }
     .glmnet_predict_core(model = model, x_new = x_new, task = task, ...)
   },
   traits = list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
@@ -2283,9 +2506,13 @@ register_evaluator(
     if (!requireNamespace("keras3", quietly = TRUE)) {
       stop("The 'keras3' package is required for the keras3 evaluator.")
     }
-    
+
     # Extract tunable parameters from ... with defaults
     extra_params <- list(...)
+    .warn_ignored_offsets(extra_params, "keras3")
+    th <- .pick_first_param(extra_params, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), threads)
+    threads <- max(1L, as.integer(th))
+
     seed_val <- if (!is.null(extra_params$seed) && is.numeric(extra_params$seed) && is.finite(extra_params$seed)) {
       as.integer(extra_params$seed)
     } else {
@@ -2314,15 +2541,27 @@ register_evaluator(
     nn_units <- if (!is.null(extra_params$nn_units)) extra_params$nn_units else 64
     nn_dropout <- if (!is.null(extra_params$nn_dropout)) extra_params$nn_dropout else 0.2
     nn_lr <- if (!is.null(extra_params$nn_learning_rate)) extra_params$nn_learning_rate else 0.001
-    
-    # Ensure data is matrix
-    x_train <- as.matrix(x_train)
-    
+
+    if (!isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
+      x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+    }
+    cs <- attr(x_train, "cat_schema", exact = TRUE)
+    if (is.null(cs) && !is.null(extra_params$cat_schema)) {
+      cs <- extra_params$cat_schema
+    }
+    if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    }
+
+    sc <- matrix_impute_and_scale(x_train)
+    x_train_sc <- sc$X
+    x_val_sc <- if (!is.null(x_val)) matrix_impute_and_scale(x_val, stats = sc$stats)$X else NULL
+
     # Define model architecture
-    model <- keras3::keras_model_sequential(input_shape = ncol(x_train))
+    model <- keras3::keras_model_sequential(input_shape = ncol(x_train_sc))
     model <- keras3::layer_dense(model, units = nn_units, activation = "relu")
     if (nn_dropout > 0) model <- keras3::layer_dropout(model, rate = nn_dropout)
-    
+
     if (nn_layers > 1) {
       for (i in 2:nn_layers) {
         # Reduce units in subsequent layers, bounded at 16
@@ -2331,10 +2570,10 @@ register_evaluator(
         if (nn_dropout > 0) model <- keras3::layer_dropout(model, rate = nn_dropout)
       }
     }
-    
+
     # Task-specific output layer and compilation
     optimizer <- keras3::optimizer_adam(learning_rate = nn_lr)
-    
+
     if (task == "regression") {
       model <- keras3::layer_dense(model, units = 1)
       keras3::compile(model, optimizer = optimizer, loss = "mse")
@@ -2346,14 +2585,14 @@ register_evaluator(
       # Note: expects y_train to be integer 0 to num_class-1
       keras3::compile(model, optimizer = optimizer, loss = "sparse_categorical_crossentropy")
     }
-    
+
     # Prepare validation data if provided
     y_val <- extra_params$y_val
     early_stopping_rounds <- extra_params$early_stopping_rounds
     val_data <- NULL
     callbacks <- list()
-    if (!is.null(x_val) && !is.null(y_val)) {
-      val_data <- list(as.matrix(x_val), y_val)
+    if (!is.null(x_val_sc) && !is.null(y_val)) {
+      val_data <- list(x_val_sc, y_val)
       if (!is.null(early_stopping_rounds) && early_stopping_rounds > 0) {
         callbacks <- list(
           keras3::callback_early_stopping(
@@ -2364,54 +2603,70 @@ register_evaluator(
         )
       }
     }
-    
+
     # Train
     history <- keras3::fit(
       model,
-      x = x_train,
+      x = x_train_sc,
       y = y_train,
       epochs = nrounds,
       validation_data = val_data,
       callbacks = callbacks,
       verbose = 0
     )
-    
-    # Predict on validation
-    preds <- NULL
-    if (!is.null(x_val)) {
-      x_val_mat <- as.matrix(x_val)
-      if (task == "regression" || task == "classification") {
-        preds <- as.numeric(stats::predict(model, x_val_mat, verbose = 0))
-      } else if (task == "multiclass") {
-        # Return probability matrix
-        preds <- as.matrix(stats::predict(model, x_val_mat, verbose = 0))
+
+    best_it <- NULL
+    vl <- tryCatch(history$metrics$val_loss, error = function(e) NULL)
+    if (!is.null(vl) && is.numeric(vl) && length(vl) > 0L) {
+      fin_idx <- which(is.finite(vl))
+      if (length(fin_idx) > 0L) {
+        best_it <- as.integer(fin_idx[which.min(vl[fin_idx])])
       }
     }
-    
-    # NNs don't have native feature importances, return NULL
-    list(model = model, predictions = preds, importances = NULL)
+
+    # Predict on validation
+    preds <- NULL
+    if (!is.null(x_val_sc)) {
+      if (task == "regression" || task == "classification") {
+        preds <- as.numeric(stats::predict(model, x_val_sc, verbose = 0))
+      } else if (task == "multiclass") {
+        # Return probability matrix
+        preds <- as.matrix(stats::predict(model, x_val_sc, verbose = 0))
+      }
+    }
+
+    wrapped <- list(
+      keras_model = model,
+      cat_schema = cs,
+      scale_stats = sc$stats,
+      mu = sc$mu,
+      sigma = sc$sigma,
+      is_keras3_wrapped = TRUE
+    )
+    list(model = wrapped, predictions = preds, importances = NULL, best_iteration = best_it)
   },
   predict_func = function(model, x_new, task, ...) {
     if (!requireNamespace("keras3", quietly = TRUE)) {
       stop("The 'keras3' package is required for the keras3 evaluator.")
     }
-    x_mat <- as.matrix(x_new)
+    if (is.list(model) && isTRUE(model$is_keras3_wrapped)) {
+      extra_args <- list(...)
+      th <- .pick_first_param(extra_args, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), default_threads())
+      th <- max(1L, as.integer(th))
+      x_san <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = model$cat_schema)
+      x_mat <- matrix_impute_and_scale(x_san, stats = model$scale_stats)$X
+      keras_mod <- model$keras_model
+    } else {
+      x_mat <- as.matrix(x_new)
+      keras_mod <- model
+    }
     if (task == "regression" || task == "classification") {
-      as.numeric(stats::predict(model, x_mat, verbose = 0))
+      as.numeric(stats::predict(keras_mod, x_mat, verbose = 0))
     } else if (task == "multiclass") {
-      as.matrix(stats::predict(model, x_mat, verbose = 0))
+      as.matrix(stats::predict(keras_mod, x_mat, verbose = 0))
     }
   },
-  cleanup_func = function(model) {
-    if (requireNamespace("keras3", quietly = TRUE)) {
-      if (exists("clear_session", where = asNamespace("keras3"))) {
-        keras3::clear_session()
-      } else if (exists("k_clear_session", where = asNamespace("keras3"))) {
-        # Fallback for some versions
-        tryCatch(keras3::k_clear_session(), error = function(e) NULL)
-      }
-    }
-  },
+  cleanup_func = NULL,
   traits = list(is_tree = FALSE, iteration_param = "epochs", scale_iterations_with_data = FALSE)
 )
 
@@ -2494,6 +2749,7 @@ register_evaluator(
   train_func = function(x_train, y_train, x_val = NULL, task = "regression",
                         threads = default_threads(), num_class = NULL, nrounds = 50, ...) {
     extra_params <- list(...)
+    .warn_ignored_offsets(extra_params, "realmlp")
     if (!is.null(extra_params$threads)) threads <- as.integer(extra_params$threads)
     if (!is.null(extra_params$nthreads)) threads <- as.integer(extra_params$nthreads)
     if (!is.null(extra_params$nthread)) threads <- as.integer(extra_params$nthread)
@@ -3027,6 +3283,7 @@ register_evaluator(
     }
 
     extra_params <- list(...)
+    .warn_ignored_offsets(extra_params, "tabm")
     compute_imp <- !isFALSE(extra_params$compute_importances)
     th <- .pick_first_param(extra_params, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), threads)
     threads <- max(1L, as.integer(th))
@@ -3077,6 +3334,7 @@ register_evaluator(
     }
     use_es <- !is.null(x_val) && !is.null(y_val) && NROW(x_val) > 0L && es_rounds > 0L
     if (!use_es) es_rounds <- 0L
+    stop_epoch_val <- if (use_es) 0L else min(stop_epoch_val, n_epochs)
 
     verbose_int <- .nn_verbose_level(
       extra_params,
@@ -3367,6 +3625,7 @@ register_evaluator(
       stop("The 'ranger' package is required to use the 'ranger' evaluator.")
     }
     extra_params <- list(...)
+    .warn_ignored_offsets(extra_params, "ranger")
     compute_imp <- !isFALSE(extra_params$compute_importances)
     th <- .pick_first_param(extra_params, c("threads", "nthreads", "nthread", "num_threads", "n_jobs"), threads)
     threads <- max(1L, as.integer(th))

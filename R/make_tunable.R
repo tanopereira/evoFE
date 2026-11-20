@@ -157,6 +157,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
     }
 
     extra_args <- list(...)
+    want_importances <- !isFALSE(extra_args$compute_importances)
     if (is.null(fold_data) && !is.null(extra_args$fold_data)) {
       fold_data <- extra_args$fold_data
     }
@@ -282,9 +283,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       trial_params <- utils::modifyList(trial_params, x)
       trial_params <- strip_shadowed_aliases(trial_params, x)
       trial_params$fold_data <- NULL
-      if (is.null(trial_params$compute_importances)) {
-        trial_params$compute_importances <- FALSE
-      }
+      trial_params$compute_importances <- FALSE
       
       if (use_fold_data) {
         # Global cross-validation mode across pre-computed folds
@@ -309,7 +308,21 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
             trial_failed <- TRUE
             break
           }
-          scores[i] <- compute_metric(fd$y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
+          eval_preds <- res$predictions
+          eval_y_val <- fd$y_val
+          tt_st_fi <- fd$tt_state
+          if (!is.null(tt_st_fi)) {
+            if (isTRUE(fd$use_smearing) && !is.null(res$model) && !is.null(fd$y_train_raw)) {
+              tt_st_fi <- .estimate_model_train_smearing(
+                tt_st_fi, base_model_name, res$model, fd$x_train,
+                fd$y_train_raw, task = task, threads = threads
+              )
+            }
+            eval_preds <- .invert_target_transform(eval_preds, tt_st_fi, use_smearing = isTRUE(fd$use_smearing))
+            if (!is.null(fd$y_val_raw)) eval_y_val <- fd$y_val_raw
+            res$tt_state <- tt_st_fi
+          }
+          scores[i] <- compute_metric(eval_y_val, eval_preds, task, metric = metric, num_class = num_class, threads = threads)
           res$score <- scores[i]
           res$best_iteration <- extract_best_iteration(res)
           lam_val <- extract_trial_lambda(res)
@@ -580,6 +593,34 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
     # 5. Return cached winning trial outputs (or train on full data when no split/fold_data was used)
     if (use_fold_data) {
       if (!is.null(best_trial_cache$fold_res)) {
+        all_null_imp <- all(vapply(best_trial_cache$fold_res, function(fr) is.null(fr$importances), logical(1L)))
+        if (want_importances && all_null_imp && length(fold_data) >= 1L) {
+          fd1 <- fold_data[[1L]]
+          imp_params <- utils::modifyList(list(...), fixed_params)
+          imp_params <- utils::modifyList(imp_params, best_hyperparams)
+          imp_params <- strip_shadowed_aliases(imp_params, best_hyperparams)
+          imp_params$fold_data <- NULL
+          imp_params$compute_importances <- TRUE
+          imp_params <- .apply_offset_pair(imp_params, fd1$offset_args)
+          imp_res <- tryCatch(
+            do.call(base_evaluator$train_func, .merge_call_args(
+              list(x_train = fd1$x_train, y_train = fd1$y_train,
+                   x_val = fd1$x_val, y_val = fd1$y_val,
+                   task = task, threads = threads, num_class = num_class,
+                   metric = metric, verbose = FALSE),
+              imp_params
+            )),
+            error = function(e) NULL
+          )
+          if (!is.null(imp_res)) {
+            if (!is.null(imp_res$importances)) {
+              best_trial_cache$fold_res[[1L]]$importances <- imp_res$importances
+            }
+            if (!is.null(base_evaluator$cleanup_func) && !is.null(imp_res$model)) {
+              tryCatch(base_evaluator$cleanup_func(imp_res$model), error = function(e) NULL)
+            }
+          }
+        }
         out <- list(
           best_params = best_hyperparams,
           fold_res = best_trial_cache$fold_res,

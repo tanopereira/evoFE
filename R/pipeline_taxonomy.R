@@ -33,35 +33,38 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     } else if (at == "basic") {
       at <- intersect(all_t, c(
         "add", "subtract", "multiply", "divide",
-        "log", "sqrt", "reciprocal", "power", "displaced_log", "fourier_basis",
+        "log", "signed_log", "sqrt", "reciprocal", "power", "displaced_log", "fourier_basis",
         "normalized_difference", "frequency_encode", "numeric_freq", "pair_freq_encode",
-        "row_min", "row_max", "row_sd", "row_na_count",
+        "row_min", "row_max", "row_sd", "row_na_count", "is_na",
         "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance",
         "one_hot_encode", "target_encode", "pooled_target_encode", "target_sd_encode", "target_encode_multiclass",
         "numeric_target_encode", "pair_target_encode",
         "knn_target_encode", "ridge_oof_encode", "feature_hash",
         "rank_transform", "robust_scale", "smooth_clip", "yeo_johnson", "box_cox",
         "round_transform", "decimal_digit", "frac_part",
-        "groupby_mean", "groupby_min", "groupby_max", "groupby_diff", "groupby_nunique", "concat"
+        "datetime_extract", "datetime_cyclic", "date_diff",
+        "groupby_mean", "groupby_min", "groupby_max", "groupby_diff", "groupby_nunique", "groupby_count", "concat"
       ))
     } else if (at == "clustering") {
       at <- intersect(all_t, .CLUSTERING_MANIFOLD_TRANSFORMERS)
     } else if (at == "robust") {
       at <- intersect(all_t, c(
-        "log", "sqrt", "reciprocal", "power", "displaced_log", "rank_transform",
+        "log", "signed_log", "sqrt", "reciprocal", "power", "displaced_log", "rank_transform",
         "robust_scale", "smooth_clip", "yeo_johnson", "box_cox", "fourier_basis",
         "add", "subtract", "multiply", "divide",
         "normalized_difference", "log_ratio",
-        "row_min", "row_max", "row_sd", "row_na_count",
+        "row_min", "row_max", "row_sd", "row_na_count", "is_na",
         "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance",
-        "target_encode", "pooled_target_encode", "target_sd_encode", "woe_encode", "frequency_encode", "numeric_freq", "pair_freq_encode",
+        "target_encode", "pooled_target_encode", "target_sd_encode", "target_encode_multiclass", "woe_encode",
+        "frequency_encode", "numeric_freq", "pair_freq_encode",
         "numeric_target_encode", "pair_target_encode",
         "knn_target_encode", "ridge_oof_encode", "round_transform", "decimal_digit", "frac_part",
         "feature_hash",
+        "datetime_extract", "datetime_cyclic", "date_diff",
         "groupby_mean", "groupby_median", "groupby_sd",
         "groupby_zscore", "groupby_ratio", "groupby_quantile",
         "groupby_min", "groupby_max", "groupby_signed_log",
-        "groupby_diff", "groupby_median_diff", "groupby_range_pos", "groupby_rank", "groupby_nunique",
+        "groupby_diff", "groupby_median_diff", "groupby_range_pos", "groupby_rank", "groupby_nunique", "groupby_count",
         "quantile_binning", "pca", "concat", "mca", "famd", "between_group_pca"
       ))
     }
