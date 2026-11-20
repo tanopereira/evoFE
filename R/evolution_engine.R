@@ -38,6 +38,127 @@ tournament_select <- function(pop, k = 3) {
   }
 }
 
+# Shared generational breeding step for single- and multi-island evolution
+.breed_next_generation <- function(pop, pop_size, current_pop_size,
+                                   stagnation_count, early_stopping_generations,
+                                   dynamic_population, dynamic_population_growth_rate,
+                                   dynamic_population_decay_rate,
+                                   crossover_type, task, allowed_transformers,
+                                   raw_toggle_prob, recalculate_mask_prob,
+                                   fitness_cache, best_fitness_ref, evaluator,
+                                   migrated_genes = list(), gene_migration_prob = 0.2) {
+  num_survivors <- min(length(pop), max(2, floor(length(pop) / 2)))
+  survivors <- pop[1:num_survivors]
+
+  tested_gene_outputs <- unique(unlist(lapply(pop, function(ind) {
+    if (length(ind$genes) == 0) return(character(0))
+    vapply(ind$genes, function(g) g$output_col, character(1))
+  })))
+
+  global_importances <- list()
+  for (s in survivors) {
+    if (length(s$importances) > 0) {
+      for (feat in names(s$importances)) {
+        if (is.null(global_importances[[feat]])) {
+          global_importances[[feat]] <- c(s$importances[[feat]])
+        } else {
+          global_importances[[feat]] <- c(global_importances[[feat]], s$importances[[feat]])
+        }
+      }
+    }
+  }
+
+  global_importances_vec <- if (length(global_importances) > 0) sapply(global_importances, mean) else numeric(0)
+
+  stagnation_ratio <- if (!is.null(early_stopping_generations) && early_stopping_generations > 0) {
+    min(1, stagnation_count / early_stopping_generations)
+  } else {
+    0
+  }
+  adaptive_mutation_rate <- 0.3 + 0.4 * stagnation_ratio
+  temperature <- 0.1 + 0.9 * stagnation_ratio
+
+  target_pop_size <- pop_size
+  if (dynamic_population) {
+    if (stagnation_count > 0) {
+      current_pop_size <- max(current_pop_size + 1, floor(current_pop_size * dynamic_population_growth_rate))
+    } else {
+      current_pop_size <- max(pop_size, floor(current_pop_size * dynamic_population_decay_rate))
+    }
+    target_pop_size <- min(current_pop_size, pop_size * 5L)
+  }
+
+  next_gen <- list()
+  next_gen[[1]] <- survivors[[1]]
+
+  while (length(next_gen) < target_pop_size) {
+    idx <- length(next_gen) + 1
+    is_expansion <- idx > pop_size
+
+    if (is_expansion) {
+      p <- tournament_select(pop, k = 3)
+      child <- mutate(
+        p, verbose = FALSE, force_add = TRUE, importances = global_importances_vec,
+        temperature = 100.0, task = task, tested_gene_outputs = tested_gene_outputs,
+        allowed_transformers = allowed_transformers,
+        migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
+        raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
+      )
+    } else if (stats::runif(1) < (1 - adaptive_mutation_rate)) {
+      p1 <- tournament_select(pop, k = 3)
+      p2 <- tournament_select(pop, k = 3)
+
+      use_union <- FALSE
+      if (crossover_type == "union") {
+        use_union <- TRUE
+      } else if (crossover_type == "both") {
+        use_union <- stats::runif(1) < 0.5
+      }
+
+      child <- if (use_union) {
+        union_crossover(p1, p2, verbose = FALSE)
+      } else {
+        crossover(p1, p2, verbose = FALSE)
+      }
+
+      if (stats::runif(1) < 0.2) {
+        child <- mutate(
+          child, verbose = FALSE, importances = global_importances_vec,
+          temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs,
+          allowed_transformers = allowed_transformers,
+          migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
+          raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
+        )
+      }
+    } else {
+      p <- tournament_select(pop, k = 3)
+      child <- mutate(
+        p, verbose = FALSE, importances = global_importances_vec,
+        temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs,
+        allowed_transformers = allowed_transformers,
+        migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
+        raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
+      )
+    }
+
+    attempts <- 0
+    while (is_invalid_individual(child, next_gen, fitness_cache, best_fitness_ref, evaluator = evaluator) && attempts < 15) {
+      child <- mutate(
+        child, verbose = FALSE, force_add = TRUE, importances = global_importances_vec,
+        temperature = if (is_expansion) 100.0 else temperature, task = task,
+        tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers,
+        migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
+        raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
+      )
+      attempts <- attempts + 1
+    }
+
+    next_gen <- c(next_gen, list(child))
+  }
+
+  list(next_gen = next_gen, current_pop_size = current_pop_size)
+}
+
 #' Single generation step for a single island
 #'
 #' @noRd
@@ -175,90 +296,22 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
     viewer_send(viewer, "status", list(island = 1L, status = "breeding", generation = g))
   }
 
-  num_survivors <- min(length(pop), max(2, floor(length(pop) / 2)))
-  survivors <- pop[1:num_survivors]
-
-  tested_gene_outputs <- unique(unlist(lapply(pop, function(ind) {
-    if (length(ind$genes) == 0) return(character(0))
-    vapply(ind$genes, function(g) g$output_col, character(1))
-  })))
-
-  global_importances <- list()
-  for (s in survivors) {
-    if (length(s$importances) > 0) {
-      for (feat in names(s$importances)) {
-        if (is.null(global_importances[[feat]])) {
-          global_importances[[feat]] <- c(s$importances[[feat]])
-        } else {
-          global_importances[[feat]] <- c(global_importances[[feat]], s$importances[[feat]])
-        }
-      }
-    }
-  }
-
-  global_importances_vec <- if (length(global_importances) > 0) sapply(global_importances, mean) else numeric(0)
-
-  stagnation_ratio <- if (!is.null(early_stopping_generations) && early_stopping_generations > 0) {
-    min(1, generations_without_improvement / early_stopping_generations)
-  } else {
-    0
-  }
-  adaptive_mutation_rate <- 0.3 + 0.4 * stagnation_ratio
-  temperature <- 0.1 + 0.9 * stagnation_ratio
-
-  target_pop_size <- pop_size
-  if (dynamic_population) {
-    if (generations_without_improvement > 0) {
-      current_pop_size <- max(current_pop_size + 1, floor(current_pop_size * dynamic_population_growth_rate))
-    } else {
-      current_pop_size <- max(pop_size, floor(current_pop_size * dynamic_population_decay_rate))
-    }
-    target_pop_size <- min(current_pop_size, pop_size * 5L)
-  }
-
-  next_gen <- list()
-  next_gen[[1]] <- survivors[[1]]
-
-  while (length(next_gen) < target_pop_size) {
-    idx <- length(next_gen) + 1
-    is_expansion <- idx > pop_size
-
-    if (is_expansion) {
-      p <- tournament_select(pop, k = 3)
-      child <- mutate(p, verbose = FALSE, force_add = TRUE, importances = global_importances_vec, temperature = 100.0, task = task, tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers, raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob)
-    } else if (stats::runif(1) < (1 - adaptive_mutation_rate)) {
-      p1 <- tournament_select(pop, k = 3)
-      p2 <- tournament_select(pop, k = 3)
-
-      use_union <- FALSE
-      if (crossover_type == "union") {
-        use_union <- TRUE
-      } else if (crossover_type == "both") {
-        use_union <- stats::runif(1) < 0.5
-      }
-
-      if (use_union) {
-        child <- union_crossover(p1, p2, verbose = FALSE)
-      } else {
-        child <- crossover(p1, p2, verbose = FALSE)
-      }
-
-      if (stats::runif(1) < 0.2) {
-        child <- mutate(child, verbose = FALSE, importances = global_importances_vec, temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers, raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob)
-      }
-    } else {
-      p <- tournament_select(pop, k = 3)
-      child <- mutate(p, verbose = FALSE, importances = global_importances_vec, temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers, raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob)
-    }
-
-    attempts <- 0
-    while (is_invalid_individual(child, next_gen, fitness_cache, global_best_fitness, evaluator = evaluator) && attempts < 15) {
-      child <- mutate(child, verbose = FALSE, force_add = TRUE, importances = global_importances_vec, temperature = if (is_expansion) 100.0 else temperature, task = task, tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers, raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob)
-      attempts <- attempts + 1
-    }
-
-    next_gen <- c(next_gen, list(child))
-  }
+  breed_res <- .breed_next_generation(
+    pop = pop, pop_size = pop_size, current_pop_size = current_pop_size,
+    stagnation_count = generations_without_improvement,
+    early_stopping_generations = early_stopping_generations,
+    dynamic_population = dynamic_population,
+    dynamic_population_growth_rate = dynamic_population_growth_rate,
+    dynamic_population_decay_rate = dynamic_population_decay_rate,
+    crossover_type = crossover_type, task = task,
+    allowed_transformers = allowed_transformers,
+    raw_toggle_prob = raw_toggle_prob,
+    recalculate_mask_prob = recalculate_mask_prob,
+    fitness_cache = fitness_cache, best_fitness_ref = global_best_fitness,
+    evaluator = evaluator
+  )
+  next_gen <- breed_res$next_gen
+  current_pop_size <- breed_res$current_pop_size
 
   list(
     pop = next_gen,
@@ -525,7 +578,7 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
       island_gens_without_improvement = island_gens_without_improvement,
       island_improved_by_migration = island_improved_by_migration,
       migrated_genes_pool = migrated_genes_pool, migration = migration,
-      migration_rate = migration_rate, gene_migration_prob = gene_migration_prob, migration_topology = migration_topology,
+      migration_rate = migration_rate, migration_topology = migration_topology,
       island_evaluators = island_evaluators, row_split_islands = row_split_islands,
       per_island_validation = per_island_validation, evaluation_strategy = evaluation_strategy,
       data = data, target_col = target_col, task = task, cv_folds = cv_folds,
@@ -564,127 +617,27 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
     if (record) {
       viewer_send(viewer, "status", list(island = j, status = "breeding", generation = g))
     }
-    pop <- pop_list[[j]]
-    num_survivors <- min(length(pop), max(2, floor(length(pop) / 2)))
-    survivors <- pop[1:num_survivors]
-
-    tested_gene_outputs <- unique(unlist(lapply(pop, function(ind) {
-      if (length(ind$genes) == 0) return(character(0))
-      vapply(ind$genes, function(g) g$output_col, character(1))
-    })))
-
-    global_importances <- list()
-    for (s in survivors) {
-      if (length(s$importances) > 0) {
-        for (feat in names(s$importances)) {
-          if (is.null(global_importances[[feat]])) {
-            global_importances[[feat]] <- c(s$importances[[feat]])
-          } else {
-            global_importances[[feat]] <- c(global_importances[[feat]], s$importances[[feat]])
-          }
-        }
-      }
-    }
-
-    global_importances_vec <- if (length(global_importances) > 0) sapply(global_importances, mean) else numeric(0)
-
-    stagnation_ratio <- if (!is.null(early_stopping_generations) && early_stopping_generations > 0) {
-      min(1, island_gens_without_improvement[j] / early_stopping_generations)
-    } else {
-      0
-    }
-    adaptive_mutation_rate <- 0.3 + 0.4 * stagnation_ratio
-    temperature <- 0.1 + 0.9 * stagnation_ratio
-
-    target_pop_size <- pop_size
-    if (dynamic_population) {
-      if (island_gens_without_improvement[j] > 0) {
-        island_current_pop_size[j] <- max(island_current_pop_size[j] + 1, floor(island_current_pop_size[j] * dynamic_population_growth_rate))
-      } else {
-        island_current_pop_size[j] <- max(pop_size, floor(island_current_pop_size[j] * dynamic_population_decay_rate))
-      }
-      target_pop_size <- min(island_current_pop_size[j], pop_size * 5L)
-    }
-
-    next_gen <- list()
-    next_gen[[1]] <- survivors[[1]]
-
     cur_island_cache <- if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[j]] else fitness_cache
     cur_island_best_fit <- if (row_split_islands || evaluation_strategy == "metacv") island_best_fitness[j] else global_best_fitness
-
-    while (length(next_gen) < target_pop_size) {
-      idx <- length(next_gen) + 1
-      is_expansion <- idx > pop_size
-
-      if (is_expansion) {
-        p <- tournament_select(pop, k = 3)
-        child <- mutate(p,
-          verbose = FALSE, force_add = TRUE, importances = global_importances_vec,
-          temperature = 100.0, task = task, tested_gene_outputs = tested_gene_outputs,
-          allowed_transformers = get_island_transformers(j),
-          migrated_genes = migrated_genes_pool[[j]],
-          gene_migration_prob = gene_migration_prob,
-          raw_toggle_prob = raw_toggle_prob,
-          recalculate_mask_prob = recalculate_mask_prob
-        )
-      } else if (stats::runif(1) < (1 - adaptive_mutation_rate)) {
-        p1 <- tournament_select(pop, k = 3)
-        p2 <- tournament_select(pop, k = 3)
-
-        use_union <- FALSE
-        if (crossover_type == "union") {
-          use_union <- TRUE
-        } else if (crossover_type == "both") {
-          use_union <- stats::runif(1) < 0.5
-        }
-
-        if (use_union) {
-          child <- union_crossover(p1, p2, verbose = FALSE)
-        } else {
-          child <- crossover(p1, p2, verbose = FALSE)
-        }
-
-        if (stats::runif(1) < 0.2) {
-          child <- mutate(child,
-            verbose = FALSE, importances = global_importances_vec,
-            temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs,
-            allowed_transformers = get_island_transformers(j),
-            migrated_genes = migrated_genes_pool[[j]],
-            gene_migration_prob = gene_migration_prob,
-            raw_toggle_prob = raw_toggle_prob,
-            recalculate_mask_prob = recalculate_mask_prob
-          )
-        }
-      } else {
-        p <- tournament_select(pop, k = 3)
-        child <- mutate(p,
-          verbose = FALSE, importances = global_importances_vec,
-          temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs,
-          allowed_transformers = get_island_transformers(j),
-          migrated_genes = migrated_genes_pool[[j]],
-          gene_migration_prob = gene_migration_prob,
-          raw_toggle_prob = raw_toggle_prob,
-          recalculate_mask_prob = recalculate_mask_prob
-        )
-      }
-
-      attempts <- 0
-      while (is_invalid_individual(child, next_gen, cur_island_cache, cur_island_best_fit, evaluator = island_evaluators[j]) && attempts < 15) {
-        child <- mutate(child,
-          verbose = FALSE, force_add = TRUE, importances = global_importances_vec,
-          temperature = if (is_expansion) 100.0 else temperature, task = task,
-          tested_gene_outputs = tested_gene_outputs, allowed_transformers = get_island_transformers(j),
-          migrated_genes = migrated_genes_pool[[j]],
-          gene_migration_prob = gene_migration_prob,
-          raw_toggle_prob = raw_toggle_prob,
-          recalculate_mask_prob = recalculate_mask_prob
-        )
-        attempts <- attempts + 1
-      }
-
-      next_gen <- c(next_gen, list(child))
-    }
-    pop_list[[j]] <- next_gen
+    breed_res <- .breed_next_generation(
+      pop = pop_list[[j]], pop_size = pop_size,
+      current_pop_size = island_current_pop_size[j],
+      stagnation_count = island_gens_without_improvement[j],
+      early_stopping_generations = early_stopping_generations,
+      dynamic_population = dynamic_population,
+      dynamic_population_growth_rate = dynamic_population_growth_rate,
+      dynamic_population_decay_rate = dynamic_population_decay_rate,
+      crossover_type = crossover_type, task = task,
+      allowed_transformers = get_island_transformers(j),
+      raw_toggle_prob = raw_toggle_prob,
+      recalculate_mask_prob = recalculate_mask_prob,
+      fitness_cache = cur_island_cache, best_fitness_ref = cur_island_best_fit,
+      evaluator = island_evaluators[j],
+      migrated_genes = migrated_genes_pool[[j]],
+      gene_migration_prob = gene_migration_prob
+    )
+    island_current_pop_size[j] <- breed_res$current_pop_size
+    pop_list[[j]] <- breed_res$next_gen
   }
 
   list(

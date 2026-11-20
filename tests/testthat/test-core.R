@@ -3808,5 +3808,71 @@ test_that("Batch 3B: Stage 3 view parsimony, option preservation, OOF adversaria
   expect_gt(mean(sel_idx <= 200L), 0.70)
 })
 
+test_that("Batch 4: modular registry, shared helpers, and cleanups preserve behavior", {
+  # 1. All built-in evaluators and MBO/TabArena tuners register cleanly and report scale traits
+  evs <- list_evaluators()
+  expected_base <- c(
+    "lightgbm", "lightgbm_rf", "xgboost", "catboost",
+    "lm", "spline_lm", "keras3", "realmlp", "rff", "tabm", "ranger"
+  )
+  expect_true(all(expected_base %in% evs))
+  expect_true(all(paste0(setdiff(expected_base, "keras3"), "_mbo") %in% evs))
+  expect_true(all(paste0(setdiff(expected_base, "keras3"), "_tabarena") %in% evs))
+  expect_true(evoFE:::.evaluator_scales_iterations("lightgbm"))
+  expect_false(evoFE:::.evaluator_scales_iterations("lightgbm_rf"))
+  expect_false(evoFE:::.evaluator_scales_iterations("ranger"))
+  expect_false(evoFE:::.evaluator_scales_iterations("realmlp"))
+  expect_false(evoFE:::.evaluator_scales_iterations("tabm"))
+
+  # 2. Paired binary target encoder preserves training polarity on single-class validation sets
+  bp <- evoFE:::.encode_binary_target_pair(c("no", "yes", "no"), c("yes", "yes"))
+  expect_identical(bp$train, c(0L, 1L, 0L))
+  expect_identical(bp$val, c(1L, 1L))
+
+  # 3. .fill_missing_features adds 0.0 for missing numeric cols and NA factor with schema levels for missing cats
+  dt_partial <- data.table::data.table(x1 = c(1.5, 2.5))
+  cs <- list(names = "c_miss", levels = list(c_miss = c("A", "B")))
+  dt_filled <- evoFE:::.fill_missing_features(dt_partial, c("x1", "x_miss", "c_miss"), cs)
+  expect_equal(dt_filled$x_miss, c(0.0, 0.0))
+  expect_true(is.factor(dt_filled$c_miss))
+  expect_equal(levels(dt_filled$c_miss), c("A", "B"))
+  expect_true(all(is.na(dt_filled$c_miss)))
+
+  # 4. Legacy feature_distance migration routes via policy_gibbs_push(weight_by = "feature_distance")
+  set.seed(123)
+  state_mig <- list(
+    pop_list = list(
+      list(create_individual(numeric_cols = c("a", "b"))),
+      list(create_individual(numeric_cols = c("a", "b"))),
+      list(create_individual(numeric_cols = c("c", "d")))
+    ),
+    island_best_fitness = c(0.8, 0.81, 0.82),
+    island_gens_without_improvement = c(0L, 0L, 0L)
+  )
+  txs_fd <- evoFE:::resolve_island_migration_transactions(
+    state_mig, migration_topology = "feature_distance", migration_temperature = 0.2, islands = 3L
+  )
+  expect_equal(length(txs_fd), 3L)
+  for (tx in txs_fd) {
+    expect_true(tx$from != tx$to)
+    expect_false(isTRUE(tx$is_pull))
+  }
+
+  # 5. evaluate_fitness keeps ind$penalty dimensionless when complexity_penalty = 0 and sd_penalty > 0
+  set.seed(7)
+  n <- 60L
+  x1 <- stats::rnorm(n)
+  df_sd <- data.frame(x1 = x1, x2 = stats::rnorm(n), y = 3 * x1 + stats::rnorm(n, sd = 0.3))
+  ind_sd <- create_individual(genes = list(), numeric_cols = c("x1", "x2"))
+  ev_sd <- evaluate_fitness(
+    ind_sd, df_sd, "y", task = "regression",
+    cv_folds = 3L, fold_ids = rep(1:3, length.out = n),
+    evaluator = "lm", complexity_penalty = 0, sd_penalty = 1.0, threads = 1L
+  )
+  expect_equal(ev_sd$penalty, 0.0)
+  expect_gt(ev_sd$sd_penalty_val, 0.0)
+  expect_equal(ev_sd$fitness, ev_sd$raw_fitness - ev_sd$sd_penalty_val, tolerance = 1e-10)
+})
+
 
 

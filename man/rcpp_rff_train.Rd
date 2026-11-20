@@ -11,7 +11,7 @@ rcpp_rff_train(
   y_val = NULL,
   task = "regression",
   sigma = -1,
-  lambda = 0.01,
+  lambda = -1,
   n_features = 512L,
   kernel = "rbf",
   approx_method = "rff",
@@ -39,7 +39,7 @@ rcpp_rff_train(
 
 \item{sigma}{Kernel bandwidth (> 0); if <= 0, auto median heuristic is used.}
 
-\item{lambda}{L2 ridge regularization penalty.}
+\item{lambda}{L2 ridge regularization penalty (> 0); if <= 0, auto-selects via validation metric or GCV/AIC.}
 
 \item{n_features}{Number of random features or Nystrom landmarks.}
 
@@ -59,14 +59,14 @@ rcpp_rff_train(
 
 \item{offset_val}{Optional validation offset vector (N_val or N_val * K column-major).}
 
-\item{max_irls_iter}{Maximum Newton-IRLS / L-BFGS iterations for classification.}
+\item{max_irls_iter}{Maximum Newton-IRLS / Bohning iterations for classification.}
 
 \item{irls_tol}{Convergence tolerance for classification solver.}
 
 \item{compute_importances}{Logical: whether to compute feature importances (default TRUE).}
 }
 \value{
-A List containing model_state, val_preds, val_score, importances, and sigma.
+A List containing model_state, val_preds, val_score, best_val_score, best_lambda, importances, and sigma.
 }
 \description{
 Train RFF or Nystrom Kernel Ridge / Logistic Model in C++

@@ -1,5 +1,214 @@
 # Feature Pooling Operators
 
+# Shared gene-pooling helper for final and historical gene evaluation
+.evaluate_pooled_genes <- function(genes, best_ind, data, target_col, task = "classification",
+                                   cv_folds = 3L, evaluation_strategy = "cv",
+                                   split_ids_val = NULL, shared_splits = NULL,
+                                   evaluator_main = "lightgbm", fold_ids = NULL,
+                                   island_shared_splits = NULL, shared_folds = NULL,
+                                   shared_full = NULL, state_cache = NULL,
+                                   threads = default_threads(), metric = "default", verbose = FALSE,
+                                   complexity_penalty = 0, complexity_mode = "bic_dynamic",
+                                   complexity_floor = 0.20, complexity_target = "all_features",
+                                   baseline_fitness = NULL, islands = 1L,
+                                   record = FALSE, evolution_log = NULL, viewer = NULL,
+                                   best_ind_source = "Island 1", oof_preds = NULL,
+                                   fitness_cache = NULL, metacv_selection = "tournament",
+                                   island_idx = NULL, mode = c("final", "historical"), ...) {
+  mode <- match.arg(mode)
+  is_final <- identical(mode, "final")
+
+  if (verbose) {
+    if (is_final) {
+      message("\nEvaluating pooled features (all final genes)...")
+    } else {
+      message("\nEvaluating historical pooled features (best genes from all generations)...")
+    }
+  }
+
+  deduped_genes <- list()
+  if (length(genes) > 0L) {
+    out_cols <- vapply(genes, function(g) g$output_col, character(1))
+    keep_idx <- !duplicated(out_cols)
+    deduped_genes <- lapply(genes[keep_idx], function(gene) {
+      gene$state <- NULL
+      gene
+    })
+  }
+
+  super_ind <- NULL
+  adopted <- FALSE
+
+  if (length(deduped_genes) > 0L) {
+    super_ind <- create_individual(
+      genes = deduped_genes,
+      numeric_cols = best_ind$numeric_cols,
+      categorical_cols = best_ind$categorical_cols,
+      datetime_cols = best_ind$datetime_cols,
+      all_numeric_cols = best_ind$all_numeric_cols,
+      all_categorical_cols = best_ind$all_categorical_cols,
+      all_datetime_cols = best_ind$all_datetime_cols
+    )
+
+    best_eval_curr <- if (!is.null(best_ind$evaluator)) best_ind$evaluator else evaluator_main
+    if (!is.null(best_ind$best_params)) {
+      super_ind$best_params <- best_ind$best_params
+    }
+    resolved_pool <- resolve_tuned_evaluator(best_eval_curr, super_ind$best_params, list(...))
+
+    super_key <- individual_to_cache_key(super_ind)
+    best_key <- individual_to_cache_key(best_ind)
+    if (is_final && identical(super_key, best_key) && !is.na(best_ind$fitness)) {
+      super_ind <- best_ind
+    } else {
+      use_island_split <- is_final &&
+        identical(evaluation_strategy, "metacv") &&
+        !identical(metacv_selection, "tournament") &&
+        !is.null(island_idx) && !is.null(island_shared_splits) &&
+        island_idx <= length(island_shared_splits)
+
+      if (is_final && identical(evaluation_strategy, "metacv") && !identical(metacv_selection, "tournament") && is.null(island_idx)) {
+        if (is.null(best_ind$fold_metrics) || length(best_ind$fold_metrics) < islands) {
+          best_full <- strip_individual_state(best_ind)
+          best_full <- do.call(evaluate_fitness, .merge_call_args(
+            list(
+              best_full, data = data, target_col = target_col,
+              task = task, cv_folds = islands, evaluation_strategy = "cv",
+              split_ids = NULL, shared_splits = NULL,
+              evaluator = resolved_pool$evaluator, fold_ids = fold_ids,
+              shared_folds = island_shared_splits, shared_full = shared_full,
+              state_cache = state_cache, threads = threads, metric = metric,
+              verbose = FALSE, allow_prune = TRUE,
+              complexity_penalty = complexity_penalty, complexity_mode = complexity_mode,
+              complexity_floor = complexity_floor, complexity_target = complexity_target,
+              baseline_fitness = baseline_fitness, running_best_fitness = best_ind$fitness,
+              n_samples = nrow(data), fitness_cache = fitness_cache
+            ),
+            resolved_pool$extra_args
+          ))
+          if (!is.na(best_full$fitness)) {
+            best_ind <- best_full
+            best_ind$evaluator <- best_eval_curr
+          }
+        }
+      }
+
+      pool_cache_key <- if (!is.null(fitness_cache) && is.environment(fitness_cache) && !use_island_split) {
+        digest::digest(paste0(resolved_pool$evaluator, "::", super_key), algo = "md5", serialize = FALSE)
+      } else {
+        NULL
+      }
+      if (!is.null(pool_cache_key) && exists(pool_cache_key, envir = fitness_cache, inherits = FALSE)) {
+        super_ind <- get(pool_cache_key, envir = fitness_cache, inherits = FALSE)
+      } else {
+        pool_eval_strat <- if (use_island_split) "split" else if (evaluation_strategy == "metacv") "cv" else evaluation_strategy
+        pool_shared_splits <- if (use_island_split) island_shared_splits[[island_idx]] else if (evaluation_strategy == "metacv") NULL else shared_splits
+        pool_shared_folds <- if (use_island_split) NULL else if (evaluation_strategy == "metacv") island_shared_splits else shared_folds
+        super_ind <- do.call(evaluate_fitness, .merge_call_args(
+          list(
+            super_ind, data = data, target_col = target_col,
+            task = task,
+            cv_folds = if (evaluation_strategy == "metacv" && !use_island_split) islands else cv_folds,
+            evaluation_strategy = pool_eval_strat,
+            split_ids = if (use_island_split) NULL else split_ids_val,
+            shared_splits = pool_shared_splits,
+            evaluator = resolved_pool$evaluator, fold_ids = fold_ids,
+            shared_folds = pool_shared_folds,
+            shared_full = shared_full, state_cache = state_cache,
+            threads = threads, metric = metric, verbose = verbose, allow_prune = TRUE,
+            complexity_penalty = complexity_penalty,
+            complexity_mode = complexity_mode,
+            complexity_floor = complexity_floor,
+            complexity_target = complexity_target,
+            baseline_fitness = baseline_fitness,
+            running_best_fitness = best_ind$fitness,
+            n_samples = nrow(data),
+            fitness_cache = if (!use_island_split) fitness_cache else NULL
+          ),
+          resolved_pool$extra_args
+        ))
+        if (!is.null(pool_cache_key)) {
+          assign(pool_cache_key, super_ind, envir = fitness_cache)
+        }
+      }
+    }
+
+    if (is.null(super_ind$best_params) && !is.null(best_ind$best_params)) {
+      super_ind$best_params <- best_ind$best_params
+    }
+    if (is.null(super_ind$best_iteration) && !is.null(best_ind$best_iteration)) {
+      super_ind$best_iteration <- best_ind$best_iteration
+    }
+    if (is.null(super_ind$train_size) && !is.null(best_ind$train_size)) {
+      super_ind$train_size <- best_ind$train_size
+    }
+
+    if (!is.na(super_ind$fitness) && (is.na(best_ind$fitness) || super_ind$fitness > best_ind$fitness)) {
+      if (verbose) {
+        if (is_final) {
+          message(sprintf(
+            "  Pooled features improved validation fitness from %.4f to %.4f. Using pooled features.",
+            best_ind$fitness, super_ind$fitness
+          ))
+        } else {
+          message(sprintf(
+            "  Historical pooled features improved validation fitness from %.4f to %.4f. Using historical pooled features.",
+            best_ind$fitness, super_ind$fitness
+          ))
+        }
+      }
+      best_ind <- super_ind
+      best_ind$evaluator <- best_eval_curr
+      best_ind_source <- if (is_final) "Adopted (Pooled)" else "Adopted (Historical)"
+      adopted <- TRUE
+      oof_preds <- best_ind$val_preds
+    } else if (verbose) {
+      if (is_final) {
+        message(sprintf(
+          "  Pooled features (fitness: %.4f) did not exceed best individual (fitness: %.4f). Using best individual.",
+          super_ind$fitness, best_ind$fitness
+        ))
+      } else {
+        message(sprintf(
+          "  Historical pooled features (fitness: %.4f) did not exceed current best fitness (fitness: %.4f). Keeping current best individual.",
+          super_ind$fitness, best_ind$fitness
+        ))
+      }
+    }
+  } else if (verbose) {
+    message(if (is_final) "  No final genes found to evaluate." else "  No historical genes found to evaluate.")
+  }
+
+  if (record) {
+    if (is.null(evolution_log)) evolution_log <- list()
+    pooled_fit <- if (!is.null(super_ind)) super_ind$fitness else best_ind$fitness
+    pooled_ind <- if (!is.null(super_ind)) super_ind else best_ind
+    log_entry <- list(
+      n_genes = length(deduped_genes),
+      fitness = pooled_fit,
+      adopted = adopted,
+      recipe = individual_to_recipe_string(pooled_ind),
+      baseline_fitness = baseline_fitness,
+      improvement = if (!is.null(baseline_fitness) && is.finite(baseline_fitness) && is.finite(pooled_fit)) {
+        pooled_fit - baseline_fitness
+      } else {
+        NULL
+      }
+    )
+    log_slot <- if (is_final) "pooled" else "historical"
+    evolution_log[[log_slot]] <- log_entry
+    viewer_send(viewer, log_slot, log_entry)
+  }
+
+  list(
+    best_ind = best_ind,
+    best_ind_source = best_ind_source,
+    adopted = adopted,
+    oof_preds = oof_preds,
+    evolution_log = evolution_log
+  )
+}
+
 #' Pool and evaluate all unique genes from the final population
 #'
 #' @param pop Final evaluated population list
@@ -48,184 +257,28 @@ pool_final_genes <- function(pop, best_ind, data, target_col, task = "classifica
                              best_ind_source = "Island 1", oof_preds = NULL,
                              fitness_cache = NULL, metacv_selection = "tournament",
                              island_idx = NULL, ...) {
-  if (verbose) {
-    message("\nEvaluating pooled features (all final genes)...")
-  }
-
-  # 1. Collect all genes from all individuals in the final population
   all_genes <- unlist(lapply(pop, function(ind) ind$genes), recursive = FALSE)
-
-  # 2. De-duplicate genes by their unique output column name
-  deduped_genes <- list()
-  if (length(all_genes) > 0L) {
-    out_cols <- vapply(all_genes, function(g) g$output_col, character(1))
-    keep_idx <- !duplicated(out_cols)
-    deduped_genes <- lapply(all_genes[keep_idx], function(gene) {
-      gene$state <- NULL
-      gene
-    })
-  }
-
-  super_ind <- NULL
-  adopted_pooled <- FALSE
-
-  if (length(deduped_genes) > 0) {
-    # 3. Create the super-individual
-    super_ind <- create_individual(
-      genes = deduped_genes,
-      numeric_cols = best_ind$numeric_cols,
-      categorical_cols = best_ind$categorical_cols,
-      datetime_cols = best_ind$datetime_cols,
-      all_numeric_cols = best_ind$all_numeric_cols,
-      all_categorical_cols = best_ind$all_categorical_cols,
-      all_datetime_cols = best_ind$all_datetime_cols
-    )
-
-    best_eval_curr <- if (!is.null(best_ind$evaluator)) best_ind$evaluator else evaluator_main
-    if (!is.null(best_ind$best_params)) {
-      super_ind$best_params <- best_ind$best_params
-    }
-    resolved_pool <- resolve_tuned_evaluator(best_eval_curr, super_ind$best_params, list(...))
-
-    # Fast short-circuit if pooled recipe is identical to best_ind
-    super_key <- individual_to_cache_key(super_ind)
-    best_key <- individual_to_cache_key(best_ind)
-    if (identical(super_key, best_key) && !is.na(best_ind$fitness)) {
-      super_ind <- best_ind
-    } else {
-      use_island_split <- identical(evaluation_strategy, "metacv") &&
-        !identical(metacv_selection, "tournament") &&
-        !is.null(island_idx) && !is.null(island_shared_splits) &&
-        island_idx <= length(island_shared_splits)
-      if (identical(evaluation_strategy, "metacv") && !identical(metacv_selection, "tournament") && is.null(island_idx)) {
-        # Ensure best_ind is scored on full CV before apples-to-apples global comparison
-        if (is.null(best_ind$fold_metrics) || length(best_ind$fold_metrics) < islands) {
-          best_full <- strip_individual_state(best_ind)
-          best_full <- do.call(evaluate_fitness, .merge_call_args(
-            list(
-              best_full, data = data, target_col = target_col,
-              task = task, cv_folds = islands, evaluation_strategy = "cv",
-              split_ids = NULL, shared_splits = NULL,
-              evaluator = resolved_pool$evaluator, fold_ids = fold_ids,
-              shared_folds = island_shared_splits, shared_full = shared_full,
-              state_cache = state_cache, threads = threads, metric = metric,
-              verbose = FALSE, allow_prune = TRUE,
-              complexity_penalty = complexity_penalty, complexity_mode = complexity_mode,
-              complexity_floor = complexity_floor, complexity_target = complexity_target,
-              baseline_fitness = baseline_fitness, running_best_fitness = best_ind$fitness,
-              n_samples = nrow(data), fitness_cache = fitness_cache
-            ),
-            resolved_pool$extra_args
-          ))
-          if (!is.na(best_full$fitness)) {
-            best_ind <- best_full
-            best_ind$evaluator <- best_eval_curr
-          }
-        }
-      }
-
-      pool_cache_key <- if (!is.null(fitness_cache) && is.environment(fitness_cache) && !use_island_split) {
-        digest::digest(paste0(resolved_pool$evaluator, "::", super_key), algo = "md5", serialize = FALSE)
-      } else {
-        NULL
-      }
-      if (!is.null(pool_cache_key) && exists(pool_cache_key, envir = fitness_cache, inherits = FALSE)) {
-        super_ind <- get(pool_cache_key, envir = fitness_cache, inherits = FALSE)
-      } else {
-        pool_eval_strat <- if (use_island_split) "split" else if (evaluation_strategy == "metacv") "cv" else evaluation_strategy
-        pool_shared_splits <- if (use_island_split) island_shared_splits[[island_idx]] else if (evaluation_strategy == "metacv") NULL else shared_splits
-        pool_shared_folds <- if (use_island_split) NULL else if (evaluation_strategy == "metacv") island_shared_splits else shared_folds
-        # 4. Evaluate the super-individual's fitness
-        super_ind <- do.call(evaluate_fitness, .merge_call_args(
-          list(
-            super_ind, data = data, target_col = target_col,
-            task = task,
-            cv_folds = if (evaluation_strategy == "metacv" && !use_island_split) islands else cv_folds,
-            evaluation_strategy = pool_eval_strat,
-            split_ids = if (use_island_split) NULL else split_ids_val,
-            shared_splits = pool_shared_splits,
-            evaluator = resolved_pool$evaluator, fold_ids = fold_ids,
-            shared_folds = pool_shared_folds,
-            shared_full = shared_full, state_cache = state_cache,
-            threads = threads, metric = metric, verbose = verbose, allow_prune = TRUE,
-            complexity_penalty = complexity_penalty,
-            complexity_mode = complexity_mode,
-            complexity_floor = complexity_floor,
-            complexity_target = complexity_target,
-            baseline_fitness = baseline_fitness,
-            running_best_fitness = best_ind$fitness,
-            n_samples = nrow(data),
-            fitness_cache = if (!use_island_split) fitness_cache else NULL
-          ),
-          resolved_pool$extra_args
-        ))
-        if (!is.null(pool_cache_key)) {
-          assign(pool_cache_key, super_ind, envir = fitness_cache)
-        }
-      }
-    }
-
-    if (is.null(super_ind$best_params) && !is.null(best_ind$best_params)) {
-      super_ind$best_params <- best_ind$best_params
-    }
-    if (is.null(super_ind$best_iteration) && !is.null(best_ind$best_iteration)) {
-      super_ind$best_iteration <- best_ind$best_iteration
-    }
-    if (is.null(super_ind$train_size) && !is.null(best_ind$train_size)) {
-      super_ind$train_size <- best_ind$train_size
-    }
-
-    if (!is.na(super_ind$fitness) && (is.na(best_ind$fitness) || super_ind$fitness > best_ind$fitness)) {
-      if (verbose) {
-        message(sprintf(
-          "  Pooled features improved validation fitness from %.4f to %.4f. Using pooled features.",
-          best_ind$fitness, super_ind$fitness
-        ))
-      }
-      best_ind <- super_ind
-      best_ind$evaluator <- best_eval_curr
-      best_ind_source <- "Adopted (Pooled)"
-      adopted_pooled <- TRUE
-      oof_preds <- best_ind$val_preds
-    } else {
-      if (verbose) {
-        message(sprintf(
-          "  Pooled features (fitness: %.4f) did not exceed best individual (fitness: %.4f). Using best individual.",
-          super_ind$fitness, best_ind$fitness
-        ))
-      }
-    }
-  } else {
-    if (verbose) {
-      message("  No final genes found to evaluate.")
-    }
-  }
-
-  if (record) {
-    if (is.null(evolution_log)) evolution_log <- list()
-    pooled_fit <- if (!is.null(super_ind)) super_ind$fitness else best_ind$fitness
-    pooled_ind <- if (!is.null(super_ind)) super_ind else best_ind
-    evolution_log$pooled <- list(
-      n_genes = length(deduped_genes),
-      fitness = pooled_fit,
-      adopted = adopted_pooled,
-      recipe = individual_to_recipe_string(pooled_ind),
-      baseline_fitness = baseline_fitness,
-      improvement = if (!is.null(baseline_fitness) && is.finite(baseline_fitness) && is.finite(pooled_fit)) {
-        pooled_fit - baseline_fitness
-      } else {
-        NULL
-      }
-    )
-    viewer_send(viewer, "pooled", evolution_log$pooled)
-  }
-
+  res <- .evaluate_pooled_genes(
+    genes = all_genes, best_ind = best_ind, data = data, target_col = target_col,
+    task = task, cv_folds = cv_folds, evaluation_strategy = evaluation_strategy,
+    split_ids_val = split_ids_val, shared_splits = shared_splits,
+    evaluator_main = evaluator_main, fold_ids = fold_ids,
+    island_shared_splits = island_shared_splits, shared_folds = shared_folds,
+    shared_full = shared_full, state_cache = state_cache, threads = threads,
+    metric = metric, verbose = verbose, complexity_penalty = complexity_penalty,
+    complexity_mode = complexity_mode, complexity_floor = complexity_floor,
+    complexity_target = complexity_target, baseline_fitness = baseline_fitness,
+    islands = islands, record = record, evolution_log = evolution_log,
+    viewer = viewer, best_ind_source = best_ind_source, oof_preds = oof_preds,
+    fitness_cache = fitness_cache, metacv_selection = metacv_selection,
+    island_idx = island_idx, mode = "final", ...
+  )
   list(
-    best_ind = best_ind,
-    best_ind_source = best_ind_source,
-    adopted_pooled = adopted_pooled,
-    oof_preds = oof_preds,
-    evolution_log = evolution_log
+    best_ind = res$best_ind,
+    best_ind_source = res$best_ind_source,
+    adopted_pooled = res$adopted,
+    oof_preds = res$oof_preds,
+    evolution_log = res$evolution_log
   )
 }
 
@@ -275,131 +328,30 @@ pool_historical_genes <- function(historical_best_genes, best_ind, data, target_
                                   baseline_fitness = NULL, islands = 1L,
                                   record = FALSE, evolution_log = NULL, viewer = NULL,
                                   best_ind_source = "Island 1", oof_preds = NULL, ...) {
-  if (verbose) {
-    message("\nEvaluating historical pooled features (best genes from all generations)...")
-  }
-
-  # Append the final selected best individual's genes to historical best genes
   if (!is.null(best_ind$genes) && length(best_ind$genes) > 0) {
     historical_best_genes <- c(historical_best_genes, best_ind$genes)
   }
-
-  deduped_historical_genes <- list()
-  super_ind_hist <- NULL
-  adopted_hist <- FALSE
-
-  if (length(historical_best_genes) > 0) {
-    # De-duplicate genes by their unique output column name
-    out_cols_hist <- vapply(historical_best_genes, function(g) g$output_col, character(1))
-    keep_idx_hist <- !duplicated(out_cols_hist)
-    deduped_historical_genes <- lapply(historical_best_genes[keep_idx_hist], function(gene) {
-      gene$state <- NULL
-      gene
-    })
-  }
-
-  if (length(deduped_historical_genes) > 0) {
-    # Create the historical super-individual
-    super_ind_hist <- create_individual(
-      genes = deduped_historical_genes,
-      numeric_cols = best_ind$numeric_cols,
-      categorical_cols = best_ind$categorical_cols,
-      datetime_cols = best_ind$datetime_cols,
-      all_numeric_cols = best_ind$all_numeric_cols,
-      all_categorical_cols = best_ind$all_categorical_cols,
-      all_datetime_cols = best_ind$all_datetime_cols
-    )
-
-    best_eval_curr <- if (!is.null(best_ind$evaluator)) best_ind$evaluator else evaluator_main
-    if (!is.null(best_ind$best_params)) {
-      super_ind_hist$best_params <- best_ind$best_params
-    }
-    resolved_hist <- resolve_tuned_evaluator(best_eval_curr, super_ind_hist$best_params, list(...))
-    # Evaluate the historical super-individual's fitness
-    super_ind_hist <- do.call(evaluate_fitness, .merge_call_args(
-      list(
-        super_ind_hist, data = data, target_col = target_col,
-        task = task,
-        cv_folds = if (evaluation_strategy == "metacv") islands else cv_folds,
-        evaluation_strategy = if (evaluation_strategy == "metacv") "cv" else evaluation_strategy,
-        split_ids = split_ids_val,
-        shared_splits = if (evaluation_strategy == "metacv") NULL else shared_splits,
-        evaluator = resolved_hist$evaluator, fold_ids = fold_ids,
-        shared_folds = if (evaluation_strategy == "metacv") island_shared_splits else shared_folds,
-        shared_full = shared_full, state_cache = state_cache,
-        threads = threads, metric = metric, verbose = verbose, allow_prune = TRUE,
-        complexity_penalty = complexity_penalty,
-        complexity_mode = complexity_mode,
-        complexity_floor = complexity_floor,
-        complexity_target = complexity_target,
-        baseline_fitness = baseline_fitness,
-        running_best_fitness = best_ind$fitness,
-        n_samples = nrow(data)
-      ),
-      resolved_hist$extra_args
-    ))
-
-    if (is.null(super_ind_hist$best_params) && !is.null(best_ind$best_params)) {
-      super_ind_hist$best_params <- best_ind$best_params
-    }
-    if (is.null(super_ind_hist$best_iteration) && !is.null(best_ind$best_iteration)) {
-      super_ind_hist$best_iteration <- best_ind$best_iteration
-    }
-    if (is.null(super_ind_hist$train_size) && !is.null(best_ind$train_size)) {
-      super_ind_hist$train_size <- best_ind$train_size
-    }
-
-    if (!is.na(super_ind_hist$fitness) && (is.na(best_ind$fitness) || super_ind_hist$fitness > best_ind$fitness)) {
-      if (verbose) {
-        message(sprintf(
-          "  Historical pooled features improved validation fitness from %.4f to %.4f. Using historical pooled features.",
-          best_ind$fitness, super_ind_hist$fitness
-        ))
-      }
-      best_ind <- super_ind_hist
-      best_ind$evaluator <- best_eval_curr
-      best_ind_source <- "Adopted (Historical)"
-      adopted_hist <- TRUE
-      oof_preds <- best_ind$val_preds
-    } else {
-      if (verbose) {
-        message(sprintf(
-          "  Historical pooled features (fitness: %.4f) did not exceed current best fitness (fitness: %.4f). Keeping current best individual.",
-          super_ind_hist$fitness, best_ind$fitness
-        ))
-      }
-    }
-  } else {
-    if (verbose) {
-      message("  No historical genes found to evaluate.")
-    }
-  }
-
-  if (record) {
-    if (is.null(evolution_log)) evolution_log <- list()
-    hist_fit <- if (!is.null(super_ind_hist)) super_ind_hist$fitness else best_ind$fitness
-    hist_ind <- if (!is.null(super_ind_hist)) super_ind_hist else best_ind
-    evolution_log$historical <- list(
-      n_genes = length(deduped_historical_genes),
-      fitness = hist_fit,
-      adopted = adopted_hist,
-      recipe = individual_to_recipe_string(hist_ind),
-      baseline_fitness = baseline_fitness,
-      improvement = if (!is.null(baseline_fitness) && is.finite(baseline_fitness) && is.finite(hist_fit)) {
-        hist_fit - baseline_fitness
-      } else {
-        NULL
-      }
-    )
-    viewer_send(viewer, "historical", evolution_log$historical)
-  }
-
+  res <- .evaluate_pooled_genes(
+    genes = historical_best_genes, best_ind = best_ind, data = data,
+    target_col = target_col, task = task, cv_folds = cv_folds,
+    evaluation_strategy = evaluation_strategy, split_ids_val = split_ids_val,
+    shared_splits = shared_splits, evaluator_main = evaluator_main,
+    fold_ids = fold_ids, island_shared_splits = island_shared_splits,
+    shared_folds = shared_folds, shared_full = shared_full,
+    state_cache = state_cache, threads = threads, metric = metric,
+    verbose = verbose, complexity_penalty = complexity_penalty,
+    complexity_mode = complexity_mode, complexity_floor = complexity_floor,
+    complexity_target = complexity_target, baseline_fitness = baseline_fitness,
+    islands = islands, record = record, evolution_log = evolution_log,
+    viewer = viewer, best_ind_source = best_ind_source, oof_preds = oof_preds,
+    mode = "historical", ...
+  )
   list(
-    best_ind = best_ind,
-    best_ind_source = best_ind_source,
-    adopted_hist = adopted_hist,
-    oof_preds = oof_preds,
-    evolution_log = evolution_log
+    best_ind = res$best_ind,
+    best_ind_source = res$best_ind_source,
+    adopted_hist = res$adopted,
+    oof_preds = res$oof_preds,
+    evolution_log = res$evolution_log
   )
 }
 

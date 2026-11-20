@@ -90,6 +90,28 @@ resolve_param_aliases <- function(extra_args, defaults = list()) {
   if (is.null(out)) dt else out
 }
 
+#' Fill Missing Feature Columns Using Categorical Schema Levels or Zero
+#'
+#' @keywords internal
+#' @noRd
+.fill_missing_features <- function(dt, features, cat_schema = NULL) {
+  missing_feats <- setdiff(features, names(dt))
+  if (length(missing_feats) == 0L) return(dt)
+  cat_names <- if (!is.null(cat_schema) && !is.null(cat_schema$names)) cat_schema$names else character(0L)
+  cs_levels <- if (!is.null(cat_schema)) cat_schema$levels else NULL
+  n_rows <- nrow(dt)
+  for (mf in missing_feats) {
+    is_cat <- (mf %in% cat_names) || (!is.null(cs_levels) && mf %in% names(cs_levels))
+    if (is_cat) {
+      lvls_mf <- if (!is.null(cs_levels) && mf %in% names(cs_levels)) cs_levels[[mf]] else character(0L)
+      dt[, (mf) := factor(rep(NA_character_, n_rows), levels = lvls_mf)]
+    } else {
+      dt[, (mf) := 0.0]
+    }
+  }
+  dt
+}
+
 #' Sanitize Input Feature Matrix for C++ and Tree-Based ML Backends
 #'
 #' Converts input data (matrix or data.frame) into a clean double-precision numeric
@@ -250,6 +272,38 @@ encode_binary_target <- function(y) {
     as.integer(as.factor(y)) - 1L
   } else {
     y
+  }
+}
+
+#' Encode Paired Binary Target Vectors Using Training Levels
+#'
+#' Aligns a validation target vector to the training target's factor/character
+#' mapping so single-class validation splits cannot invert label polarity.
+#'
+#' @param y_train Training target vector.
+#' @param y_val Optional validation target vector.
+#' @return List with elements \code{train} and \code{val}.
+#' @keywords internal
+#' @noRd
+.encode_binary_target_pair <- function(y_train, y_val = NULL) {
+  if (is.factor(y_train)) {
+    lv <- levels(y_train)
+    list(
+      train = as.integer(y_train) - 1L,
+      val = if (is.null(y_val)) NULL else as.integer(factor(y_val, levels = lv)) - 1L
+    )
+  } else if (is.character(y_train) || (is.numeric(y_train) && !all(stats::na.omit(y_train) %in% c(0, 1)))) {
+    y_fac <- as.factor(y_train)
+    lv <- levels(y_fac)
+    list(
+      train = as.integer(y_fac) - 1L,
+      val = if (is.null(y_val)) NULL else as.integer(factor(y_val, levels = lv)) - 1L
+    )
+  } else {
+    list(
+      train = encode_binary_target(y_train),
+      val = if (is.null(y_val)) NULL else encode_binary_target(y_val)
+    )
   }
 }
 
@@ -693,38 +747,6 @@ apply_iteration_target <- function(args, target_iters, evaluator) {
     args$early_stopping <- NULL
   }
   args
-}
-
-#' Check Whether an Evaluator Should Scale Iterations With Dataset Size
-#'
-#' @param evaluator Evaluator name or object.
-#' @return Logical scalar TRUE when validation iterations should scale with data size.
-#' @keywords internal
-#' @noRd
-.evaluator_scales_iterations <- function(evaluator) {
-  if (is.list(evaluator)) {
-    if (!is.null(evaluator$traits) && !is.null(evaluator$traits$scale_iterations_with_data)) {
-      return(isTRUE(evaluator$traits$scale_iterations_with_data))
-    }
-    if (!is.null(evaluator$base_evaluator)) {
-      return(.evaluator_scales_iterations(evaluator$base_evaluator))
-    }
-    return(FALSE)
-  }
-  if (!is.character(evaluator) || length(evaluator) != 1L || is.na(evaluator)) {
-    return(FALSE)
-  }
-  base_name <- unwrap_evaluator(evaluator)
-  if (base_name %in% c("lightgbm_rf", "ranger", "tabm", "rff", "spline_lm", "realmlp", "lm")) {
-    return(FALSE)
-  }
-  if (exists("has_evaluator", mode = "function") && has_evaluator(base_name)) {
-    ev <- get_evaluator(base_name)
-    if (!is.null(ev$traits) && !is.null(ev$traits$scale_iterations_with_data)) {
-      return(isTRUE(ev$traits$scale_iterations_with_data))
-    }
-  }
-  is_tree_evaluator(evaluator)
 }
 
 #' Check if Learner-Level Verbosity is Requested

@@ -1,25 +1,3 @@
-#' Fill Missing Feature Columns Using Categorical Schema Levels or Zero
-#'
-#' @keywords internal
-#' @noRd
-.fill_missing_features <- function(dt, features, cat_schema = NULL) {
-  missing_feats <- setdiff(features, names(dt))
-  if (length(missing_feats) == 0L) return(dt)
-  cat_names <- if (!is.null(cat_schema) && !is.null(cat_schema$names)) cat_schema$names else character(0L)
-  cs_levels <- if (!is.null(cat_schema)) cat_schema$levels else NULL
-  n_rows <- nrow(dt)
-  for (mf in missing_feats) {
-    is_cat <- (mf %in% cat_names) || (!is.null(cs_levels) && mf %in% names(cs_levels))
-    if (is_cat) {
-      lvls_mf <- if (!is.null(cs_levels) && mf %in% names(cs_levels)) cs_levels[[mf]] else character(0L)
-      dt[, (mf) := factor(rep(NA_character_, n_rows), levels = lvls_mf)]
-    } else {
-      dt[, (mf) := 0.0]
-    }
-  }
-  dt
-}
-
 #' Apply feature engineering recipe to new data
 #'
 #' @param object An evo_recipe object

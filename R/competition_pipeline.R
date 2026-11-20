@@ -511,7 +511,7 @@
 
     # 1. Global / top-level arguments (not keyed by evaluator or stage)
     section_keys <- c(
-      "stage2", "stage4", "stage3_5",
+      "stage2", "stage4",
       "lightgbm", "lightgbm_rf", "xgboost", "realmlp", "catboost",
       "lm", "spline_lm", "rff", "ranger", "tabm"
     )
@@ -532,7 +532,7 @@
     }
     if (is.list(ev_custom)) {
       for (k in names(ev_custom)) {
-        if (k %in% c("stage2", "stage4", "stage3_5")) {
+        if (k %in% c("stage2", "stage4")) {
           if (k == stage_key && is.list(ev_custom[[k]])) {
             for (sub_k in names(ev_custom[[k]])) {
               args[[sub_k]] <- ev_custom[[k]][[sub_k]]
@@ -581,7 +581,6 @@
   for (i in seq_along(recipes)) {
     r <- recipes[[i]]
     if (inherits(r, "evo_recipe")) {
-      r$population <- NULL
       r$history <- NULL
       r$fold_models <- NULL
       r$alignment_cache <- NULL

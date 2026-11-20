@@ -150,21 +150,9 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       y_train <- encode_multiclass_target(y_train, classes)
       y_val <- encode_multiclass_target(y_val, classes)
     } else if (task == "classification") {
-      if (is.factor(y_train)) {
-        y_train <- as.integer(y_train) - 1L
-        y_val <- as.integer(y_val) - 1L
-      } else if (is.character(y_train)) {
-        y_fac <- as.factor(y_train)
-        y_train <- as.integer(y_fac) - 1L
-        y_val <- as.integer(factor(y_val, levels = levels(y_fac))) - 1L
-      } else if (is.logical(y_train)) {
-        y_train <- as.integer(y_train)
-        y_val <- as.integer(y_val)
-      } else if (is.numeric(y_train) && !all(stats::na.omit(y_train) %in% c(0, 1))) {
-        y_fac <- as.factor(y_train)
-        y_train <- as.integer(y_fac) - 1L
-        y_val <- as.integer(factor(y_val, levels = levels(y_fac))) - 1L
-      }
+      bp <- .encode_binary_target_pair(y_train, y_val)
+      y_train <- bp$train
+      y_val <- bp$val
     }
 
     tt_state_split <- NULL
@@ -375,21 +363,9 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         y_train <- encode_multiclass_target(y_train, classes)
         y_val <- encode_multiclass_target(y_val, classes)
       } else if (task == "classification") {
-        if (is.factor(y_train)) {
-          y_train <- as.integer(y_train) - 1L
-          y_val <- as.integer(y_val) - 1L
-        } else if (is.character(y_train)) {
-          y_fac <- as.factor(y_train)
-          y_train <- as.integer(y_fac) - 1L
-          y_val <- as.integer(factor(y_val, levels = levels(y_fac))) - 1L
-        } else if (is.logical(y_train)) {
-          y_train <- as.integer(y_train)
-          y_val <- as.integer(y_val)
-        } else if (is.numeric(y_train) && !all(stats::na.omit(y_train) %in% c(0, 1))) {
-          y_fac <- as.factor(y_train)
-          y_train <- as.integer(y_fac) - 1L
-          y_val <- as.integer(factor(y_val, levels = levels(y_fac))) - 1L
-        }
+        bp <- .encode_binary_target_pair(y_train, y_val)
+        y_train <- bp$train
+        y_val <- bp$val
       }
 
       tt_state_fi <- NULL
@@ -669,7 +645,6 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         length(finite_metrics) >= 2L && is.finite(ind$fitness)) {
       sd_pen <- sd_penalty * (ind$fold_sd / sqrt(length(finite_metrics)))
       ind$sd_penalty_val <- sd_pen
-      ind$penalty <- ind$penalty + sd_pen
       ind$fitness <- ind$fitness - sd_pen
     } else {
       ind$sd_penalty_val <- 0.0

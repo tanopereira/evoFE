@@ -70,14 +70,9 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
     y_train <- encode_multiclass_target(y_train, classes)
     y_val <- encode_multiclass_target(y_val, classes)
   } else if (task == "classification") {
-    if (is.character(y_train) || (is.numeric(y_train) && !all(stats::na.omit(y_train) %in% c(0, 1)))) {
-      y_fac <- as.factor(y_train)
-      y_train <- as.integer(y_fac) - 1L
-      y_val <- as.integer(factor(y_val, levels = levels(y_fac))) - 1L
-    } else {
-      y_train <- encode_binary_target(y_train)
-      y_val <- encode_binary_target(y_val)
-    }
+    bp <- .encode_binary_target_pair(y_train, y_val)
+    y_train <- bp$train
+    y_val <- bp$val
   }
 
   tt_state_ho <- NULL

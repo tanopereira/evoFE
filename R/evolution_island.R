@@ -72,6 +72,59 @@ compute_effective_island_fitness <- function(island_best_fitness, island_baselin
   }
 }
 
+# Map legacy string topology + parameters onto an S3 evo_migration_config object
+.legacy_migration_to_config <- function(migration_topology, islands,
+                                        migration_temperature = 1.0,
+                                        pull_stagnation_threshold = 3,
+                                        tiers_count = NULL,
+                                        policy_thresh_val = NULL) {
+  topo_str <- if (is.null(migration_topology) || !nzchar(migration_topology)) "ring" else migration_topology
+  if (identical(topo_str, "dual_gibbs_pull")) {
+    return(migration_config(
+      topology = topology_complete(islands),
+      policy = policy_gibbs_pull(
+        temperature = migration_temperature,
+        stagnation_threshold = pull_stagnation_threshold,
+        weight_by = "fitness"
+      )
+    ))
+  }
+  if (identical(topo_str, "gibbs_stagnation")) {
+    return(migration_config(
+      topology = topology_complete(islands),
+      policy = policy_gibbs_push(temperature = migration_temperature, weight_by = "stagnation")
+    ))
+  }
+  if (identical(topo_str, "gibbs_fitness")) {
+    return(migration_config(
+      topology = topology_complete(islands),
+      policy = policy_gibbs_push(temperature = migration_temperature, weight_by = "fitness")
+    ))
+  }
+  if (identical(topo_str, "feature_distance")) {
+    return(migration_config(
+      topology = topology_complete(islands),
+      policy = policy_gibbs_push(temperature = migration_temperature, weight_by = "feature_distance")
+    ))
+  }
+  if (topo_str %in% c("tiered", "hfc")) {
+    thresh <- if (is.null(policy_thresh_val)) "min_peer" else policy_thresh_val
+    return(migration_config(
+      topology = topology_tiered(islands, tiers = tiers_count),
+      policy = policy_tiered_admission(min_fitness_threshold = thresh)
+    ))
+  }
+  topo_obj <- switch(topo_str,
+    "random" = topology_complete(islands),
+    "complete" = topology_complete(islands),
+    "grid" = topology_grid(islands),
+    "torus" = topology_torus(islands),
+    "hypercube" = topology_hypercube(islands),
+    topology_ring(islands)
+  )
+  migration_config(topology = topo_obj, policy = policy_push_uniform())
+}
+
 #' Resolve island migration transactions
 #'
 #' @param state Current island search state
@@ -93,91 +146,22 @@ resolve_island_migration_transactions <- function(state, migration = NULL,
                                                   tiers_count = NULL,
                                                   policy_thresh_val = NULL,
                                                   effective_island_fits = NULL) {
-  migration_txs <- list()
-  island_gens_without_improvement <- state$island_gens_without_improvement
-  if (is.null(effective_island_fits)) {
-    effective_island_fits <- state$island_best_fitness
-  } else {
+  if (!is.null(effective_island_fits)) {
     state$island_best_fitness <- effective_island_fits
   }
-
-  if (!is.null(migration) && inherits(migration, "evo_migration_config")) {
-    migration_txs <- resolve_migration_transactions(migration$policy, migration$topology, state)
-  } else if (migration_topology == "dual_gibbs_pull") {
-    for (j in seq_len(islands)) {
-      s_j <- island_gens_without_improvement[j]
-      p_pull <- 1 / (1 + exp(-(s_j - pull_stagnation_threshold) / migration_temperature))
-      if (stats::runif(1) < p_pull) {
-        candidates <- setdiff(seq_len(islands), j)
-        if (length(candidates) > 0) {
-          donor_fits <- effective_island_fits[candidates]
-          donor_fits[is.na(donor_fits)] <- -Inf
-          max_f <- max(donor_fits)
-          if (is.finite(max_f)) {
-            logits <- (donor_fits - max_f) / migration_temperature
-            probs <- exp(logits) / sum(exp(logits))
-          } else {
-            probs <- rep(1 / length(candidates), length(candidates))
-          }
-          donor <- if (length(candidates) == 1) candidates[1] else sample(candidates, 1, prob = probs)
-          migration_txs[[length(migration_txs) + 1]] <- list(from = donor, to = j, is_pull = TRUE)
-        }
-      }
-    }
+  cfg <- if (!is.null(migration) && inherits(migration, "evo_migration_config")) {
+    migration
   } else {
-    for (j in seq_len(islands)) {
-      dest <- j
-      if (migration_topology == "ring") {
-        dest <- (j %% islands) + 1
-      } else if (migration_topology == "random") {
-        candidates <- setdiff(seq_len(islands), j)
-        dest <- if (length(candidates) == 1) candidates[1] else sample(candidates, 1)
-      } else if (migration_topology == "gibbs_stagnation") {
-        candidates <- setdiff(seq_len(islands), j)
-        stags <- island_gens_without_improvement[candidates]
-        max_s <- max(stags)
-        logits <- (stags - max_s) / migration_temperature
-        probs <- exp(logits) / sum(exp(logits))
-        dest <- if (length(candidates) == 1) candidates[1] else sample(candidates, 1, prob = probs)
-      } else if (migration_topology == "gibbs_fitness") {
-        candidates <- setdiff(seq_len(islands), j)
-        fits <- effective_island_fits[candidates]
-        valid_fits <- fits[!is.na(fits)]
-        if (length(valid_fits) > 0) {
-          fits[is.na(fits)] <- min(valid_fits)
-        } else {
-          fits[] <- 0
-        }
-        max_f <- max(fits)
-        diffs <- max_f - fits
-        max_d <- max(diffs)
-        logits <- (diffs - max_d) / migration_temperature
-        probs <- exp(logits) / sum(exp(logits))
-        dest <- if (length(candidates) == 1) candidates[1] else sample(candidates, 1, prob = probs)
-      } else if (migration_topology %in% c("tiered", "hfc")) {
-        topo_obj <- topology_tiered(islands, tiers = tiers_count)
-        policy_obj <- policy_tiered_admission(min_fitness_threshold = policy_thresh_val)
-        txs <- resolve_migration_transactions(policy_obj, topo_obj, state)
-        migration_txs <- c(migration_txs, txs)
-        break
-      } else {
-        topo_obj <- switch(migration_topology,
-          "grid" = topology_grid(islands),
-          "torus" = topology_torus(islands),
-          "hypercube" = topology_hypercube(islands),
-          "complete" = topology_complete(islands),
-          "feature_distance" = topology_feature_distance(islands),
-          topology_ring(islands)
-        )
-        candidates <- get_neighbors(topo_obj, j)
-        if (length(candidates) == 0) candidates <- setdiff(seq_len(islands), j)
-        dest <- if (length(candidates) == 1) candidates[1] else sample(candidates, 1)
-      }
-
-      migration_txs[[length(migration_txs) + 1]] <- list(from = j, to = dest, is_pull = FALSE)
-    }
+    .legacy_migration_to_config(
+      migration_topology = migration_topology,
+      islands = islands,
+      migration_temperature = migration_temperature,
+      pull_stagnation_threshold = pull_stagnation_threshold,
+      tiers_count = tiers_count,
+      policy_thresh_val = policy_thresh_val
+    )
   }
-  migration_txs
+  resolve_migration_transactions(cfg$policy, cfg$topology, state)
 }
 
 #' Execute island migration transactions
@@ -238,7 +222,7 @@ execute_island_migration <- function(migration_txs, pop_list, old_pop_list,
                                      island_gens_without_improvement,
                                      island_improved_by_migration,
                                      migrated_genes_pool, migration = NULL,
-                                     migration_rate = 1, gene_migration_prob = 0.5,
+                                     migration_rate = 1,
                                      migration_topology = "ring",
                                      island_evaluators = NULL,
                                      row_split_islands = FALSE,

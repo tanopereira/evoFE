@@ -1318,6 +1318,25 @@ evolve_features <- function(data, target_col, task = "classification",
       best_ind_source <- pool_res$best_ind_source
       oof_preds <- pool_res$oof_preds
       evolution_log <- pool_res$evolution_log
+      if (isTRUE(pool_res$adopted_pooled) && islands > 1L &&
+          exists("island_best_individual") && length(island_best_individual) == islands) {
+        w_idx <- if (exists("winner_idx") && !is.null(winner_idx) &&
+                     length(winner_idx) == 1L && is.finite(winner_idx) &&
+                     winner_idx >= 1L && winner_idx <= islands) {
+          winner_idx
+        } else {
+          isl_fits <- vapply(island_best_individual, function(ind) {
+            if (!is.null(ind$fitness) && is.finite(ind$fitness)) ind$fitness else -Inf
+          }, numeric(1))
+          which.max(isl_fits)
+        }
+        if (length(w_idx) == 1L && is.finite(w_idx) && w_idx >= 1L && w_idx <= islands) {
+          island_best_individual[[w_idx]] <- best_ind
+          if (exists("island_best_fitness") && length(island_best_fitness) >= w_idx) {
+            island_best_fitness[w_idx] <- best_ind$fitness
+          }
+        }
+      }
     }
   }
 
@@ -1505,92 +1524,37 @@ evolve_features <- function(data, target_col, task = "classification",
     if (verbose) {
       message("Training final model on full dataset...")
     }
-    features <- extract_individual_features(best_ind, target_col = target_col)
-
-    x_full <- .sanitize_feature_matrix(res_full$train[, features, with = FALSE], threads = threads)
-    full_cat_schema <- attr(x_full, "cat_schema", exact = TRUE)
-    if (!is.null(full_cat_schema)) {
-      best_ind$cat_schema <- full_cat_schema
-    }
-    y_full <- res_full$train[[target_col]]
-    if (task == "multiclass") {
-      y_full <- encode_multiclass_target(y_full, classes)
-    } else if (task == "classification") {
-      y_full <- encode_binary_target(y_full)
-    }
-
     final_model_args <- .expand_evaluator_extra_args(best_evaluator, list(...))
     if (evaluation_strategy == "split" && !is.null(split_ids_val) && "holdout" %in% split_ids_val) {
       final_model_args <- .slice_offset_extra_args(final_model_args, tr_ho_idx, NULL, nrow(data))
     }
-    if (!is.null(best_ind$best_iteration) && is.numeric(best_ind$best_iteration) &&
-        is.finite(best_ind$best_iteration) && best_ind$best_iteration > 0) {
-      total_data_size <- nrow(x_full)
-      training_size <- if (!is.null(best_ind$train_size) && is.numeric(best_ind$train_size) && best_ind$train_size > 0) {
-        as.numeric(best_ind$train_size)
-      } else if (evaluation_strategy == "cv" && !is.null(cv_folds) && cv_folds > 1) {
-        round(total_data_size * (cv_folds - 1) / cv_folds)
-      } else if (!is.null(split_ratio) && length(split_ratio) >= 2) {
-        round(total_data_size * split_ratio[1] / sum(split_ratio[1:2]))
-      } else {
-        total_data_size
-      }
-
-      target_iters <- if (.evaluator_scales_iterations(best_evaluator)) {
-        scale_evaluator_iterations(best_evaluator, best_ind$best_iteration, training_size, total_data_size)
-      } else {
-        as.integer(best_ind$best_iteration)
-      }
-      if (verbose) {
-        scale_factor <- if (training_size > 0 && total_data_size > training_size) total_data_size / training_size else 1.0
-        if (.evaluator_scales_iterations(best_evaluator) && scale_factor > 1.0 && target_iters != as.integer(best_ind$best_iteration)) {
-          message(sprintf("  Using best validation iterations scaled by data size (%.2fx: %d -> %d) for final model",
-                          scale_factor, best_ind$best_iteration, target_iters))
-        } else {
-          iter_label <- if (unwrap_evaluator(best_evaluator) %in% c("realmlp", "tabm")) "epochs" else "iterations/rounds"
-          message(sprintf("  Using best validation %s for final model: %d", iter_label, target_iters))
-        }
-      }
-      final_model_args <- apply_iteration_target(final_model_args, target_iters, best_evaluator)
-    } else if (unwrap_evaluator(best_evaluator) %in% c("realmlp", "tabm")) {
-      final_model_args <- apply_iteration_target(final_model_args, NULL, best_evaluator)
+    total_data_size <- nrow(res_full$train)
+    training_size_eff <- if (!is.null(best_ind$train_size) && is.numeric(best_ind$train_size) && best_ind$train_size > 0) {
+      as.numeric(best_ind$train_size)
+    } else if (evaluation_strategy == "cv" && !is.null(cv_folds) && cv_folds > 1) {
+      round(total_data_size * (cv_folds - 1) / cv_folds)
+    } else if (!is.null(split_ratio) && length(split_ratio) >= 2) {
+      round(total_data_size * split_ratio[1] / sum(split_ratio[1:2]))
+    } else {
+      total_data_size
     }
-
-    resolved_final <- resolve_tuned_evaluator(best_evaluator, best_params, final_model_args, always_unwrap = TRUE)
-    final_evaluator <- resolved_final$evaluator
-    final_model_args <- resolved_final$extra_args
-
-    y_full_raw <- y_full
-    if (use_tt) {
-      tt_full_fit <- .fit_target_transform(y_full, target_transform)
-      y_full <- tt_full_fit$y_trans
-      target_transform_state <- tt_full_fit$state
+    fit_res <- .fit_final_individual_model(
+      ind = best_ind, train_dt = res_full$train, target_col = target_col,
+      task = task, classes = classes, num_class = num_class,
+      metric = metric, evaluator = best_evaluator,
+      best_params = best_params, extra_args = final_model_args,
+      threads = threads, seed = seed, target_transform = target_transform,
+      training_size = training_size_eff,
+      oof_y = cal_y_val, oof_preds_trans = cal_val_preds_trans,
+      verbose = verbose, log_iterations = TRUE
+    )
+    full_cat_schema <- fit_res$cat_schema
+    if (!is.null(full_cat_schema)) {
+      best_ind$cat_schema <- full_cat_schema
     }
-
-    final_model_args$compute_importances <- FALSE
-    res_model <- do.call(train_model, .merge_call_args(
-      list(
-        x_train = x_full, y_train = y_full,
-        task = task, evaluator = final_evaluator,
-        threads = threads, num_class = num_class, metric = metric,
-        verbose = verbose, best_params = best_params, seed = seed
-      ),
-      final_model_args
-    ))
-    best_model <- res_model$model
-    if (use_tt && !is.null(target_transform_state) && identical(target_transform_state$method, "log1p")) {
-      if (!is.null(cal_val_preds_trans) && !is.null(cal_y_val) && length(cal_val_preds_trans) == length(cal_y_val)) {
-        target_transform_state <- .update_target_transform_smearing(target_transform_state, cal_y_val, cal_val_preds_trans)
-      } else {
-        in_preds_tr <- tryCatch(
-          get_evaluator(final_evaluator)$predict_func(best_model, x_full, task = task, threads = threads),
-          error = function(e) NULL
-        )
-        if (!is.null(in_preds_tr)) {
-          target_transform_state <- .update_target_transform_smearing(target_transform_state, y_full_raw, in_preds_tr)
-        }
-      }
-    }
+    best_model <- fit_res$model
+    target_transform_state <- fit_res$target_transform_state
+    target_iters <- fit_res$target_iters
     if (isTRUE(bag_folds) && evaluation_strategy %in% c("cv", "metacv") && !is.null(fold_ids)) {
       if (!is.null(best_ind$fold_models) && length(best_ind$fold_models) == length(unique(fold_ids))) {
         if (verbose) {

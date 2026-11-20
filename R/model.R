@@ -124,8 +124,9 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
       y_tr <- encode_multiclass_target(y_tr, classes)
       y_va <- encode_multiclass_target(y_va, classes)
     } else if (task == "classification") {
-      y_tr <- encode_binary_target(y_tr)
-      y_va <- encode_binary_target(y_va)
+      bp <- .encode_binary_target_pair(y_tr, y_va)
+      y_tr <- bp$train
+      y_va <- bp$val
     }
 
     tt_state_f <- NULL
@@ -194,18 +195,7 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
         x_new <- get(x_key, envir = x_san_cache, inherits = FALSE)
       } else {
         dt_f <- shallow_copy_dt(dt_base)
-        missing_feats <- setdiff(feats, names(dt_f))
-        if (length(missing_feats) > 0L) {
-          cat_names_fm <- if (!is.null(fm_cat_schema) && !is.null(fm_cat_schema$names)) fm_cat_schema$names else character(0)
-          for (mf in missing_feats) {
-            if (mf %in% cat_names_fm) {
-              lvls_mf <- fm_cat_schema$levels[[mf]]
-              dt_f[, (mf) := factor(rep(NA_character_, nrow(dt_f)), levels = lvls_mf)]
-            } else {
-              dt_f[, (mf) := 0.0]
-            }
-          }
-        }
+        dt_f <- .fill_missing_features(dt_f, feats, fm_cat_schema)
         x_new <- .sanitize_feature_matrix(
           dt_f[, feats, with = FALSE],
           threads = threads,
@@ -220,18 +210,7 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
         allow_prune = TRUE, state_cache = NULL, full_data = NULL
       )
       feats <- extract_individual_features(res_f$ind, target_col = target_col, unique = TRUE)
-      missing_feats <- setdiff(feats, names(res_f$train))
-      if (length(missing_feats) > 0L) {
-        cat_names_fm <- if (!is.null(fm_cat_schema) && !is.null(fm_cat_schema$names)) fm_cat_schema$names else character(0)
-        for (mf in missing_feats) {
-          if (mf %in% cat_names_fm) {
-            lvls_mf <- fm_cat_schema$levels[[mf]]
-            res_f$train[, (mf) := factor(rep(NA_character_, nrow(res_f$train)), levels = lvls_mf)]
-          } else {
-            res_f$train[, (mf) := 0.0]
-          }
-        }
-      }
+      res_f$train <- .fill_missing_features(res_f$train, feats, fm_cat_schema)
       x_new <- .sanitize_feature_matrix(
         res_f$train[, feats, with = FALSE],
         threads = threads,
@@ -261,4 +240,111 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
   }
 
   if (n_valid > 0L) avg_preds / n_valid else NULL
+}
+
+#' Fit a Final Full-Data Model for an Evolved Individual
+#'
+#' Encapsulates feature sanitization, target encoding, iteration scaling,
+#' tuned-evaluator resolution, target transforms (with OOF/in-sample log1p
+#' smearing estimation), and model training for final refits in
+#' \code{evolve_features()} and \code{ensemble_islands()}.
+#'
+#' @keywords internal
+#' @noRd
+.fit_final_individual_model <- function(ind, train_dt, target_col, task,
+                                        classes = NULL, num_class = NULL,
+                                        metric = "default", evaluator = "lightgbm",
+                                        best_params = NULL, extra_args = list(),
+                                        threads = default_threads(), seed = NULL,
+                                        target_transform = "none",
+                                        training_size = NULL,
+                                        oof_y = NULL, oof_preds_trans = NULL,
+                                        verbose = FALSE, log_iterations = FALSE) {
+  features <- extract_individual_features(ind, target_col = target_col)
+  x_full <- .sanitize_feature_matrix(train_dt[, features, with = FALSE], threads = threads)
+  cat_schema <- attr(x_full, "cat_schema", exact = TRUE)
+
+  y_full <- train_dt[[target_col]]
+  if (task == "multiclass") {
+    y_full <- encode_multiclass_target(y_full, classes)
+  } else if (task == "classification") {
+    y_full <- encode_binary_target(y_full)
+  }
+
+  final_args <- extra_args
+  target_iters <- NULL
+  if (!is.null(ind$best_iteration) && is.numeric(ind$best_iteration) &&
+      is.finite(ind$best_iteration) && ind$best_iteration > 0) {
+    total_data_size <- nrow(x_full)
+    tr_size <- if (!is.null(training_size) && is.numeric(training_size) && training_size > 0) {
+      as.numeric(training_size)
+    } else {
+      total_data_size
+    }
+    scales_it <- .evaluator_scales_iterations(evaluator)
+    target_iters <- if (scales_it) {
+      scale_evaluator_iterations(evaluator, ind$best_iteration, tr_size, total_data_size)
+    } else {
+      as.integer(ind$best_iteration)
+    }
+    if (isTRUE(log_iterations) && isTRUE(as.logical(verbose))) {
+      scale_factor <- if (tr_size > 0 && total_data_size > tr_size) total_data_size / tr_size else 1.0
+      if (scales_it && scale_factor > 1.0 && target_iters != as.integer(ind$best_iteration)) {
+        message(sprintf("  Using best validation iterations scaled by data size (%.2fx: %d -> %d) for final model",
+                        scale_factor, ind$best_iteration, target_iters))
+      } else {
+        iter_label <- if (unwrap_evaluator(evaluator) %in% c("realmlp", "tabm")) "epochs" else "iterations/rounds"
+        message(sprintf("  Using best validation %s for final model: %d", iter_label, target_iters))
+      }
+    }
+    final_args <- apply_iteration_target(final_args, target_iters, evaluator)
+  } else if (unwrap_evaluator(evaluator) %in% c("realmlp", "tabm")) {
+    final_args <- apply_iteration_target(final_args, NULL, evaluator)
+  }
+
+  resolved_final <- resolve_tuned_evaluator(evaluator, best_params, final_args, always_unwrap = TRUE)
+  final_evaluator <- resolved_final$evaluator
+  final_args <- resolved_final$extra_args
+
+  use_tt <- identical(task, "regression") && !is.null(target_transform) && !identical(target_transform, "none")
+  use_smear <- metric_uses_smearing(metric, task)
+  y_full_raw <- y_full
+  tt_state <- NULL
+  if (use_tt) {
+    tt_fit <- .fit_target_transform(y_full, target_transform)
+    y_full <- tt_fit$y_trans
+    tt_state <- tt_fit$state
+  }
+
+  final_args$compute_importances <- FALSE
+  train_call <- list(
+    x_train = x_full, y_train = y_full,
+    task = task, evaluator = final_evaluator,
+    threads = threads, num_class = num_class, metric = metric,
+    verbose = verbose, best_params = best_params
+  )
+  if (!is.null(seed)) train_call$seed <- seed
+
+  res_model <- do.call(train_model, .merge_call_args(train_call, final_args))
+  if (use_tt && !is.null(tt_state) && identical(tt_state$method, "log1p")) {
+    if (!is.null(oof_preds_trans) && !is.null(oof_y) && length(oof_preds_trans) == length(oof_y)) {
+      tt_state <- .update_target_transform_smearing(tt_state, oof_y, oof_preds_trans)
+    } else {
+      in_preds_tr <- tryCatch(
+        get_evaluator(final_evaluator)$predict_func(res_model$model, x_full, task = task, threads = threads),
+        error = function(e) NULL
+      )
+      if (!is.null(in_preds_tr)) {
+        tt_state <- .update_target_transform_smearing(tt_state, y_full_raw, in_preds_tr)
+      }
+    }
+  }
+
+  list(
+    model = res_model$model,
+    cat_schema = cat_schema,
+    target_transform_state = tt_state,
+    use_smearing = use_smear,
+    target_iters = target_iters
+  )
 }

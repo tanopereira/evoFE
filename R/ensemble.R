@@ -504,15 +504,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
 
   # Ensure targets and predictions are normalized
   if (task == "classification") {
-    if (is.factor(y_val)) {
-      y_val <- as.integer(y_val) - 1L
-    } else if (is.character(y_val)) {
-      y_val <- as.integer(as.factor(y_val)) - 1L
-    } else if (is.logical(y_val)) {
-      y_val <- as.integer(y_val)
-    } else if (is.numeric(y_val) && !all(stats::na.omit(y_val) %in% c(0, 1))) {
-      y_val <- as.integer(as.factor(y_val)) - 1L
-    }
+    y_val <- encode_binary_target(y_val)
   } else if (task == "multiclass") {
     for (nm in names(val_preds_list)) {
       p <- val_preds_list[[nm]]
@@ -771,33 +763,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       applied_ind <- strip_loo_state(res_full$ind)
       active_recipes[[name]] <- applied_ind
 
-      gene_cols <- if (length(applied_ind$genes) > 0) vapply(applied_ind$genes, function(g) g$output_col, character(1)) else character(0)
-      features <- c(applied_ind$numeric_cols, applied_ind$categorical_cols, applied_ind$datetime_cols, gene_cols)
-      features <- setdiff(features, target_col)
-
-      x_full <- .sanitize_feature_matrix(res_full$train[, features, with = FALSE], threads = cand_threads)
-      if (!is.null(attr(x_full, "cat_schema", exact = TRUE))) {
-        active_cat_schemas[[name]] <- attr(x_full, "cat_schema", exact = TRUE)
-      }
-      y_full <- res_full$train[[target_col]]
-      if (task == "multiclass") {
-        y_full <- as.integer(factor(y_full, levels = classes)) - 1
-      } else if (task == "classification") {
-        y_full <- encode_binary_target(y_full)
-      }
-
-      # Train model using candidate's specific evaluator and best params
       tt_mode_i <- if (!is.null(rec_i$target_transform)) rec_i$target_transform else "none"
-      use_tt_i <- identical(task, "regression") && !identical(tt_mode_i, "none")
-      use_smear_i <- metric_uses_smearing(metric, task)
-      y_full_raw_i <- y_full
-      tt_state_i <- NULL
-      if (use_tt_i) {
-        tt_fit_i <- .fit_target_transform(y_full, tt_mode_i)
-        y_full <- tt_fit_i$y_trans
-        tt_state_i <- tt_fit_i$state
-      }
-
       base_extra <- if (!is.null(ind_i$extra_args) && length(ind_i$extra_args) > 0) {
         ind_i$extra_args
       } else if (!is.null(rec_i$extra_args) && length(rec_i$extra_args) > 0) {
@@ -808,59 +774,35 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
         list()
       }
       final_args_i <- utils::modifyList(base_extra, list(...))
-      if (!is.null(ind_i$best_iteration) && is.numeric(ind_i$best_iteration) &&
-          is.finite(ind_i$best_iteration) && ind_i$best_iteration > 0) {
-        total_data_size <- nrow(x_full)
-        training_size <- if (!is.null(ind_i$train_size) && is.numeric(ind_i$train_size) && ind_i$train_size > 0) {
-          as.numeric(ind_i$train_size)
-        } else if (!is.null(rec_i$best_individual$train_size) && is.numeric(rec_i$best_individual$train_size) && rec_i$best_individual$train_size > 0) {
-          as.numeric(rec_i$best_individual$train_size)
-        } else {
-          total_data_size
-        }
-        target_iters <- if (is_tree_evaluator(eval_i)) {
-          scale_evaluator_iterations(eval_i, ind_i$best_iteration, training_size, total_data_size)
-        } else {
-          as.integer(ind_i$best_iteration)
-        }
-        final_args_i <- apply_iteration_target(final_args_i, target_iters, eval_i)
-      } else if (unwrap_evaluator(eval_i) %in% c("realmlp", "tabm")) {
-        final_args_i <- apply_iteration_target(final_args_i, NULL, eval_i)
+      training_size_i <- if (!is.null(ind_i$train_size) && is.numeric(ind_i$train_size) && ind_i$train_size > 0) {
+        as.numeric(ind_i$train_size)
+      } else if (!is.null(rec_i$best_individual$train_size) && is.numeric(rec_i$best_individual$train_size) && rec_i$best_individual$train_size > 0) {
+        as.numeric(rec_i$best_individual$train_size)
+      } else {
+        nrow(res_full$train)
       }
+      oof_y_i <- if (!is.null(ind_i$y_val)) ind_i$y_val else rec_i$best_individual$y_val
+      oof_pt_i <- if (!is.null(ind_i$val_preds_trans)) ind_i$val_preds_trans else rec_i$best_individual$val_preds_trans
 
-      resolved_eval_i <- resolve_tuned_evaluator(eval_i, ind_i$best_params, final_args_i, always_unwrap = TRUE)
-      final_eval_i <- resolved_eval_i$evaluator
-      final_args_i <- resolved_eval_i$extra_args
-
-      final_args_i$compute_importances <- FALSE
-
-      res_m <- do.call(train_model, .merge_call_args(
-        list(
-          x_train = x_full, y_train = y_full,
-          task = task, evaluator = final_eval_i,
-          threads = cand_threads, num_class = num_class, metric = metric,
-          verbose = verbose, best_params = ind_i$best_params
-        ),
-        final_args_i
-      ))
-      active_models[[name]] <- res_m$model
-      if (use_tt_i && !is.null(tt_state_i)) {
-        if (isTRUE(use_smear_i) && identical(tt_state_i$method, "log1p")) {
-          oof_y_i <- if (!is.null(ind_i$y_val)) ind_i$y_val else rec_i$best_individual$y_val
-          oof_pt_i <- if (!is.null(ind_i$val_preds_trans)) ind_i$val_preds_trans else rec_i$best_individual$val_preds_trans
-          if (!is.null(oof_pt_i) && !is.null(oof_y_i) && length(oof_pt_i) == length(oof_y_i)) {
-            tt_state_i <- .update_target_transform_smearing(tt_state_i, oof_y_i, oof_pt_i)
-          } else {
-            in_p_i <- tryCatch(
-              get_evaluator(final_eval_i)$predict_func(res_m$model, x_full, task = task, threads = cand_threads),
-              error = function(e) NULL
-            )
-            if (!is.null(in_p_i)) {
-              tt_state_i <- .update_target_transform_smearing(tt_state_i, y_full_raw_i, in_p_i)
-            }
-          }
-        }
-        active_target_transforms[[name]] <- list(state = tt_state_i, use_smearing = use_smear_i)
+      fit_res_i <- .fit_final_individual_model(
+        ind = applied_ind, train_dt = res_full$train, target_col = target_col,
+        task = task, classes = classes, num_class = num_class,
+        metric = metric, evaluator = eval_i,
+        best_params = ind_i$best_params, extra_args = final_args_i,
+        threads = cand_threads, target_transform = tt_mode_i,
+        training_size = training_size_i,
+        oof_y = oof_y_i, oof_preds_trans = oof_pt_i,
+        verbose = verbose, log_iterations = FALSE
+      )
+      if (!is.null(fit_res_i$cat_schema)) {
+        active_cat_schemas[[name]] <- fit_res_i$cat_schema
+      }
+      active_models[[name]] <- fit_res_i$model
+      if (!is.null(fit_res_i$target_transform_state)) {
+        active_target_transforms[[name]] <- list(
+          state = fit_res_i$target_transform_state,
+          use_smearing = fit_res_i$use_smearing
+        )
       }
       if (isTRUE(bag_folds)) {
         folds_i <- if (!is.null(rec_i$fold_ids) && length(rec_i$fold_ids) == nrow(dt_full)) rec_i$fold_ids else stored_folds

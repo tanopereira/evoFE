@@ -149,25 +149,40 @@ evo_transformers$displaced_log <- create_transformer(
   name_generator = function(gene) .gene_col_name(gene, "dlog")
 )
 
+# Internal helpers for median/IQR standardization and smooth quantile clip bounds
+.fit_robust_center_scale <- function(x) {
+  x_clean <- x[!is.na(x) & is.finite(x)]
+  if (length(x_clean) == 0L) return(list(center = 0.0, scale = 1.0))
+  med <- stats::median(x_clean)
+  qs <- stats::quantile(x_clean, probs = c(0.25, 0.75), names = FALSE, na.rm = TRUE)
+  iqr_val <- qs[2] - qs[1]
+  scale_val <- if (is.finite(iqr_val) && iqr_val > 1e-8) {
+    iqr_val
+  } else {
+    sd_val <- stats::sd(x_clean)
+    if (is.finite(sd_val) && sd_val > 1e-8) sd_val else 1.0
+  }
+  list(center = med, scale = scale_val)
+}
+
+.fit_smooth_clip_bounds <- function(x, low_p = 0.01, high_p = 0.99) {
+  x_clean <- x[!is.na(x) & is.finite(x)]
+  if (length(x_clean) == 0L) return(list(q_low = 0.0, q_high = 0.0, margin = 1.0))
+  qs <- stats::quantile(x_clean, probs = c(low_p, high_p), names = FALSE, na.rm = TRUE)
+  q_low <- qs[1]
+  q_high <- qs[2]
+  margin <- if (q_high > q_low) (q_high - q_low) * 0.1 else 1.0
+  if (!is.finite(margin) || margin < 1e-8) margin <- 1.0
+  list(q_low = q_low, q_high = q_high, margin = margin)
+}
+
 # Fourier Basis (Multi-component harmonic expansion with data-adaptive scale and phase)
 evo_transformers$fourier_basis <- create_transformer(
   name = "fourier_basis",
   type = "unary",
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
-    x <- as.numeric(data[[gene$input_cols[1]]])
-    x_clean <- x[!is.na(x) & is.finite(x)]
-    if (length(x_clean) == 0) return(list(center = 0.0, scale = 1.0))
-    med <- stats::median(x_clean)
-    qs <- stats::quantile(x_clean, probs = c(0.25, 0.75), names = FALSE, na.rm = TRUE)
-    iqr_val <- qs[2] - qs[1]
-    scale_val <- if (is.finite(iqr_val) && iqr_val > 1e-8) {
-      iqr_val
-    } else {
-      sd_val <- stats::sd(x_clean)
-      if (is.finite(sd_val) && sd_val > 1e-8) sd_val else 1.0
-    }
-    list(center = med, scale = scale_val)
+    .fit_robust_center_scale(as.numeric(data[[gene$input_cols[1]]]))
   },
   apply_func = function(data, gene, state = NULL) {
     x <- as.numeric(data[[gene$input_cols[1]]])
@@ -204,38 +219,14 @@ evo_transformers$robust_scale <- create_transformer(
   type = "unary",
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
-    x <- as.numeric(data[[gene$input_cols[1]]])
-    x_clean <- x[!is.na(x) & is.finite(x)]
-    if (length(x_clean) == 0) return(list(center = 0.0, scale = 1.0))
-    med <- stats::median(x_clean)
-    qs <- stats::quantile(x_clean, probs = c(0.25, 0.75), names = FALSE, na.rm = TRUE)
-    iqr_val <- qs[2] - qs[1]
-    scale_val <- if (is.finite(iqr_val) && iqr_val > 1e-8) {
-      iqr_val
-    } else {
-      sd_val <- stats::sd(x_clean)
-      if (is.finite(sd_val) && sd_val > 1e-8) sd_val else 1.0
-    }
-    list(center = med, scale = scale_val)
+    .fit_robust_center_scale(as.numeric(data[[gene$input_cols[1]]]))
   },
   apply_func = function(data, gene, state = NULL) {
     x <- as.numeric(data[[gene$input_cols[1]]])
     if (is.null(state) || is.null(state$center) || is.null(state$scale)) {
-      x_clean <- x[!is.na(x) & is.finite(x)]
-      if (length(x_clean) == 0) return(rep(0.0, length(x)))
-      med <- stats::median(x_clean)
-      qs <- stats::quantile(x_clean, probs = c(0.25, 0.75), names = FALSE, na.rm = TRUE)
-      iqr_val <- qs[2] - qs[1]
-      scale_val <- if (is.finite(iqr_val) && iqr_val > 1e-8) {
-        iqr_val
-      } else {
-        sd_val <- stats::sd(x_clean)
-        if (is.finite(sd_val) && sd_val > 1e-8) sd_val else 1.0
-      }
-      res <- (x - med) / scale_val
-    } else {
-      res <- (x - state$center) / state$scale
+      state <- .fit_robust_center_scale(x)
     }
+    res <- (x - state$center) / state$scale
     res[!is.finite(res)] <- 0
     res
   },
@@ -248,37 +239,20 @@ evo_transformers$smooth_clip <- create_transformer(
   type = "unary",
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
-    x <- as.numeric(data[[gene$input_cols[1]]])
-    x_clean <- x[!is.na(x) & is.finite(x)]
     low_p <- if (!is.null(gene$params$low_pct)) gene$params$low_pct else 0.01
     high_p <- if (!is.null(gene$params$high_pct)) gene$params$high_pct else 0.99
-    if (length(x_clean) == 0) {
-      return(list(q_low = 0.0, q_high = 0.0, margin = 1.0))
-    }
-    qs <- stats::quantile(x_clean, probs = c(low_p, high_p), names = FALSE, na.rm = TRUE)
-    q_low <- qs[1]
-    q_high <- qs[2]
-    margin <- if (q_high > q_low) (q_high - q_low) * 0.1 else 1.0
-    if (!is.finite(margin) || margin < 1e-8) margin <- 1.0
-    list(q_low = q_low, q_high = q_high, margin = margin)
+    .fit_smooth_clip_bounds(as.numeric(data[[gene$input_cols[1]]]), low_p = low_p, high_p = high_p)
   },
   apply_func = function(data, gene, state = NULL) {
     x <- as.numeric(data[[gene$input_cols[1]]])
     if (is.null(state) || is.null(state$q_low) || is.null(state$q_high) || is.null(state$margin)) {
-      x_clean <- x[!is.na(x) & is.finite(x)]
-      if (length(x_clean) == 0) return(rep(0.0, length(x)))
       low_p <- if (!is.null(gene$params$low_pct)) gene$params$low_pct else 0.01
       high_p <- if (!is.null(gene$params$high_pct)) gene$params$high_pct else 0.99
-      qs <- stats::quantile(x_clean, probs = c(low_p, high_p), names = FALSE, na.rm = TRUE)
-      q_low <- qs[1]
-      q_high <- qs[2]
-      margin <- if (q_high > q_low) (q_high - q_low) * 0.1 else 1.0
-      if (!is.finite(margin) || margin < 1e-8) margin <- 1.0
-    } else {
-      q_low <- state$q_low
-      q_high <- state$q_high
-      margin <- state$margin
+      state <- .fit_smooth_clip_bounds(x, low_p = low_p, high_p = high_p)
     }
+    q_low <- state$q_low
+    q_high <- state$q_high
+    margin <- state$margin
     res <- x
     above <- !is.na(x) & x > q_high
     below <- !is.na(x) & x < q_low

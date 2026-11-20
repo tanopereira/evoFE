@@ -208,7 +208,7 @@ evo_transformers$feature_hash <- create_transformer(
   name_generator = function(gene) .gene_col_name(gene, "fh")
 )
 
-# Multiple Correspondence Analysis (MCA)
+# Similarity String Encoder
 evo_transformers$similarity_encode <- create_transformer(
   name = "similarity_encode",
   type = "unary",
@@ -436,5 +436,3 @@ evo_transformers$gap_encode <- create_transformer(
   },
   name_generator = function(gene) .gene_col_name(gene, "gap")
 )
-
-# Datetime Cyclic Features (sine/cosine periodicity)
