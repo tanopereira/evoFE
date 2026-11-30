@@ -231,7 +231,7 @@
     } else if (base_ev == "xgboost") {
       list(
         tree_method = "hist",
-        learning_rate = 0.08,
+        eta = 0.08,
         max_depth = 6L,
         nrounds = cfg$s2_nrounds,
         early_stopping_rounds = cfg$s2_es
@@ -302,7 +302,7 @@
       } else if (base_ev == "xgboost") {
         list(
           tree_method = "hist",
-          learning_rate = cfg$s4_xgb_lr,
+          eta = cfg$s4_xgb_lr,
           nrounds = cfg$s4_xgb_nrounds,
           early_stopping_rounds = cfg$s4_xgb_es,
           mbo_iters = mbo_it,
@@ -402,7 +402,7 @@
       } else if (base_ev == "xgboost") {
         list(
           tree_method = "hist",
-          learning_rate = cfg$s4_xgb_lr,
+          eta = cfg$s4_xgb_lr,
           max_depth = 6L,
           subsample = 0.80,
           colsample_bytree = 0.75,

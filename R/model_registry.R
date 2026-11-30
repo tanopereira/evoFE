@@ -906,13 +906,18 @@ register_evaluator(
 )
 
 .xgb_make_dmatrix <- function(data, label = NULL, cat_cols = integer(0L),
-                             feature_types = NULL, base_margin = NULL, nthread = 1L) {
+                             feature_types = NULL, base_margin = NULL, nthread = 1L,
+                             one_based = FALSE) {
   if (!is.null(cat_cols) && length(cat_cols) > 0L) {
     for (j in cat_cols) {
       if (j >= 1L && j <= ncol(data)) {
         col_v <- data[, j]
+        if (isTRUE(one_based)) {
+          col_v <- col_v - 1.0
+        }
         neg <- !is.na(col_v) & col_v < 0
-        if (any(neg)) data[neg, j] <- NA_real_
+        if (any(neg)) col_v[neg] <- NA_real_
+        data[, j] <- col_v
       }
     }
   }
@@ -952,6 +957,7 @@ register_evaluator(
     x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
     cat_cols <- cat_info$cols
+    cat_one_based <- !is.null(cs) && length(cat_cols) > 0L
     ft <- if (length(cat_cols) > 0L) {
       f_vec <- rep("q", ncol(x_train))
       f_vec[cat_cols] <- "c"
@@ -974,7 +980,8 @@ register_evaluator(
       cat_cols = cat_cols,
       feature_types = ft,
       base_margin = offs$train,
-      nthread = threads
+      nthread = threads,
+      one_based = cat_one_based
     )
     y_val <- extra_params$y_val
     metric_arg <- extra_params$metric
@@ -1023,8 +1030,7 @@ register_evaluator(
       eta = 0.1,
       min_child_weight = 1,
       seed = seed_val,
-      verbosity = if (learner_verbose) 1L else 0L,
-      silent = if (learner_verbose) 0L else 1L
+      verbosity = if (learner_verbose) 1L else 0L
     )
     if (task == "multiclass") params$num_class <- num_class
 
@@ -1050,8 +1056,17 @@ register_evaluator(
 
     control_params <- .evaluator_control_params
     extra_params <- extra_params[!names(extra_params) %in% control_params]
+    xgb_alias_map <- c(
+      learning_rate = "eta",
+      reg_lambda = "lambda",
+      reg_alpha = "alpha",
+      min_split_loss = "gamma"
+    )
+    explicit_params <- character(0)
     for (name in names(extra_params)) {
-      params[[name]] <- extra_params[[name]]
+      canon <- if (name %in% names(xgb_alias_map)) unname(xgb_alias_map[[name]]) else name
+      params[[canon]] <- extra_params[[name]]
+      explicit_params <- c(explicit_params, canon)
     }
 
     if (length(cat_cols) > 0L) {
@@ -1059,6 +1074,20 @@ register_evaluator(
       if (is.null(params$tree_method) || identical(params$tree_method, "exact") ||
           identical(params$tree_method, "auto")) {
         params$tree_method <- "hist"
+      }
+      if (!("max_cat_threshold" %in% explicit_params)) {
+        params$max_cat_threshold <- 32L
+      }
+      if (!("min_child_weight" %in% explicit_params)) {
+        n_tr <- nrow(x_train)
+        params$min_child_weight <- if (identical(task, "regression")) {
+          min(10, max(1, floor(n_tr * 0.02)))
+        } else {
+          min(3, max(1, floor(n_tr * 0.005)))
+        }
+      }
+      if (!("lambda" %in% explicit_params)) {
+        params$lambda <- 5.0
       }
     }
 
@@ -1076,7 +1105,8 @@ register_evaluator(
         cat_cols = cat_cols,
         feature_types = ft,
         base_margin = offs$val,
-        nthread = threads
+        nthread = threads,
+        one_based = cat_one_based
       )
       evals <- list(val = dval_metric)
     } else {
@@ -1126,6 +1156,7 @@ register_evaluator(
     attr(model, "evofe_feature_types") <- ft
     attr(model, "evofe_cat_cols") <- cat_cols
     attr(model, "evofe_cat_schema") <- cs
+    attr(model, "evofe_cat_one_based") <- cat_one_based
     attr(model, "evofe_num_class") <- if (task == "multiclass") as.integer(num_class) else NULL
     best_iter <- .xgb_best_iter(model)
 
@@ -1138,7 +1169,8 @@ register_evaluator(
           cat_cols = cat_cols,
           feature_types = ft,
           base_margin = offs$val,
-          nthread = threads
+          nthread = threads,
+          one_based = cat_one_based
         )
       }
       p <- if (!is.null(best_iter) && best_iter >= 1) {
@@ -1169,7 +1201,8 @@ register_evaluator(
               cat_cols = cat_cols,
               feature_types = ft,
               base_margin = sub_margin,
-              nthread = threads
+              nthread = threads,
+              one_based = cat_one_based
             )
             sh <- stats::predict(model, dsub, predcontrib = TRUE, iterationrange = best_it_range)
             rm(dsub)
@@ -1216,6 +1249,7 @@ register_evaluator(
     x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs_model)
     ft <- attr(model, "evofe_feature_types", exact = TRUE)
     cat_cols <- attr(model, "evofe_cat_cols", exact = TRUE)
+    cat_one_based <- isTRUE(attr(model, "evofe_cat_one_based", exact = TRUE))
     nc <- attr(model, "evofe_num_class", exact = TRUE)
     off_new <- .resolve_offset_args(extra_args, n_new = nrow(x_new), task = task, num_class = nc)$new
 
@@ -1232,7 +1266,8 @@ register_evaluator(
       cat_cols = cat_cols,
       feature_types = ft,
       base_margin = off_new,
-      nthread = th
+      nthread = th,
+      one_based = cat_one_based
     )
     preds <- if (!is.null(iter_range)) {
       stats::predict(model, dmatrix, iterationrange = iter_range)
