@@ -1212,3 +1212,132 @@ test_that("rff avoids GC use-after-free on high-capacity Nystrom/RFF and achieve
   rmse_mix <- sqrt(mean((fit_mix$predictions - y_df_va)^2))
   expect_lt(rmse_mix, 0.45)
 })
+
+test_that("xgboost 0-based categorical encoding matches native DMatrix(data.frame)", {
+  skip_if_not_installed("xgboost")
+
+  set.seed(2026)
+  n_tr <- 120L
+  n_va <- 40L
+  lvls_a <- paste0("A", 1:6)
+  lvls_b <- paste0("B", 1:4)
+  mk <- function(n, include_unseen = FALSE) {
+    a_pool <- if (include_unseen) c(lvls_a, "A_UNSEEN") else lvls_a
+    data.table::data.table(
+      num1 = stats::rnorm(n),
+      cat_f = factor(sample(lvls_b, n, replace = TRUE), levels = lvls_b),
+      cat_c = sample(a_pool, n, replace = TRUE),
+      num2 = stats::runif(n, -1, 1)
+    )
+  }
+  df_tr <- mk(n_tr)
+  df_va <- mk(n_va, include_unseen = TRUE)
+  y_tr <- 2.0 * df_tr$num1 + ifelse(df_tr$cat_f %in% c("B1", "B2"), 1.5, -1.5) +
+    ifelse(df_tr$cat_c %in% c("A1", "A3"), 1.0, -0.5) + stats::rnorm(n_tr, sd = 0.2)
+  y_va <- 2.0 * df_va$num1 + ifelse(df_va$cat_f %in% c("B1", "B2"), 1.5, -1.5) +
+    ifelse(df_va$cat_c %in% c("A1", "A3"), 1.0, -0.5) + stats::rnorm(n_va, sd = 0.2)
+
+  fit_ev <- evo_evaluators$xgboost$train_func(
+    df_tr, y_tr, x_val = df_va, y_val = y_va,
+    task = "regression", nrounds = 25L, threads = 1L,
+    tree_method = "hist", max_depth = 4L, eta = 0.1,
+    min_child_weight = 3, lambda = 2.0, max_cat_threshold = 16L,
+    max_cat_to_onehot = 4L, compute_importances = FALSE, seed = 42L
+  )
+  pred_fn <- evo_evaluators$xgboost$predict_func(fit_ev$model, df_va, task = "regression", threads = 1L)
+  expect_equal(pred_fn, fit_ev$predictions, tolerance = 1e-12)
+
+  # Native xgboost::xgb.DMatrix(data.frame) reference
+  nat_tr <- as.data.frame(df_tr)
+  nat_va <- as.data.frame(df_va)
+  char_lvls <- sort(unique(nat_tr$cat_c[!is.na(nat_tr$cat_c)]), method = "radix")
+  nat_tr$cat_c <- factor(nat_tr$cat_c, levels = char_lvls)
+  nat_va$cat_c <- factor(nat_va$cat_c, levels = char_lvls)
+  nat_va$cat_f <- factor(nat_va$cat_f, levels = levels(nat_tr$cat_f))
+
+  dtr_nat <- xgboost::xgb.DMatrix(data = nat_tr, label = y_tr, nthread = 1L)
+  dva_nat <- xgboost::xgb.DMatrix(data = nat_va, nthread = 1L)
+  m_nat <- xgboost::xgb.train(
+    params = list(
+      objective = "reg:squarederror", eval_metric = "rmse",
+      nthread = 1L, tree_method = "hist", max_depth = 4L, eta = 0.1,
+      min_child_weight = 3, lambda = 2.0, max_cat_threshold = 16L,
+      max_cat_to_onehot = 4L, seed = 42L, verbosity = 0L
+    ),
+    data = dtr_nat, nrounds = 25L, verbose = 0L
+  )
+  pred_nat <- stats::predict(m_nat, dva_nat)
+  expect_equal(fit_ev$predictions, pred_nat, tolerance = 1e-6)
+  expect_true(isTRUE(attr(fit_ev$model, "evofe_cat_one_based", exact = TRUE)))
+})
+
+test_that("xgboost categorical regularization defaults prevent high-cardinality overfitting and respect overrides", {
+  skip_if_not_installed("xgboost")
+
+  set.seed(777)
+  n_tr <- 800L
+  n_va <- 250L
+  titles_tr <- paste0("title_", seq_len(220L))
+  title_eff <- stats::setNames(stats::rnorm(220L, sd = 1.5), titles_tr)
+
+  tr_titles <- sample(titles_tr, n_tr, replace = TRUE)
+  # Ensure some validation rows have unseen titles (mapped to NA after schema alignment)
+  va_titles <- c(sample(paste0("unseen_", 1:15), 25L, replace = TRUE), sample(titles_tr, n_va - 25L, replace = TRUE))
+
+  mk_df <- function(n, tt) {
+    data.table::data.table(
+      num1 = stats::rnorm(n, sd = 3.0),
+      num2 = stats::rnorm(n, sd = 1.0),
+      title = factor(tt),
+      noise_cat = factor(sample(paste0("nc_", seq_len(400L)), n, replace = TRUE))
+    )
+  }
+  df_tr <- mk_df(n_tr, tr_titles)
+  df_va <- mk_df(n_va, va_titles)
+
+  t_eff_tr <- title_eff[tr_titles]
+  t_eff_va <- ifelse(va_titles %in% names(title_eff), title_eff[va_titles], 0.0)
+  y_tr <- 2.5 * df_tr$num1 + 0.8 * df_tr$num2 + t_eff_tr + stats::rnorm(n_tr, sd = 0.5)
+  y_va <- 2.5 * df_va$num1 + 0.8 * df_va$num2 + t_eff_va + stats::rnorm(n_va, sd = 0.5)
+
+  fit_reg <- evo_evaluators$xgboost$train_func(
+    df_tr, y_tr, x_val = df_va, y_val = y_va,
+    task = "regression", nrounds = 120L, eta = 0.08,
+    threads = 1L, compute_importances = FALSE, seed = 42L
+  )
+  fit_unreg <- evo_evaluators$xgboost$train_func(
+    df_tr, y_tr, x_val = df_va, y_val = y_va,
+    task = "regression", nrounds = 120L, eta = 0.08,
+    min_child_weight = 1, lambda = 1.0, max_cat_threshold = 64L,
+    threads = 1L, compute_importances = FALSE, seed = 42L
+  )
+
+  rmse_reg <- sqrt(mean((fit_reg$predictions - y_va)^2))
+  rmse_unreg <- sqrt(mean((fit_unreg$predictions - y_va)^2))
+  expect_lt(rmse_reg, rmse_unreg * 0.75)
+
+  # Verify explicit overrides actually produced the unregularized fit (distinct from defaults)
+  expect_gt(max(abs(fit_reg$predictions - fit_unreg$predictions)), 0.5)
+})
+
+test_that("xgboost canonicalizes eta/learning_rate and lambda/reg_lambda aliases", {
+  skip_if_not_installed("xgboost")
+
+  set.seed(11)
+  x_tr <- matrix(stats::rnorm(200), ncol = 4)
+  colnames(x_tr) <- paste0("x", 1:4)
+  y_tr <- 2.0 * x_tr[, 1] - x_tr[, 2] + stats::rnorm(50, sd = 0.3)
+  x_va <- matrix(stats::rnorm(80), ncol = 4)
+  colnames(x_va) <- paste0("x", 1:4)
+
+  # Passing learning_rate first and eta second (e.g. Stage 4 + MBO) must honor eta
+  r_both <- evo_evaluators$xgboost$train_func(
+    x_tr, y_tr, x_val = x_va, task = "regression", nrounds = 15L, threads = 1L,
+    learning_rate = 0.008, eta = 0.25, reg_lambda = 7.5, compute_importances = FALSE
+  )
+  r_canon <- evo_evaluators$xgboost$train_func(
+    x_tr, y_tr, x_val = x_va, task = "regression", nrounds = 15L, threads = 1L,
+    eta = 0.25, lambda = 7.5, compute_importances = FALSE
+  )
+  expect_equal(r_both$predictions, r_canon$predictions, tolerance = 1e-12)
+})
