@@ -1198,6 +1198,393 @@ test_that("multi-evaluator pooling runs per-island without redundant global cros
   expect_s3_class(rec_single, "evo_recipe")
 })
 
+test_that("TabWeave wiring isolates control params, stages presets, and skips transient serialization", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("xgboost")
+
+  # Snapshot and restore any TabWeave evaluator registrations across this test
+  tw_keys <- grep("^tabweave", ls(evo_evaluators, all.names = TRUE), value = TRUE)
+  saved_tw <- lapply(stats::setNames(tw_keys, tw_keys), function(k) get(k, envir = evo_evaluators))
+  on.exit({
+    cur_tw <- grep("^tabweave", ls(evo_evaluators, all.names = TRUE), value = TRUE)
+    if (length(cur_tw) > 0L) rm(list = cur_tw, envir = evo_evaluators)
+    for (k in names(saved_tw)) {
+      assign(k, saved_tw[[k]], envir = evo_evaluators)
+    }
+  }, add = TRUE)
+
+  # 1. Helper predicates and iteration target preservation
+  expect_true(evoFE:::.is_tabweave_evaluator("tabweave"))
+  expect_true(evoFE:::.is_tabweave_evaluator("tabweave_v0.3"))
+  expect_false(evoFE:::.is_tabweave_evaluator("lightgbm"))
+  expect_false(evoFE:::.is_tabweave_evaluator("tabm"))
+
+  it_args <- list(n_rounds = -1L, nrounds = 100L)
+  expect_identical(evoFE:::apply_iteration_target(it_args, 250L, "tabweave"), it_args)
+  expect_identical(evoFE:::apply_iteration_target(it_args, 250L, "tabweave_v0.5"), it_args)
+
+  # 2. Control-parameter isolation: TabWeave kwargs must never warn/leak in tree evaluators
+  set.seed(11)
+  x_ctl <- matrix(stats::rnorm(60L * 4L), nrow = 60L, ncol = 4L)
+  colnames(x_ctl) <- paste0("f", 1:4)
+  y_ctl <- as.integer(x_ctl[, 1L] > 0)
+  for (tree_ev in c("lightgbm", "xgboost")) {
+    expect_no_warning(
+      fit_ctl <- train_model(
+        x_ctl, y_ctl,
+        task = "classification",
+        evaluator = tree_ev,
+        nrounds = 10L,
+        threads = 1L,
+        verbose = FALSE,
+        tree_lr = 0.05,
+        trunk_lr = 0.01,
+        lambda_level = 2.0,
+        colsample = 0.8,
+        min_child_cnt = 10L,
+        enable_regime_gain = 1L,
+        regime_alpha = 0.4,
+        tabweave_stage = 3L,
+        stage = 3L,
+        tabweave_seed = 99L,
+        tabweave_verbose = 0L,
+        use_ts_refinement = 1L,
+        serializable = FALSE
+      )
+    )
+    expect_true(!is.null(fit_ctl$model))
+  }
+
+  # 3. Mock TabWeave + mock tuned wrapper for .evaluator_stage_args() and full pipeline dispatch
+  calls_log <- new.env(parent = emptyenv())
+  calls_log$records <- list()
+
+  tw_mock_train <- function(x_train, y_train, x_val = NULL, task = "classification",
+                            threads = 1L, num_class = NULL, nrounds = 50L, ...) {
+    extra <- list(...)
+    calls_log$records[[length(calls_log$records) + 1L]] <- list(
+      n_tr = nrow(x_train),
+      has_val = !is.null(x_val),
+      tabweave_stage = extra$tabweave_stage,
+      stage = extra$stage,
+      n_rounds = extra$n_rounds,
+      serializable = extra$serializable
+    )
+    val_p <- if (!is.null(x_val)) {
+      stats::plogis(0.3 * x_val[, 1L])
+    } else {
+      NULL
+    }
+    list(
+      model = list(coef = mean(y_train), serialized = !isFALSE(extra$serializable)),
+      predictions = val_p,
+      importances = stats::setNames(rep(1.0, ncol(x_train)), colnames(x_train))
+    )
+  }
+  tw_mock_pred <- function(model, x_new, task = "classification", ...) {
+    rep(stats::plogis(model$coef), nrow(x_new))
+  }
+  tw_traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+  register_evaluator("tabweave", train_func = tw_mock_train, predict_func = tw_mock_pred, traits = tw_traits)
+  register_evaluator("tabweave_v0.4", train_func = tw_mock_train, predict_func = tw_mock_pred, traits = tw_traits)
+  register_evaluator(
+    "tabweave_tabarena",
+    train_func = tw_mock_train,
+    predict_func = tw_mock_pred,
+    base_evaluator = "tabweave",
+    traits = tw_traits
+  )
+
+  expect_true(evoFE:::.is_tabweave_evaluator("tabweave_tabarena"))
+  expect_false(evoFE:::.evaluator_scales_iterations("tabweave"))
+  expect_false(evoFE:::.evaluator_scales_iterations("tabweave_tabarena"))
+
+  cfg_fast <- .competition_preset_config("fast")
+  cfg_std <- .competition_preset_config("standard")
+
+  s2_fast <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_fast, n_rows = 200L)
+  expect_equal(s2_fast$tabweave_stage, 2L)
+  expect_equal(s2_fast$n_rounds, cfg_fast$s2_nrounds)
+  expect_false(s2_fast$serializable)
+
+  s2_std <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_std, n_rows = 200L)
+  expect_equal(s2_std$tabweave_stage, 3L)
+  expect_null(s2_std$n_rounds)
+  expect_false(s2_std$serializable)
+
+  s4_untuned <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_std, n_rows = 200L)
+  expect_equal(s4_untuned$tabweave_stage, 5L)
+  expect_null(s4_untuned$nrounds)
+  expect_null(s4_untuned$learning_rate)
+  expect_null(s4_untuned$early_stopping_rounds)
+
+  s4_fixed <- .evaluator_stage_args("tabweave_v0.4", stage = 4L, cfg = cfg_std, n_rows = 200L)
+  expect_null(s4_fixed$tabweave_stage)
+
+  s4_ta <- .evaluator_stage_args("tabweave_tabarena", stage = 4L, cfg = cfg_std, n_rows = 200L)
+  expect_equal(s4_ta$tabweave_stage, 5L)
+  expect_true(!is.null(s4_ta$mbo_iters))
+  expect_true(!is.null(s4_ta$mbo_init_design))
+
+  s4_cust <- .evaluator_stage_args(
+    "tabweave", stage = 4L, cfg = cfg_std, n_rows = 200L,
+    custom_evaluator_args = list(tabweave = list(stage = 4L))
+  )
+  expect_equal(s4_cust$stage, 4L)
+  expect_null(s4_cust$tabweave_stage)
+
+  # Full mock pipeline run checking transient serializable=FALSE in Stage 2/3 vs retained Stage 4
+  set.seed(404)
+  n_tr <- 90L
+  n_te <- 24L
+  mk_df <- function(n) {
+    x1 <- stats::rnorm(n)
+    x2 <- stats::rnorm(n)
+    data.table::data.table(x1 = x1, x2 = x2)
+  }
+  tr_mock <- mk_df(n_tr)
+  tr_mock[, target := as.integer(stats::rbinom(.N, 1L, stats::plogis(1.1 * x1 - 0.7 * x2)))]
+  te_mock <- mk_df(n_te)
+
+  expect_no_warning(
+    res_mock <- run_competition_pipeline(
+      train = tr_mock,
+      test = te_mock,
+      target_col = "target",
+      task = "classification",
+      preset = "fast",
+      preset_overrides = list(s2_gen = 1L, s2_pop = 2L),
+      evaluators = c("lightgbm", "tabweave"),
+      cv_folds = 3L,
+      bag_folds = TRUE,
+      threads = 1L,
+      seed = 77L,
+      verbose = FALSE
+    )
+  )
+  expect_s3_class(res_mock, "evo_competition_run")
+  expect_length(res_mock$predictions, n_te)
+
+  s23_calls <- Filter(function(r) identical(r$tabweave_stage, 2L), calls_log$records)
+  s4_calls <- Filter(function(r) identical(r$tabweave_stage, 5L), calls_log$records)
+  expect_gt(length(s23_calls), 0L)
+  expect_gt(length(s4_calls), 0L)
+  expect_true(all(vapply(s23_calls, function(r) isFALSE(r$serializable), logical(1L))))
+  expect_true(all(vapply(s4_calls, function(r) !isFALSE(r$serializable), logical(1L))))
+
+  # 4. Conditional live integration with sibling ../XGMLP TabWeave repo
+  tw_root <- Sys.getenv(
+    "TABWEAVE_ROOT",
+    unset = normalizePath(file.path(testthat::test_path(), "..", "..", "..", "XGMLP"), mustWork = FALSE)
+  )
+  tw_r_script <- file.path(tw_root, "bindings", "r", "tabweave.R")
+  tw_lib_candidates <- c(
+    file.path(tw_root, "build", "libtabweave.dylib"),
+    file.path(tw_root, "build", "libtabweave.so"),
+    file.path(tw_root, "build", "tabweave.dll")
+  )
+  skip_if_not(file.exists(tw_r_script) && any(file.exists(tw_lib_candidates)),
+              "Built sibling ../XGMLP TabWeave repository not found.")
+
+  old_tw_root <- Sys.getenv("TABWEAVE_ROOT", unset = NA_character_)
+  Sys.setenv(TABWEAVE_ROOT = tw_root)
+  on.exit({
+    if (is.na(old_tw_root)) Sys.unsetenv("TABWEAVE_ROOT") else Sys.setenv(TABWEAVE_ROOT = old_tw_root)
+  }, add = TRUE)
+
+  tw_env <- new.env(parent = globalenv())
+  source(tw_r_script, local = tw_env)
+  tw_env$register_tabweave_evaluator()
+
+  expect_true(has_evaluator("tabweave"))
+  expect_true(has_evaluator("tabweave_tabarena"))
+  expect_true(evoFE:::.is_tabweave_evaluator("tabweave_tabarena"))
+
+  res_live <- run_competition_pipeline(
+    train = tr_mock,
+    test = te_mock,
+    target_col = "target",
+    task = "classification",
+    preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 2L, s2_nrounds = 40L),
+    evaluators = c("lightgbm", "tabweave"),
+    cv_folds = 3L,
+    bag_folds = TRUE,
+    threads = 1L,
+    seed = 88L,
+    verbose = FALSE
+  )
+  expect_s3_class(res_live, "evo_competition_run")
+  expect_length(res_live$predictions, n_te)
+  expect_true(all(is.finite(res_live$predictions)))
+  expect_true(all(res_live$predictions >= 0 & res_live$predictions <= 1))
+
+  rds_path <- tempfile(fileext = ".rds")
+  on.exit(unlink(rds_path), add = TRUE)
+  saveRDS(res_live$final_model, rds_path)
+  reloaded_model <- readRDS(rds_path)
+  reloaded_preds <- predict_model(reloaded_model, res_live$test_mega, bag_folds = TRUE, threads = 1L)
+  expect_equal(reloaded_preds, res_live$predictions, tolerance = 1e-12)
+})
+
+test_that("transductive Stage 3, external_oof stacking, fold_ids export, and glm_lgb work in competition pipeline", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+
+  set.seed(707)
+  n_tr <- 100L
+  n_te <- 30L
+  mk_df <- function(n) {
+    x1 <- stats::rnorm(n)
+    x2 <- stats::rnorm(n)
+    data.frame(
+      x1 = x1,
+      x2 = x2,
+      c1 = factor(sample(c("A", "B", "C"), n, replace = TRUE))
+    )
+  }
+  tr <- mk_df(n_tr)
+  te <- mk_df(n_te)
+  # Shifted unlabeled feature distribution on test to verify transductive mode works seamlessly
+  te$x1 <- te$x1 + 1.5
+  tr$target <- as.integer(tr$x1 + 0.5 * tr$x2 + (tr$c1 == "A") > 0.3)
+
+  ext_oof <- stats::plogis(0.9 * tr$x1 + 0.4 * tr$x2)
+  ext_te <- stats::plogis(0.9 * te$x1 + 0.4 * te$x2)
+
+  res <- run_competition_pipeline(
+    train = tr,
+    test = te,
+    target_col = "target",
+    task = "classification",
+    metric = "auc",
+    preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 2L, s2_nrounds = 25L, s4_lgb_nrounds = 40L),
+    evaluators = c("lightgbm", "glm_lgb"),
+    cv_folds = 3L,
+    transductive = "auto",
+    external_oof = list(ext_model = list(oof = ext_oof, test = ext_te)),
+    threads = 1L,
+    seed = 707L,
+    verbose = FALSE
+  )
+
+  expect_s3_class(res, "evo_competition_run")
+  expect_true(isTRUE(res$transductive))
+  expect_length(res$fold_ids, n_tr)
+  expect_true("ext_model" %in% names(res$weights))
+  expect_true("glm_lgb" %in% names(res$stage4_recipes))
+  expect_length(res$predictions, n_te)
+  expect_true(all(res$predictions >= 0 & res$predictions <= 1))
+
+  res_no_trans <- run_competition_pipeline(
+    train = tr,
+    test = te,
+    target_col = "target",
+    task = "classification",
+    metric = "auc",
+    preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 2L, s2_nrounds = 25L, s4_lgb_nrounds = 40L),
+    evaluators = "lightgbm",
+    cv_folds = 3L,
+    transductive = FALSE,
+    threads = 1L,
+    seed = 708L,
+    verbose = FALSE
+  )
+  expect_false(isTRUE(res_no_trans$transductive))
+})
+
+test_that("CPU-calibrated presets scale fast < standard < max and keep bounded Stage 4 iterations", {
+  cfg_f <- .competition_preset_config("fast")
+  cfg_s <- .competition_preset_config("standard")
+  cfg_m <- .competition_preset_config("max")
+
+  expect_lte(cfg_f$s2_nrounds, 80L)
+  expect_lt(cfg_f$s4_lgb_nrounds, cfg_s$s4_lgb_nrounds)
+  expect_lt(cfg_s$s4_lgb_nrounds, cfg_m$s4_lgb_nrounds)
+  expect_lte(cfg_m$s4_lgb_nrounds, 8000L)
+
+  expect_lt(cfg_f$s4_xgb_nrounds, cfg_s$s4_xgb_nrounds)
+  expect_lt(cfg_s$s4_xgb_nrounds, cfg_m$s4_xgb_nrounds)
+  expect_lte(cfg_m$s4_xgb_nrounds, 6000L)
+
+  expect_lt(cfg_f$s4_mlp_epochs, cfg_s$s4_mlp_epochs)
+  expect_lt(cfg_s$s4_mlp_epochs, cfg_m$s4_mlp_epochs)
+})
+
+test_that("umap_genie batch multi-threading is reproducible and predict.evo_recipe preserves caller options", {
+  skip_if_not_installed("uwot")
+  skip_if_not_installed("genieclust")
+
+  set.seed(808)
+  dt <- data.table::data.table(
+    x1 = stats::rnorm(60L),
+    x2 = stats::rnorm(60L),
+    x3 = stats::rnorm(60L),
+    y = factor(rep(0:1, each = 30L))
+  )
+  dt_te <- data.table::data.table(
+    x1 = stats::rnorm(25L),
+    x2 = stats::rnorm(25L),
+    x3 = stats::rnorm(25L)
+  )
+
+  g <- create_gene("umap_genie", c("x1", "x2", "x3"))
+  old_th <- getOption("evoFE.threads")
+  on.exit(options(evoFE.threads = old_th), add = TRUE)
+  options(evoFE.threads = 2L)
+
+  r1 <- evoFE:::with_seed(42L, apply_gene(g, data.table::copy(dt), data.table::copy(dt_te), target_col = "y", validate_genes = FALSE))
+  r2 <- evoFE:::with_seed(42L, apply_gene(g, data.table::copy(dt), data.table::copy(dt_te), target_col = "y", validate_genes = FALSE))
+  expect_identical(r1$train[[g$output_col]], r2$train[[g$output_col]])
+  expect_identical(r1$val[[g$output_col]], r2$val[[g$output_col]])
+
+  # Standalone predict.evo_recipe uses recipe$threads and restores caller evoFE.threads
+  rec <- structure(
+    list(
+      best_individual = create_individual(
+        genes = list(r1$gene),
+        numeric_cols = c("x1", "x2", "x3"),
+        all_numeric_cols = c("x1", "x2", "x3")
+      ),
+      target_col = "y",
+      threads = 2L
+    ),
+    class = "evo_recipe"
+  )
+  options(evoFE.threads = 1L)
+  seen_th <- NULL
+  mock_env <- evoFE:::.resolve_predict_threads_env(rec, list())
+  seen_th <- getOption("evoFE.threads")
+  evoFE:::restore_core_env(mock_env)
+  expect_identical(seen_th, 2L)
+  expect_identical(getOption("evoFE.threads"), 1L)
+
+  out_pred <- predict(rec, dt_te)
+  expect_true(g$output_col %in% names(out_pred))
+  expect_identical(getOption("evoFE.threads"), 1L)
+})
+
+test_that("glm_lgb forwards best_iteration when early stopping triggers", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+
+  set.seed(909)
+  x_tr <- matrix(stats::rnorm(120 * 4), ncol = 4); colnames(x_tr) <- paste0("x", 1:4)
+  y_tr <- 2 * x_tr[, 1] + stats::rnorm(120, sd = 0.3)
+  x_va <- matrix(stats::rnorm(40 * 4), ncol = 4); colnames(x_va) <- paste0("x", 1:4)
+  y_va <- 2 * x_va[, 1] + stats::rnorm(40, sd = 0.3)
+
+  fit <- evo_evaluators$glm_lgb$train_func(
+    x_tr, y_tr, x_val = x_va, y_val = y_va,
+    task = "regression", nrounds = 200L, early_stopping_rounds = 5L,
+    learning_rate = 0.2, threads = 1L, compute_importances = FALSE
+  )
+  expect_true(!is.null(fit$best_iteration))
+  expect_true(is.integer(fit$best_iteration) && fit$best_iteration >= 1L && fit$best_iteration <= 200L)
+})
+
 
 
 

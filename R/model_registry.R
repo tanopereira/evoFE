@@ -375,6 +375,18 @@ is_tree_evaluator <- function(evaluator) {
   is_tree_evaluator(evaluator)
 }
 
+#' Check Whether an Evaluator Belongs to the TabWeave Family
+#' @keywords internal
+#' @noRd
+.is_tabweave_evaluator <- function(evaluator) {
+  if (!is.character(evaluator) || length(evaluator) != 1L || is.na(evaluator)) {
+    return(FALSE)
+  }
+  base_ev <- unwrap_evaluator(evaluator)
+  is.character(base_ev) && length(base_ev) == 1L && !is.na(base_ev) &&
+    (identical(base_ev, "tabweave") || grepl("^tabweave_v0\\.[1-5]$", base_ev))
+}
+
 #' Scale Evaluator Iterations with Dataset Size
 #'
 #' Scales tree-based iteration/round counts proportionally when moving from validation fold
@@ -442,7 +454,12 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   "kernel", "max_irls_iter", "irls_tol",
   "mtry", "mtry_ratio", "num.trees", "splitrule", "min.node.size", "sample.fraction",
   "num.random.splits", "respect.unordered.factors", "save.memory", "replace",
-  "max.depth", "compute_importances", ".pre_sanitized", "retain_fold_models"
+  "max.depth", "compute_importances", ".pre_sanitized", "retain_fold_models",
+  "tabweave_stage", "stage", "tabweave_seed", "tabweave_verbose",
+  "use_ts_refinement", "tree_lr", "trunk_lr", "lambda_level", "colsample",
+  "min_child_cnt", "enable_regime_gain", "regime_alpha", "serializable",
+  "glm_alpha", "glm_s", "precomputed_model", "val_preds",
+  "weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights"
 )
 
 # Warn callers when native offsets are supplied to evaluators that ignore them
@@ -616,4 +633,25 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   }
   imp_orig
 }
+
+# Precomputed OOF / Test Predictor Evaluator (used by as_oof_recipe() for zero-cost stacking)
+register_evaluator(
+  "precomputed_oof",
+  train_func = function(x_train, y_train, x_val = NULL, task = "regression",
+                        threads = default_threads(), num_class = NULL, nrounds = 50, ...) {
+    extra <- list(...)
+    list(
+      model = extra$precomputed_model,
+      predictions = extra$val_preds,
+      importances = NULL
+    )
+  },
+  predict_func = function(model, x_new, task, ...) {
+    if (is.null(model) || is.null(model$test_preds)) {
+      stop("precomputed_oof model has no stored predictions for new data.", call. = FALSE)
+    }
+    model$test_preds
+  },
+  traits = list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+)
 

@@ -8,7 +8,7 @@ ensemble_islands(
   recipe,
   data,
   target_col = NULL,
-  method = c("caruana", "stack", "equal"),
+  method = c("caruana", "stack", "laps", "equal"),
   caruana_rounds = 50,
   bag_samples = FALSE,
   sample_ratio = 0.8,
@@ -38,7 +38,8 @@ it is inferred from the recipe or data.}
 \item{method}{Character string. Ensembling strategy: \code{"caruana"} (greedy forward
 selection with replacement), \code{"stack"} (non-negative elastic-net stacking of
 out-of-fold island predictions with an honest nested cross-validated performance
-estimate), or \code{"equal"} (uniform weighting across all islands; aliases \code{"uniform"},
+estimate), \code{"laps"} (16-bagged look-ahead pair selection capped at 40 rounds),
+or \code{"equal"} (uniform weighting across all islands; aliases \code{"uniform"},
 \code{"average"}). Default: \code{"caruana"}.}
 
 \item{caruana_rounds}{Positive integer. Number of greedy selection rounds (default: 50).

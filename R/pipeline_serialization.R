@@ -62,7 +62,13 @@ gene_to_formula <- function(gene, truncate = TRUE) {
   } else if (!is.null(gene$params[["digits"]])) {
     sprintf("%s_d%d(%s)", gene$transformer_name, gene$params[["digits"]], cols_str)
   } else if (!is.null(gene$params[["q"]])) {
-    sprintf("%s_q%.2f(%s)", gene$transformer_name, gene$params[["q"]], cols_str)
+    s_tag <- if (!is.null(gene$params$smoothing) &&
+                 !isTRUE(all.equal(as.numeric(gene$params$smoothing), 10))) {
+      sprintf("_s%g", as.numeric(gene$params$smoothing))
+    } else {
+      ""
+    }
+    sprintf("%s_q%.2f%s(%s)", gene$transformer_name, gene$params[["q"]], s_tag, cols_str)
   } else if (gene$transformer_name == "umap_genie") {
     nn_str <- if (!is.null(gene$params$n_neighbors)) paste0("_nn", gene$params$n_neighbors) else ""
     dens_str <- if (!is.null(gene$params$dens_scale)) paste0("_d", gene$params$dens_scale) else ""
@@ -77,6 +83,9 @@ gene_to_formula <- function(gene, truncate = TRUE) {
     } else {
       sprintf("%s_k%d(%s)", gene$transformer_name, gene$params$k, cols_str)
     }
+  } else if (!is.null(gene$params$smoothing) &&
+             !isTRUE(all.equal(as.numeric(gene$params$smoothing), 10))) {
+    sprintf("%s_s%g(%s)", gene$transformer_name, as.numeric(gene$params$smoothing), cols_str)
   } else {
     sprintf("%s(%s)", gene$transformer_name, cols_str)
   }

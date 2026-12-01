@@ -863,3 +863,290 @@ register_evaluator(
   },
   traits = list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
 )
+
+.to_standardized_glm_matrix <- function(x_mat, means, sds, threads = default_threads()) {
+  imp <- .impute_and_col_stats(x_mat, means = means, compute_sd = FALSE, threads = threads)$mat
+  p <- ncol(imp)
+  if (p > 0L && length(sds) == p) {
+    for (j in seq_len(p)) {
+      sj <- sds[j]
+      if (is.finite(sj) && sj > 1e-12) {
+        imp[, j] <- imp[, j] / sj
+      }
+    }
+  }
+  imp
+}
+
+.make_deterministic_cv_foldid <- function(y_int, n_folds) {
+  n <- length(y_int)
+  foldid <- integer(n)
+  classes_u <- unique(y_int)
+  for (cl in classes_u) {
+    idx <- which(y_int == cl)
+    foldid[idx] <- ((seq_along(idx) - 1L) %% n_folds) + 1L
+  }
+  foldid
+}
+
+.predict_glm_stage_offset <- function(glm_state, x_mat, task, threads = default_threads()) {
+  if (is.null(glm_state) || !isTRUE(glm_state$active) || is.null(x_mat)) {
+    return(NULL)
+  }
+  x_std <- .to_standardized_glm_matrix(x_mat, glm_state$col_means, glm_state$col_sds, threads = threads)
+  p_raw <- stats::predict(glm_state$fit, newx = x_std, s = glm_state$lambda, type = "link")
+  n <- nrow(x_mat)
+  if (task == "multiclass") {
+    k <- length(glm_state$target_levels)
+    if (length(dim(p_raw)) == 3L) {
+      mat <- matrix(as.numeric(p_raw[, , 1L]), nrow = n, ncol = k)
+    } else {
+      mat <- matrix(as.numeric(p_raw), nrow = n, ncol = k)
+    }
+    cn <- glm_state$classnames
+    if (!is.null(cn) && length(cn) == k) {
+      colnames(mat) <- as.character(cn)
+      if (!is.null(glm_state$target_levels) && all(glm_state$target_levels %in% colnames(mat))) {
+        mat <- mat[, glm_state$target_levels, drop = FALSE]
+      }
+    } else if (!is.null(glm_state$target_levels)) {
+      colnames(mat) <- glm_state$target_levels
+    }
+    mat[!is.finite(mat)] <- 0.0
+    return(pmin(pmax(mat, -12.0), 12.0))
+  }
+  vec <- as.numeric(p_raw[, 1L])
+  if (task == "classification") {
+    vec[!is.finite(vec)] <- 0.0
+    return(pmin(pmax(vec, -12.0), 12.0))
+  }
+  fallback <- if (!is.null(glm_state$fallback_mean) && is.finite(glm_state$fallback_mean)) glm_state$fallback_mean else 0.0
+  vec[!is.finite(vec)] <- fallback
+  vec
+}
+
+.glm_lgb_fit_core <- function(x_train, y_train, x_val = NULL, task = "regression",
+                              threads = default_threads(), num_class = NULL, nrounds = 150, ...) {
+  extra_params <- list(...)
+  threads <- .resolve_eval_threads(extra_params, threads)
+
+  if (!isTRUE(extra_params$.pre_sanitized)) {
+    x_train <- .sanitize_feature_matrix(x_train, threads = threads)
+  }
+  cs <- attr(x_train, "cat_schema", exact = TRUE)
+  if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized)) {
+    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+  }
+
+  glm_alpha <- suppressWarnings(as.numeric(.pick_first_param(extra_params, c("glm_alpha"), 0.5)))
+  if (!is.finite(glm_alpha)) glm_alpha <- 0.5
+  glm_alpha <- min(max(glm_alpha, 0.0), 1.0)
+  glm_s <- .pick_first_param(extra_params, c("glm_s"), "lambda.min")
+
+  sw_raw <- .pick_first_param(
+    extra_params,
+    c("weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights"),
+    NULL
+  )
+  sw <- if (!is.null(sw_raw) && length(sw_raw) == nrow(x_train)) {
+    sw_num <- suppressWarnings(as.numeric(sw_raw))
+    if (all(is.finite(sw_num) & sw_num >= 0) && sum(sw_num) > 0) sw_num else NULL
+  } else {
+    NULL
+  }
+
+  eff_task <- if (identical(task, "multiclass") || (!is.null(num_class) && as.integer(num_class) > 2L)) {
+    "multiclass"
+  } else {
+    task
+  }
+  y_levels <- if (eff_task == "multiclass") levels(as.factor(y_train)) else NULL
+
+  glm_state <- list(active = FALSE)
+  oof_offset <- NULL
+  val_offset <- NULL
+
+  can_try_glm <- requireNamespace("glmnet", quietly = TRUE) &&
+    nrow(x_train) >= 12L && ncol(x_train) >= 2L
+
+  if (can_try_glm) {
+    tr_stats <- .impute_and_col_stats(x_train, means = NULL, compute_sd = TRUE, threads = threads)
+    x_glm_tr <- .to_standardized_glm_matrix(x_train, tr_stats$col_means, tr_stats$col_sds, threads = threads)
+
+    y_glm <- NULL
+    fam <- NULL
+    foldid <- NULL
+    n_glm_folds <- 0L
+    fallback_mean <- 0.0
+
+    if (eff_task == "multiclass") {
+      y_fac <- factor(as.character(y_train), levels = y_levels)
+      y_idx <- as.integer(y_fac)
+      if (!anyNA(y_idx)) {
+        k <- length(y_levels)
+        cnts <- tabulate(y_idx, nbins = k)
+        min_c <- min(cnts)
+        if (k >= 2L && min_c >= 3L) {
+          n_glm_folds <- min(5L, max(3L, as.integer(min_c)))
+          foldid <- .make_deterministic_cv_foldid(y_idx, n_glm_folds)
+          y_glm <- y_fac
+          fam <- "multinomial"
+        }
+      }
+    } else if (eff_task == "classification") {
+      y_num <- encode_binary_target(y_train)
+      cnts <- tabulate(y_num + 1L, nbins = 2L)
+      min_c <- min(cnts)
+      if (length(cnts) == 2L && min_c >= 3L) {
+        n_glm_folds <- min(5L, max(3L, as.integer(min_c)))
+        foldid <- .make_deterministic_cv_foldid(y_num + 1L, n_glm_folds)
+        y_glm <- y_num
+        fam <- "binomial"
+      }
+    } else {
+      y_num <- as.numeric(y_train)
+      y_sd <- stats::sd(y_num, na.rm = TRUE)
+      if (is.finite(y_sd) && y_sd > 1e-12) {
+        n_glm_folds <- min(5L, max(3L, nrow(x_train) %/% 4L))
+        foldid <- ((seq_len(nrow(x_train)) - 1L) %% n_glm_folds) + 1L
+        y_glm <- y_num
+        fam <- "gaussian"
+        fallback_mean <- mean(y_num, na.rm = TRUE)
+      }
+    }
+
+    if (!is.null(y_glm) && n_glm_folds >= 3L) {
+      cv_args <- list(
+        x = x_glm_tr,
+        y = y_glm,
+        family = fam,
+        alpha = glm_alpha,
+        nfolds = n_glm_folds,
+        foldid = foldid,
+        keep = TRUE,
+        parallel = FALSE
+      )
+      if (!is.null(sw)) cv_args$weights <- sw
+      cv_fit <- tryCatch(do.call(glmnet::cv.glmnet, cv_args), error = function(e) NULL)
+      if (!is.null(cv_fit) && !is.null(cv_fit$fit.preval) && length(cv_fit$lambda) >= 1L) {
+        idx_lam <- if (is.character(glm_s) && identical(glm_s, "lambda.1se")) {
+          as.integer(cv_fit$index["1se", 1L])
+        } else if (is.numeric(glm_s) && is.finite(glm_s)) {
+          which.min(abs(cv_fit$lambda - as.numeric(glm_s)))
+        } else {
+          as.integer(cv_fit$index["min", 1L])
+        }
+        idx_lam <- max(1L, min(idx_lam, length(cv_fit$lambda)))
+        lam_val <- cv_fit$lambda[idx_lam]
+        fit_obj <- cv_fit$glmnet.fit
+        fit_obj$call <- NULL
+
+        if (eff_task == "multiclass") {
+          preval_dims <- dim(cv_fit$fit.preval)
+          if (length(preval_dims) == 3L && idx_lam <= preval_dims[3L]) {
+            oof_raw <- matrix(as.numeric(cv_fit$fit.preval[, , idx_lam]), nrow = nrow(x_train), ncol = preval_dims[2L])
+            cn <- fit_obj$classnames
+            if (!is.null(cn) && length(cn) == ncol(oof_raw)) {
+              colnames(oof_raw) <- as.character(cn)
+              if (all(y_levels %in% colnames(oof_raw))) {
+                oof_raw <- oof_raw[, y_levels, drop = FALSE]
+              }
+            } else if (!is.null(y_levels) && length(y_levels) == ncol(oof_raw)) {
+              colnames(oof_raw) <- y_levels
+            }
+            oof_raw[!is.finite(oof_raw)] <- 0.0
+            oof_offset <- pmin(pmax(oof_raw, -12.0), 12.0)
+          }
+        } else if (!is.null(dim(cv_fit$fit.preval)) && idx_lam <= ncol(cv_fit$fit.preval)) {
+          oof_raw <- as.numeric(cv_fit$fit.preval[, idx_lam])
+          if (eff_task == "classification") {
+            oof_raw[!is.finite(oof_raw)] <- 0.0
+            oof_offset <- pmin(pmax(oof_raw, -12.0), 12.0)
+          } else {
+            oof_raw[!is.finite(oof_raw)] <- fallback_mean
+            oof_offset <- oof_raw
+          }
+        }
+
+        if (!is.null(oof_offset)) {
+          glm_state <- list(
+            active = TRUE,
+            fit = fit_obj,
+            lambda = lam_val,
+            alpha = glm_alpha,
+            col_means = tr_stats$col_means,
+            col_sds = tr_stats$col_sds,
+            classnames = fit_obj$classnames,
+            target_levels = y_levels,
+            fallback_mean = fallback_mean
+          )
+          if (!is.null(x_val)) {
+            val_offset <- .predict_glm_stage_offset(glm_state, x_val, eff_task, threads = threads)
+          }
+        }
+      }
+    }
+  }
+
+  lgb_res <- .lightgbm_fit_core(
+    x_train = x_train,
+    y_train = y_train,
+    x_val = x_val,
+    task = eff_task,
+    threads = threads,
+    num_class = num_class,
+    nrounds = nrounds,
+    default_params = list(
+      learning_rate = 0.04,
+      num_leaves = 7L,
+      max_depth = 3L,
+      min_data_in_leaf = 20L,
+      feature_fraction = 0.75,
+      bagging_fraction = 0.80,
+      bagging_freq = 1L,
+      lambda_l2 = 5.0
+    ),
+    .pre_sanitized = TRUE,
+    offset = oof_offset,
+    val_offset = val_offset,
+    ...
+  )
+
+  wrapped_model <- list(
+    glm = glm_state,
+    lgb_model = lgb_res$model,
+    cat_schema = cs
+  )
+  list(
+    model = wrapped_model,
+    predictions = lgb_res$predictions,
+    importances = lgb_res$importances,
+    best_iteration = lgb_res$best_iteration
+  )
+}
+
+.glm_lgb_predict_core <- function(model, x_new, task, ...) {
+  extra_params <- list(...)
+  threads <- .resolve_eval_threads(extra_params, default_threads())
+  x_san <- .sanitize_feature_matrix(x_new, threads = threads, cat_schema = model$cat_schema)
+  new_off <- if (!is.null(model$glm) && isTRUE(model$glm$active)) {
+    .predict_glm_stage_offset(model$glm, x_san, task, threads = threads)
+  } else {
+    NULL
+  }
+  .lightgbm_predict_core(
+    model = model$lgb_model,
+    x_new = x_san,
+    task = task,
+    newoffset = new_off,
+    ...
+  )
+}
+
+# 8. GLM + Shallow Residual LightGBM Evaluator (S6E11 2nd-Place Winner Backbone)
+register_evaluator(
+  "glm_lgb",
+  train_func = .glm_lgb_fit_core,
+  predict_func = .glm_lgb_predict_core,
+  traits = list(is_tree = TRUE, iteration_param = "nrounds", scale_iterations_with_data = FALSE)
+)

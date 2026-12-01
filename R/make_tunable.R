@@ -232,6 +232,10 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       if ("weight_decay" %in% p_nms) params$tabm_weight_decay <- NULL
       if ("dropout" %in% p_nms) params$tabm_dropout <- NULL
       if ("n_blocks" %in% p_nms) params$tabm_n_blocks <- NULL
+      if ("n_rounds" %in% p_nms) params$nrounds <- NULL
+      if ("nrounds" %in% p_nms) params$n_rounds <- NULL
+      if ("stage" %in% p_nms) params$tabweave_stage <- NULL
+      if ("tabweave_stage" %in% p_nms) params$stage <- NULL
       params$retain_fold_models <- NULL
       params
     }
@@ -294,6 +298,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         for (i in seq_len(mbo_folds)) {
           fd <- fold_data[[i]]
           fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
+          if (!keep_models && is.null(fold_params$serializable)) {
+            fold_params$serializable <- FALSE
+          }
           res <- tryCatch(
             do.call(base_evaluator$train_func, .merge_call_args(
               list(x_train = fd$x_train, y_train = fd$y_train,
@@ -401,6 +408,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         for (i in seq_len(mbo_folds)) {
           fd <- cv_fold_data[[i]]
           fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
+          if (is.null(fold_params$serializable)) {
+            fold_params$serializable <- FALSE
+          }
           
           res <- tryCatch(
             do.call(base_evaluator$train_func, .merge_call_args(
@@ -601,6 +611,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           imp_params <- strip_shadowed_aliases(imp_params, best_hyperparams)
           imp_params$fold_data <- NULL
           imp_params$compute_importances <- TRUE
+          if (is.null(imp_params$serializable)) {
+            imp_params$serializable <- FALSE
+          }
           imp_params <- .apply_offset_pair(imp_params, fd1$offset_args)
           imp_res <- tryCatch(
             do.call(base_evaluator$train_func, .merge_call_args(

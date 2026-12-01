@@ -35,6 +35,8 @@ run_competition_pipeline(
   rank_average = NULL,
   stage5_stack_space = c("auto", "prob", "logit"),
   stage5_residual_blender = c("none", "lm", "spline_lm"),
+  transductive = c("auto", "all", "none"),
+  external_oof = NULL,
   submission_file = NULL,
   threads = default_threads(),
   seed = 42L,
@@ -154,6 +156,19 @@ submitting to a rank-based competition evaluation metric like AUC.}
 fit on top of Stage 5 ensemble margins: \code{"none"} (default), \code{"lm"}, or
 \code{"spline_lm"}.}
 
+\item{transductive}{Character or logical. Unsupervised Stage 3 transductive feature
+fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states
+on unlabeled \code{train + test} rows when \code{cv_strategy != "time"}),
+\code{"all"} / \code{TRUE} (always refit Stage 3 unsupervised states on
+\code{train + test}), or \code{"none"} / \code{FALSE} (fit Stage 3 states on
+discovery data only). Targets are never used during transductive refitting.}
+
+\item{external_oof}{Optional named list of precomputed external out-of-fold models
+to stack alongside Stage 4 models in Stage 5 without retraining. Each element
+may be an \code{evo_recipe} created by \code{\link{as_oof_recipe}} or a
+\code{list(oof = ..., test = ...)}. When provided, predictions must match
+\code{nrow(train)} and \code{nrow(test)} aligned to the canonical fold partition.}
+
 \item{submission_file}{Optional file path to write \code{$submission} via \code{data.table::fwrite()}.}
 
 \item{threads}{Integer thread count (default \code{default_threads()}).}
@@ -169,7 +184,8 @@ An S3 object of class \code{"evo_competition_run"} containing:
   \code{stage2_recipes}, \code{stage3_views}, \code{stage3_view_types},
   \code{stage4_recipes}, \code{scout_ensemble}, \code{train_mega}, \code{test_mega},
   \code{adversarial}, \code{task}, \code{metric}, \code{target_transform},
-  \code{discovery_rows}, \code{train_rows}, and \code{stage4_fitness}.
+  \code{discovery_rows}, \code{train_rows}, \code{fold_ids}, \code{transductive},
+  and \code{stage4_fitness}.
 }
 \description{
 Executes the complete high-capacity tabular competition workflow from

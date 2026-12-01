@@ -173,6 +173,9 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     } else {
       extra_args
     }
+    if (is.null(call_extra_args$serializable)) {
+      call_extra_args$serializable <- FALSE
+    }
 
     res_model <- do.call(train_model, .merge_call_args(
       list(
@@ -402,6 +405,9 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           .slice_offset_extra_args(extra_args, tr_idx_off, va_idx_off, n_total)
         } else {
           extra_args
+        }
+        if (!keep_fold_models && is.null(fold_extra_args$serializable)) {
+          fold_extra_args$serializable <- FALSE
         }
         res_model <- do.call(train_model, .merge_call_args(
           list(

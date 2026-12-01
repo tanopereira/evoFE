@@ -103,6 +103,34 @@
   out
 }
 
+.compute_stack_penalty_factor <- function(preds_list, cor_threshold = 0.985) {
+  k <- length(preds_list)
+  if (k < 3L) return(rep(1.0, k))
+  vecs <- lapply(preds_list, function(p) {
+    v <- as.numeric(p)
+    v[!is.finite(v)] <- 0.0
+    v
+  })
+  len <- length(vecs[[1L]])
+  if (len < 5L) return(rep(1.0, k))
+  if (len > 10000L) {
+    idx <- unique(as.integer(round(seq.int(1L, len, length.out = 10000L))))
+    vecs <- lapply(vecs, function(v) v[idx])
+  }
+  mat <- do.call(cbind, vecs)
+  sds <- apply(mat, 2L, stats::sd)
+  const_cols <- !is.finite(sds) | sds <= 1e-12
+  if (all(const_cols)) return(rep(1.0, k))
+  cmat <- suppressWarnings(stats::cor(mat))
+  cmat[!is.finite(cmat)] <- 0.0
+  diag(cmat) <- 1.0
+  group_sz <- vapply(seq_len(k), function(j) {
+    if (const_cols[j]) return(1L)
+    sum(cmat[j, ] >= cor_threshold)
+  }, integer(1L))
+  sqrt(as.numeric(group_sz))
+}
+
 #' Internal Non-Negative Elastic-Net Stacking Engine
 #'
 #' Fits a non-negative elastic-net meta-learner over out-of-fold island predictions
@@ -175,6 +203,13 @@
 
   X_fit <- do.call(cbind, blocks)
   X_fit[!is.finite(X_fit)] <- 0
+
+  cand_penalty <- .compute_stack_penalty_factor(preds_for_fit)
+  col_penalty <- rep(1.0, ncol(X_fit))
+  for (j in seq_len(n_candidates)) {
+    col_penalty[col_start[j]:col_end[j]] <- cand_penalty[j]
+  }
+  use_penalty_factor <- any(abs(col_penalty - 1.0) > 1e-12)
 
   if (task == "regression") {
     y_fit <- as.numeric(y_true)
@@ -304,6 +339,7 @@
             standardize = TRUE,
             lambda = 0.01
           )
+          if (use_penalty_factor) d_args$penalty.factor <- col_penalty
           if (fam != "multinomial") d_args$lower.limits <- 0
           do.call(glmnet::glmnet, d_args)
         }, error = function(e) NULL)
@@ -324,6 +360,7 @@
       standardize = TRUE,
       foldid = make_foldid(y_tr, nf)
     )
+    if (use_penalty_factor) args$penalty.factor <- col_penalty
     if (fam != "multinomial") args$lower.limits <- 0
     tryCatch({
       do.call(glmnet::cv.glmnet, args)
@@ -337,6 +374,7 @@
           standardize = TRUE,
           lambda = 0.01
         )
+        if (use_penalty_factor) fb_args$penalty.factor <- col_penalty
         if (fam != "multinomial") fb_args$lower.limits <- 0
         do.call(glmnet::glmnet, fb_args)
       }, error = function(e2) NULL)
@@ -379,9 +417,10 @@
         val_preds_list = raw_clean,
         task = task,
         metric = metric,
-        rounds = 25L,
-        patience = 10L,
+        rounds = if (n_candidates >= 3L) 40L else 25L,
+        patience = 12L,
         bag_samples = FALSE,
+        pair_lookahead = (n_candidates >= 3L),
         seed = if (!is.null(seed)) seed + length(rows) else NULL,
         num_class = num_class,
         rank_average = FALSE,

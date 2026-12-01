@@ -843,6 +843,71 @@ test_that("Batch 3B: caruana logit space, metric-aware stacking, smooth rank map
   expect_false(any(c("1", "2") %in% names(ens_mc_rank$rank_ecdfs)))
 })
 
+test_that("LAPS pair lookahead, D1 correlation penalty scaling, and as_oof_recipe work cleanly", {
+  skip_if_not_installed("glmnet")
+
+  # 1. Pair lookahead improves over 1-step greedy on complementary pair
+  set.seed(505)
+  n <- 120L
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  y <- x1 + x2
+  p_a <- 2.0 * x1
+  p_b <- 2.0 * x2
+  p_c <- 0.6 * y # Best standalone (RMSE ~0.57), worse than 1/3*(p_c + p_a + p_b) (RMSE ~0.19)
+  res_laps <- caruana_select(
+    y_true = y,
+    val_preds_list = list(a = p_a, b = p_b, c = p_c),
+    task = "regression",
+    metric = "rmse",
+    rounds = 6L,
+    patience = 4L,
+    bag_samples = FALSE,
+    pair_lookahead = TRUE,
+    seed = 505L,
+    verbose = FALSE
+  )
+  expect_gt(res_laps$weights[["a"]] + res_laps$weights[["b"]], 0.5)
+
+  # 2. Correlation-group penalty scaling penalizes near-duplicate block vs unique diverse model
+  dup1 <- y + stats::rnorm(n, sd = 0.25)
+  dup2 <- dup1 + stats::rnorm(n, sd = 0.005)
+  dup3 <- dup1 + stats::rnorm(n, sd = 0.005)
+  uniq <- y + stats::rnorm(n, sd = 0.25)
+  pf <- evoFE:::.compute_stack_penalty_factor(list(d1 = dup1, d2 = dup2, d3 = dup3, u1 = uniq))
+  expect_gt(pf[1], 1.5)
+  expect_equal(pf[4], 1.0)
+  expect_equal(evoFE:::.compute_stack_penalty_factor(list(d1 = dup1, u1 = uniq)), c(1.0, 1.0))
+
+  # 3. as_oof_recipe integrates cleanly with ensemble_islands(method = "laps" / "stack")
+  df <- data.frame(x1 = x1, x2 = x2, y = y)
+  rec_lm <- evolve_features(
+    df, "y", task = "regression", evaluator = "lm",
+    generations = 1L, pop_size = 2L, islands = 1L, cv_folds = 3L,
+    seed = 11L, verbose = FALSE
+  )
+  rec_ext <- as_oof_recipe(
+    oof_preds = y + stats::rnorm(n, sd = 0.05),
+    y_true = y,
+    test_preds = (df$x1[1:10] + df$x2[1:10]),
+    task = "regression",
+    metric = "rmse",
+    fold_ids = rec_lm$fold_ids,
+    name = "ext_oracle"
+  )
+  ens_laps <- ensemble_islands(
+    list(lm = rec_lm, ext = rec_ext),
+    data = df, target_col = "y", method = "laps",
+    metric = "rmse", seed = 11L, verbose = FALSE
+  )
+  expect_s3_class(ens_laps, "evo_ensemble")
+  expect_equal(ens_laps$method, "laps")
+  expect_output(print(ens_laps), "LAPS")
+  p_ext <- predict_model(ens_laps, df[1:10, , drop = FALSE])
+  expect_length(p_ext, 10L)
+  expect_true(all(is.finite(p_ext)))
+})
+
 
 
 

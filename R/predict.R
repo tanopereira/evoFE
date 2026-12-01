@@ -28,8 +28,28 @@
 #' engineered_features <- predict(recipe, df[1:5, ])
 #' print(engineered_features)
 #' }
+.resolve_predict_threads_env <- function(object, user_args = list()) {
+  th <- resolve_param_aliases(user_args)$threads
+  if (is.null(th)) th <- object$threads
+  if (is.null(th)) th <- getOption("evoFE.threads", NULL)
+  if (is.null(th)) th <- default_threads()
+  th <- max(1L, as.integer(th))
+  if (!identical(as.integer(getOption("evoFE.threads", -1L)), th)) {
+    setup_core_env(
+      threads = th,
+      max_clustering_size = getOption("evoFE.max_clustering_size", 5000L),
+      seed = NULL
+    )
+  } else {
+    NULL
+  }
+}
+
 #' @export
 predict.evo_recipe <- function(object, newdata, ...) {
+  env_st <- .resolve_predict_threads_env(object, list(...))
+  if (!is.null(env_st)) on.exit(restore_core_env(env_st), add = TRUE)
+
   ind <- object$best_individual
   
   dt_input <- shallow_copy_dt(data.table::as.data.table(newdata))
@@ -54,6 +74,9 @@ predict.evo_ensemble <- function(object, newdata, ...) {
   if (is.null(object$active_recipes) || length(object$active_recipes) == 0) {
     stop("No active recipes available in evo_ensemble object.")
   }
+
+  env_st <- .resolve_predict_threads_env(object, list(...))
+  if (!is.null(env_st)) on.exit(restore_core_env(env_st), add = TRUE)
 
   dt_base <- shallow_copy_dt(data.table::as.data.table(newdata))
   out_dt <- shallow_copy_dt(dt_base)
@@ -243,7 +266,17 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
     mod_i <- object$active_models[[name]]
     eval_i <- if (!is.null(object$active_evaluators[[name]])) object$active_evaluators[[name]] else object$evaluator
 
-    if (use_bag && !is.null(object$active_fold_models) &&
+    if (identical(eval_i, "precomputed_oof")) {
+      tp_i <- if (!is.null(mod_i)) mod_i$test_preds else NULL
+      if (is.null(tp_i)) {
+        stop(sprintf("Precomputed OOF ensemble member '%s' has no stored test predictions.", name), call. = FALSE)
+      }
+      if (NROW(tp_i) != nrow(dt_base)) {
+        stop(sprintf("Precomputed OOF member '%s' has %d test predictions but newdata has %d rows.",
+                     name, NROW(tp_i), nrow(dt_base)), call. = FALSE)
+      }
+      preds_i <- tp_i
+    } else if (use_bag && !is.null(object$active_fold_models) &&
         !is.null(object$active_fold_models[[name]]) &&
         length(object$active_fold_models[[name]]) > 0) {
       preds_i <- .predict_fold_models_bag(

@@ -3,8 +3,8 @@
 #' @noRd
 caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
                            patience = 15, bag_samples = FALSE, bag_bags = 5,
-                           sample_ratio = 0.8, seed = NULL,
-                           num_class = NULL, rank_average = FALSE,
+                           sample_ratio = 0.8, pair_lookahead = FALSE,
+                           seed = NULL, num_class = NULL, rank_average = FALSE,
                            stack_space = "prob", verbose = FALSE) {
 
   n_candidates <- length(val_preds_list)
@@ -104,20 +104,101 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
     history$selected_model[1] <- best_init_name
     history$fitness[1] <- current_score
 
-    if (max_rounds > 1) {
-      for (r in 2:max_rounds) {
+    if (max_rounds > 1L) {
+      r <- 2L
+      while (r <= max_rounds) {
         best_cand <- NULL
         best_cand_score <- -Inf
         best_cand_blend <- NULL
+        step1_scores <- stats::setNames(rep(-Inf, length(candidate_names)), candidate_names)
+        step1_blends <- vector("list", length(candidate_names))
+        names(step1_blends) <- candidate_names
 
         for (nm in candidate_names) {
           cand_p <- preds_eval[[nm]]
-          cand_blend <- blend_preds(current_blend, cand_p, r - 1)
+          cand_blend <- blend_preds(current_blend, cand_p, r - 1L)
           score <- eval_fn(y_eval, cand_blend)
-          if (is.finite(score) && score > best_cand_score) {
-            best_cand_score <- score
-            best_cand <- nm
-            best_cand_blend <- cand_blend
+          if (is.finite(score)) {
+            step1_scores[[nm]] <- score
+            step1_blends[[nm]] <- cand_blend
+            if (score > best_cand_score) {
+              best_cand_score <- score
+              best_cand <- nm
+              best_cand_blend <- cand_blend
+            }
+          }
+        }
+
+        used_pair <- FALSE
+        if (isTRUE(pair_lookahead) && r + 1L <= max_rounds && length(candidate_names) >= 2L) {
+          ord_s1 <- order(step1_scores, decreasing = TRUE)
+          top_m <- candidate_names[ord_s1[seq_len(min(length(ord_s1), 8L))]]
+          best_pair_score <- -Inf
+          best_p1 <- NULL
+          best_p2 <- NULL
+          best_p1_blend <- NULL
+          best_p2_blend <- NULL
+          best_p1_score <- -Inf
+
+          for (nm1 in top_m) {
+            b1 <- step1_blends[[nm1]]
+            s1 <- step1_scores[[nm1]]
+            if (is.null(b1)) next
+            for (nm2 in candidate_names) {
+              b2 <- blend_preds(b1, preds_eval[[nm2]], r)
+              s2 <- eval_fn(y_eval, b2)
+              if (is.finite(s2) && s2 > best_pair_score) {
+                best_pair_score <- s2
+                best_p1 <- nm1
+                best_p2 <- nm2
+                best_p1_blend <- b1
+                best_p2_blend <- b2
+                best_p1_score <- s1
+              }
+            }
+          }
+
+          if (!is.null(best_p1) && !is.null(best_p2) &&
+              best_pair_score > best_cand_score + 1e-7 &&
+              !(identical(best_p1, best_cand) && identical(best_p2, best_cand))) {
+            used_pair <- TRUE
+            counts[best_p1] <- counts[best_p1] + 1L
+            history$selected_model[r] <- best_p1
+            history$fitness[r] <- best_p1_score
+
+            r2 <- r + 1L
+            counts[best_p2] <- counts[best_p2] + 1L
+            current_blend <- best_p2_blend
+            current_score <- best_pair_score
+
+            if (current_score > best_score + 1e-7) {
+              best_score <- current_score
+              best_counts <- counts
+              best_step <- r2
+              no_improve <- 0L
+            } else {
+              no_improve <- no_improve + 1L
+            }
+
+            if (is_verbose) {
+              imp_tag <- if (current_score >= best_score) " (Improved!)" else ""
+              message(sprintf("  [Round %*d-%d/%d] Selected pair (%s, %s) -> Ensemble Fitness: %.4f%s",
+                              w_fmt, r, r2, max_rounds, best_p1, best_p2, current_score, imp_tag))
+            }
+
+            history$selected_model[r2] <- best_p2
+            history$fitness[r2] <- current_score
+
+            if (no_improve >= early_patience) {
+              if (is_verbose) {
+                message(sprintf("  Early stopping at round %d (no improvement for %d rounds; best fitness: %.4f at round %d).",
+                                r2, early_patience, best_score, best_step))
+              }
+              history <- history[1:r2, , drop = FALSE]
+              break
+            }
+            r <- r + 2L
+            next
           }
         }
 
@@ -152,6 +233,7 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
           history <- history[1:r, , drop = FALSE]
           break
         }
+        r <- r + 1L
       }
     }
 

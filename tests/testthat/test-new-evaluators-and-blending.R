@@ -1341,3 +1341,71 @@ test_that("xgboost canonicalizes eta/learning_rate and lambda/reg_lambda aliases
   )
   expect_equal(r_both$predictions, r_canon$predictions, tolerance = 1e-12)
 })
+
+test_that("glm_lgb evaluator fits cross-fitted GLM + shallow residual LightGBM across tasks and tuners", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+
+  expect_true(has_evaluator("glm_lgb"))
+  expect_true(has_evaluator("glm_lgb_mbo"))
+  expect_true(has_evaluator("glm_lgb_tabarena"))
+
+  # Shallow additive tree bounds in tuners allow 2-4 leaves / depth 2
+  t_env <- environment(get_evaluator("lightgbm_mbo")$train_func)
+  expect_lte(t_env$param_ranges$num_leaves$lower, 3)
+  expect_lte(t_env$param_ranges$max_depth$lower, 2)
+
+  set.seed(404)
+  n_tr <- 180L
+  n_va <- 60L
+  n_te <- 40L
+  mk_x <- function(n) {
+    m <- cbind(
+      x1 = stats::rnorm(n),
+      x2 = stats::rnorm(n),
+      x3 = stats::rnorm(n),
+      x4 = stats::rnorm(n)
+    )
+    m
+  }
+  x_tr <- mk_x(n_tr); x_va <- mk_x(n_va); x_te <- mk_x(n_te)
+  f_sig <- function(m) 2.5 * m[, 1] - 1.8 * m[, 2] + 1.2 * (m[, 3] > 0.2) * (m[, 4] > 0)
+
+  # Regression
+  y_tr_r <- f_sig(x_tr) + stats::rnorm(n_tr, sd = 0.25)
+  y_va_r <- f_sig(x_va) + stats::rnorm(n_va, sd = 0.25)
+  fit_r <- evo_evaluators$glm_lgb$train_func(
+    x_tr, y_tr_r, x_val = x_va, task = "regression",
+    nrounds = 40L, threads = 1L, compute_importances = FALSE
+  )
+  expect_true(isTRUE(fit_r$model$glm$active))
+  p_r <- evo_evaluators$glm_lgb$predict_func(fit_r$model, x_te, task = "regression", threads = 1L)
+  expect_length(p_r, n_te)
+  expect_true(all(is.finite(p_r)))
+
+  # Binary classification
+  y_tr_b <- as.integer(f_sig(x_tr) > 0)
+  y_va_b <- as.integer(f_sig(x_va) > 0)
+  fit_b <- evo_evaluators$glm_lgb$train_func(
+    x_tr, y_tr_b, x_val = x_va, task = "classification",
+    nrounds = 40L, threads = 1L, compute_importances = FALSE
+  )
+  expect_true(isTRUE(fit_b$model$glm$active))
+  p_b <- evo_evaluators$glm_lgb$predict_func(fit_b$model, x_te, task = "classification", threads = 1L)
+  expect_length(p_b, n_te)
+  expect_true(all(p_b >= 0 & p_b <= 1))
+
+  # Multiclass classification (0-based integer labels per evoFE evaluator contract)
+  z_mc <- cbind(x_tr[, 1], x_tr[, 2], -x_tr[, 1] - x_tr[, 2])
+  y_tr_mc <- max.col(z_mc) - 1L
+  z_mc_va <- cbind(x_va[, 1], x_va[, 2], -x_va[, 1] - x_va[, 2])
+  y_va_mc <- max.col(z_mc_va) - 1L
+  fit_mc <- evo_evaluators$glm_lgb$train_func(
+    x_tr, y_tr_mc, x_val = x_va, y_val = y_va_mc, task = "multiclass", num_class = 3L,
+    nrounds = 30L, threads = 1L, compute_importances = FALSE
+  )
+  expect_true(isTRUE(fit_mc$model$glm$active))
+  p_mc <- evo_evaluators$glm_lgb$predict_func(fit_mc$model, x_te, task = "multiclass", num_class = 3L, threads = 1L)
+  expect_equal(dim(p_mc), c(n_te, 3L))
+  expect_true(all(abs(rowSums(p_mc) - 1.0) < 1e-5))
+})

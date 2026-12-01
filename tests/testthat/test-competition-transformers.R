@@ -507,3 +507,38 @@ testthat::test_that("pair_target_encode and pair_freq_encode work across types, 
     }
   }
 })
+
+test_that("multi-scale target encoding smoothing parameter differentiates LOO states and formulas", {
+  set.seed(202)
+  n <- 80L
+  dt <- data.table::data.table(
+    cat = factor(c(rep("A", 35L), rep("B", 40L), rep("RARE", 5L))),
+    x = stats::rnorm(n),
+    y = c(rep(1.0, 35L), rep(0.0, 40L), rep(1.0, 5L))
+  )
+
+  # Default smoothing = 10 preserves backward-compatible formula string without suffix
+  g_def <- create_gene("target_encode", "cat")
+  expect_equal(gene_to_formula(g_def), "target_encode(cat)")
+
+  g_s2 <- create_gene("target_encode", "cat")
+  g_s2$params$smoothing <- 2
+  g_s2$output_col <- evo_transformers$target_encode$name_generator(g_s2)
+  g_s200 <- create_gene("target_encode", "cat")
+  g_s200$params$smoothing <- 200
+  g_s200$output_col <- evo_transformers$target_encode$name_generator(g_s200)
+  expect_equal(gene_to_formula(g_s2), "target_encode_s2(cat)")
+  expect_equal(gene_to_formula(g_s200), "target_encode_s200(cat)")
+  expect_false(identical(gene_to_state_formula(g_s2), gene_to_state_formula(g_s200)))
+
+  r_s2 <- apply_gene(g_s2, data.table::copy(dt), target_col = "y", validate_genes = FALSE)
+  r_s200 <- apply_gene(g_s200, data.table::copy(dt), target_col = "y", validate_genes = FALSE)
+  rare_s2 <- mean(r_s2$train[[g_s2$output_col]][76:80])
+  rare_s200 <- mean(r_s200$train[[g_s200$output_col]][76:80])
+  # Higher smoothing shrinks rare category (all 1s) strongly toward global mean (~0.5)
+  expect_gt(rare_s2, rare_s200 + 0.25)
+
+  # Discrete param space exposes smoothing across TE variants and preserves create_gene RNG draw
+  sp <- evoFE:::.transformer_discrete_param_space("target_encode", "smoothing")
+  expect_true(all(c(2, 10, 200) %in% sp))
+})

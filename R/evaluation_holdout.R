@@ -102,6 +102,9 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
     final_args <- .slice_offset_extra_args(final_args, tr_idx_off, va_idx_off, n_total_off)
   }
   final_args$compute_importances <- FALSE
+  if (is.null(final_args$serializable)) {
+    final_args$serializable <- FALSE
+  }
 
   res_model <- do.call(train_model, .merge_call_args(
     list(

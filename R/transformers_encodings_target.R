@@ -149,6 +149,11 @@
   out
 }
 
+.resolve_te_smoothing <- function(gene, default = 10.0) {
+  val <- suppressWarnings(as.numeric(gene$params$smoothing))
+  if (length(val) == 1L && is.finite(val) && val > 0) val else default
+}
+
 evo_transformers$target_encode <- create_transformer(
   name = "target_encode",
   type = "supervised_unary",
@@ -157,7 +162,7 @@ evo_transformers$target_encode <- create_transformer(
     input_cols <- gene$input_cols
     x <- as.character(data[[input_cols[1]]])
     x[is.na(x)] <- ".__NA__"
-    .fit_smoothed_mean_te(x, data[[target_col]], smoothing = 10, key_col = "x", data = data)
+    .fit_smoothed_mean_te(x, data[[target_col]], smoothing = .resolve_te_smoothing(gene, 10.0), key_col = "x", data = data)
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
@@ -459,7 +464,7 @@ evo_transformers$target_quantile_encode <- create_transformer(
     dt <- data.table::data.table(x = x, y = y)
     stats_dt <- dt[, .(cat_q = as.numeric(stats::quantile(y, probs = q, na.rm = TRUE)), n = sum(!is.na(y))), by = x]
 
-    smoothing <- 10
+    smoothing <- .resolve_te_smoothing(gene, 10.0)
     stats_dt[, smoothed := (n * cat_q + smoothing * global_q) / (n + smoothing)]
 
     mapping <- stats_dt[, .(x, smoothed)]
@@ -520,7 +525,7 @@ evo_transformers$cat_interaction_target_encode <- create_transformer(
     x1[is.na(x1)] <- ".__NA__"
     x2[is.na(x2)] <- ".__NA__"
     x_joint <- paste0(x1, "___", x2)
-    .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = 10, key_col = "x_joint", data = data)
+    .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = .resolve_te_smoothing(gene, 10.0), key_col = "x_joint", data = data)
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
@@ -552,7 +557,7 @@ evo_transformers$numeric_target_encode <- create_transformer(
     }
 
     global_mean <- mean(y, na.rm = TRUE)
-    smoothing <- 10.0
+    smoothing <- .resolve_te_smoothing(gene, 10.0)
     fin_x <- is.finite(x)
     if (!any(fin_x)) {
       return(list(mapping = NULL, breaks = NULL, bin_smoothed = global_mean, global_mean = global_mean, valid = FALSE, loo_train = NULL))
@@ -700,7 +705,7 @@ evo_transformers$pair_target_encode <- create_transformer(
     k1 <- .apply_col_discretizer(data[[cols[1L]]], d1)
     k2 <- .apply_col_discretizer(data[[cols[2L]]], d2)
     x_joint <- paste0(k1, "___", k2)
-    te_state <- .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = 10, key_col = "x_joint", data = data)
+    te_state <- .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = .resolve_te_smoothing(gene, 10.0), key_col = "x_joint", data = data)
     loo_train <- te_state$loo_train
     te_state$loo_train <- NULL
     list(

@@ -455,6 +455,7 @@ is_verbose <- function() {
     high_pct = c(0.95, 0.98, 0.99),
     lambda = c(0.1, 1.0, 10.0, 100.0),
     degree = c(1L, 2L),
+    smoothing = c(2, 5, 10, 25, 50, 200),
     NULL
   )
 }
@@ -487,6 +488,9 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
     params$component <- .sample_one(.transformer_discrete_param_space(transformer_name, "component"))
   } else if (transformer_name %in% c("target_quantile_encode", "groupby_quantile")) {
     params$q <- .sample_one(.transformer_discrete_param_space(transformer_name, "q"))
+    if (transformer_name == "target_quantile_encode") {
+      params$smoothing <- 10
+    }
   } else if (transformer_name == "feature_hash") {
     params$num_bins <- .sample_one(.transformer_discrete_param_space(transformer_name, "num_bins"))
     params$comp_idx <- .sample_one(seq_len(params$num_bins))
@@ -544,6 +548,13 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
   } else if (transformer_name == "ridge_oof_encode") {
     params$lambda <- .sample_one(.transformer_discrete_param_space(transformer_name, "lambda"))
     params$degree <- .sample_one(.transformer_discrete_param_space(transformer_name, "degree"))
+  } else if (transformer_name %in% c(
+    "target_encode",
+    "cat_interaction_target_encode",
+    "numeric_target_encode",
+    "pair_target_encode"
+  )) {
+    params$smoothing <- 10
   }
   params
 }

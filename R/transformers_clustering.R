@@ -117,13 +117,14 @@ evo_transformers$umap_genie <- create_transformer(
       if (!requireNamespace("uwot", quietly = TRUE)) stop("uwot package is not available")
       if (!requireNamespace("genieclust", quietly = TRUE)) stop("genieclust package is not available")
 
-      threads <- getOption("evoFE.threads", 1)
+      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
       C <- max(2L, as.integer(round(log2(ncol(x_s)))))
 
       # 1. Fit UMAP
       umap_model <- uwot::umap(x_s, n_neighbors = n_neighbors, n_components = C,
                               dens_scale = dens_scale, ret_model = TRUE,
-                              n_threads = threads, n_sgd_threads = 1L,
+                              n_threads = threads, n_sgd_threads = threads,
+                              batch = (threads > 1L),
                               verbose = FALSE, init = "random")
       x_s_umap <- umap_model$embedding
 
@@ -170,11 +171,12 @@ evo_transformers$umap_genie <- create_transformer(
 
     compute <- function() {
       t0 <- Sys.time()
-      threads <- getOption("evoFE.threads", 1)
+      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
 
       # 1. Transform test data to UMAP space
       x_test_umap <- uwot::umap_transform(x_test, model = state$umap_model, n_threads = threads,
-                                          n_sgd_threads = 1L, verbose = FALSE)
+                                          n_sgd_threads = threads, batch = (threads > 1L),
+                                          verbose = FALSE)
 
       # 2. KNN lookup in UMAP space
       dummy_state <- list(
@@ -238,13 +240,14 @@ evo_transformers$umap_lumbermark <- create_transformer(
       if (!requireNamespace("uwot", quietly = TRUE)) stop("uwot package is not available")
       if (!requireNamespace("lumbermark", quietly = TRUE)) stop("lumbermark package is not available")
 
-      threads <- getOption("evoFE.threads", 1)
+      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
       C <- max(2L, as.integer(round(log2(ncol(x_s)))))
 
       # 1. Fit UMAP
       umap_model <- uwot::umap(x_s, n_neighbors = n_neighbors, n_components = C,
                               dens_scale = dens_scale, ret_model = TRUE,
-                              n_threads = threads, n_sgd_threads = 1L,
+                              n_threads = threads, n_sgd_threads = threads,
+                              batch = (threads > 1L),
                               verbose = FALSE, init = "random")
       x_s_umap <- umap_model$embedding
 
@@ -291,11 +294,12 @@ evo_transformers$umap_lumbermark <- create_transformer(
 
     compute <- function() {
       t0 <- Sys.time()
-      threads <- getOption("evoFE.threads", 1)
+      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
 
       # 1. Transform test data to UMAP space
       x_test_umap <- uwot::umap_transform(x_test, model = state$umap_model, n_threads = threads,
-                                          n_sgd_threads = 1L, verbose = FALSE)
+                                          n_sgd_threads = threads, batch = (threads > 1L),
+                                          verbose = FALSE)
 
       # 2. KNN lookup in UMAP space
       dummy_state <- list(

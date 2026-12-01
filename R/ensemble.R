@@ -77,7 +77,8 @@
 #' @param method Character string. Ensembling strategy: \code{"caruana"} (greedy forward
 #'   selection with replacement), \code{"stack"} (non-negative elastic-net stacking of
 #'   out-of-fold island predictions with an honest nested cross-validated performance
-#'   estimate), or \code{"equal"} (uniform weighting across all islands; aliases \code{"uniform"},
+#'   estimate), \code{"laps"} (16-bagged look-ahead pair selection capped at 40 rounds),
+#'   or \code{"equal"} (uniform weighting across all islands; aliases \code{"uniform"},
 #'   \code{"average"}). Default: \code{"caruana"}.
 #' @param caruana_rounds Positive integer. Number of greedy selection rounds (default: 50).
 #'   Only used when \code{method = "caruana"}.
@@ -161,7 +162,7 @@
 #' }
 #' @export
 ensemble_islands <- function(recipe, data, target_col = NULL,
-                             method = c("caruana", "stack", "equal"),
+                             method = c("caruana", "stack", "laps", "equal"),
                              caruana_rounds = 50,
                              bag_samples = FALSE,
                              sample_ratio = 0.8,
@@ -216,7 +217,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   }
 
   # Handle positional method passed in 3rd argument (e.g. ensemble_islands(rec, data, "equal"))
-  valid_methods <- c("caruana", "stack", "equal", "uniform", "average")
+  valid_methods <- c("caruana", "stack", "laps", "equal", "uniform", "average")
   if (is.character(target_col) && length(target_col) == 1 &&
       target_col %in% valid_methods && !target_col %in% names(data)) {
     method <- target_col
@@ -355,6 +356,14 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   folds_aligned <- length(unique(fold_ids_list)) <= 1L
   skip_harm_equal <- identical(method, "equal") && !isTRUE(train_models)
 
+  for (nm_chk in names(cand_metadata)) {
+    if (identical(cand_metadata[[nm_chk]]$evaluator, "precomputed_oof") &&
+        cand_row_counts[[nm_chk]] != expected_oof_rows) {
+      stop(sprintf("Precomputed OOF member '%s' has %d predictions, expected %d.",
+                   nm_chk, cand_row_counts[[nm_chk]], expected_oof_rows), call. = FALSE)
+    }
+  }
+
   needs_harmonization <- !is_metacv_equal && !skip_harm_equal && (
     cand_has_na ||
     length(unique(cand_row_counts)) > 1L ||
@@ -414,6 +423,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     harm_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
     for (nm in names(val_preds_list)) {
+      if (identical(cand_metadata[[nm]]$evaluator, "precomputed_oof")) next
       ind_re <- cand_metadata[[nm]]$ind
       rec_re <- cand_metadata[[nm]]$recipe
       ind_re$fitness <- NA_real_
@@ -518,7 +528,15 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   }
 
   if (verbose) {
-    method_title <- if (method == "caruana") "Caruana" else if (method == "stack") "stacked" else "equal-weight"
+    method_title <- if (method == "caruana") {
+      "Caruana"
+    } else if (method == "laps") {
+      "LAPS"
+    } else if (method == "stack") {
+      "stacked"
+    } else {
+      "equal-weight"
+    }
     message(sprintf("\nStarting %s ensemble selection across %d candidate island models...",
                     method_title, length(val_preds_list)))
   }
@@ -535,6 +553,24 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       rounds = caruana_rounds,
       bag_samples = bag_samples,
       sample_ratio = sample_ratio,
+      seed = seed,
+      num_class = num_class,
+      rank_average = rank_average,
+      stack_space = eff_space,
+      verbose = verbose
+    )
+  } else if (method == "laps") {
+    laps_rounds <- if (missing(caruana_rounds)) 40L else caruana_rounds
+    selection_res <- caruana_select(
+      y_true = y_val,
+      val_preds_list = val_preds_list,
+      task = task,
+      metric = metric,
+      rounds = laps_rounds,
+      bag_samples = TRUE,
+      bag_bags = 16L,
+      sample_ratio = sample_ratio,
+      pair_lookahead = TRUE,
       seed = seed,
       num_class = num_class,
       rank_average = rank_average,
@@ -681,6 +717,14 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     best_ind_str <- individual_to_recipe_string(rec_i$best_individual)
 
     active_evaluators[[name]] <- eval_i
+
+    if (identical(eval_i, "precomputed_oof")) {
+      active_recipes[[name]] <- ind_i
+      if (isTRUE(train_models)) {
+        active_models[[name]] <- if (!is.null(ind_i$precomputed_model)) ind_i$precomputed_model else rec_i$best_model
+      }
+      next
+    }
 
     if (!isTRUE(train_models)) {
       if (.individual_needs_state_fit(ind_i)) {
@@ -967,4 +1011,143 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
 }
 # caruana_select moved to R/ensemble_caruana.R
 # .stack_select moved to R/ensemble_stack.R
+
+#' Wrap Precomputed Out-of-Fold and Test Predictions as a Stackable Recipe
+#'
+#' Packages an external model's aligned out-of-fold validation predictions and optional
+#' test predictions into an \code{evo_recipe} backed by the \code{"precomputed_oof"}
+#' evaluator so it can be passed directly to \code{\link{ensemble_islands}} or
+#' \code{\link{run_competition_pipeline}(external_oof = ...)} without retraining.
+#'
+#' @param oof_preds Numeric vector (regression or binary classification probabilities) or
+#'   numeric matrix of class probabilities (multiclass) aligned row-for-row with \code{y_true}.
+#' @param y_true Ground-truth target vector aligned with \code{oof_preds}.
+#' @param test_preds Optional numeric vector or matrix of test predictions matching \code{oof_preds}.
+#' @param task Modeling task: \code{"auto"} (default), \code{"classification"},
+#'   \code{"multiclass"}, or \code{"regression"}.
+#' @param metric Evaluation metric name (default \code{"auto"}).
+#' @param classes Optional character vector of class names (for multiclass classification).
+#' @param fold_ids Optional integer vector of canonical cross-validation fold assignments.
+#' @param name Optional label identifying the external model.
+#' @param target_col Target column name used if inspected standalone (default \code{".target"}).
+#' @return An object of class \code{"evo_recipe"} compatible with \code{\link{ensemble_islands}}.
+#' @export
+as_oof_recipe <- function(oof_preds, y_true, test_preds = NULL,
+                          task = c("auto", "classification", "multiclass", "regression"),
+                          metric = "auto", classes = NULL, fold_ids = NULL,
+                          name = NULL, target_col = ".target") {
+  task <- match.arg(task)
+  if (missing(oof_preds) || is.null(oof_preds) || missing(y_true) || is.null(y_true)) {
+    stop("Both 'oof_preds' and 'y_true' are required in as_oof_recipe().", call. = FALSE)
+  }
+  if (identical(task, "auto")) {
+    task <- if (is.matrix(oof_preds) && ncol(oof_preds) > 1L) {
+      "multiclass"
+    } else {
+      .infer_task_type(y_true, "auto")
+    }
+  }
+
+  if (task == "multiclass") {
+    oof_mat <- as.matrix(oof_preds)
+    storage.mode(oof_mat) <- "double"
+    if (is.null(classes)) {
+      classes <- if (!is.null(colnames(oof_mat)) && all(nzchar(colnames(oof_mat)))) {
+        colnames(oof_mat)
+      } else {
+        sort(unique(as.character(y_true)))
+      }
+    }
+    if (ncol(oof_mat) != length(classes)) {
+      stop(sprintf("Multiclass oof_preds has %d columns, expected %d classes.", ncol(oof_mat), length(classes)), call. = FALSE)
+    }
+    colnames(oof_mat) <- classes
+    y_val <- if (is.numeric(y_true) && all(y_true %in% (seq_along(classes) - 1L))) {
+      as.integer(y_true)
+    } else {
+      as.integer(factor(as.character(y_true), levels = classes)) - 1L
+    }
+    oof_clean <- oof_mat
+    test_clean <- if (!is.null(test_preds)) {
+      tm <- as.matrix(test_preds)
+      storage.mode(tm) <- "double"
+      colnames(tm) <- classes
+      tm
+    } else {
+      NULL
+    }
+    n_oof <- nrow(oof_clean)
+  } else if (task == "classification") {
+    y_val <- encode_binary_target(y_true)
+    oof_clean <- as.numeric(oof_preds)
+    test_clean <- if (!is.null(test_preds)) as.numeric(test_preds) else NULL
+    classes <- NULL
+    n_oof <- length(oof_clean)
+  } else {
+    y_val <- as.numeric(y_true)
+    oof_clean <- as.numeric(oof_preds)
+    test_clean <- if (!is.null(test_preds)) as.numeric(test_preds) else NULL
+    classes <- NULL
+    n_oof <- length(oof_clean)
+  }
+
+  if (n_oof != length(y_val)) {
+    stop(sprintf("Length of 'oof_preds' (%d) does not match 'y_true' (%d).", n_oof, length(y_val)), call. = FALSE)
+  }
+  if (!is.null(fold_ids) && length(fold_ids) != n_oof) {
+    stop(sprintf("Length of 'fold_ids' (%d) must match 'oof_preds' (%d).", length(fold_ids), n_oof), call. = FALSE)
+  }
+
+  resolved_metric <- if (identical(metric, "auto")) {
+    canonical_metric_name("default", task)
+  } else {
+    validate_metric(metric, task)
+    canonical_metric_name(metric, task)
+  }
+
+  num_class <- if (!is.null(classes)) length(classes) else NULL
+  score <- tryCatch({
+    if (task == "multiclass") {
+      compute_metric(y_val, oof_clean, task = task, metric = resolved_metric, num_class = num_class)
+    } else {
+      compute_metric(y_val, oof_clean, task = task, metric = resolved_metric)
+    }
+  }, error = function(e) NA_real_)
+  if (!is.finite(score)) score <- NA_real_
+
+  pre_model <- list(
+    test_preds = test_clean,
+    name = name,
+    task = task,
+    classes = classes
+  )
+
+  ind <- create_individual(genes = list())
+  ind$evaluator <- "precomputed_oof"
+  ind$val_preds <- oof_clean
+  ind$y_val <- y_val
+  ind$fitness <- score
+  ind$raw_fitness <- score
+  ind$train_size <- n_oof
+  ind$precomputed_model <- pre_model
+  ind$fold_ids <- fold_ids
+
+  structure(
+    list(
+      best_individual = ind,
+      best_model = pre_model,
+      island_bests = list(ind),
+      target_col = target_col,
+      task = task,
+      classes = classes,
+      evaluator = "precomputed_oof",
+      metric = resolved_metric,
+      fold_ids = fold_ids,
+      evaluation_strategy = "cv",
+      baseline_fitness = NA_real_,
+      extra_args = list(precomputed_model = pre_model, val_preds = oof_clean)
+    ),
+    class = "evo_recipe"
+  )
+}
 

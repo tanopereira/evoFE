@@ -19,8 +19,8 @@
       s2_pop = 4L,
       s2_mlp_gen = 2L,
       s2_mlp_pop = 3L,
-      s2_nrounds = 60L,
-      s2_es = 10L,
+      s2_nrounds = 80L,
+      s2_es = 15L,
       s2_mlp_epochs = 12L,
       s2_mlp_es = 12L,
       s2_holdout = 0.0,
@@ -34,15 +34,15 @@
       mbo_iters = 3L,
       mbo_init_design = 4L,
       s4_lgb_lr = 0.05,
-      s4_lgb_nrounds = 200L,
-      s4_lgb_es = 25L,
+      s4_lgb_nrounds = 600L,
+      s4_lgb_es = 40L,
       s4_xgb_lr = 0.05,
-      s4_xgb_nrounds = 180L,
-      s4_xgb_es = 25L,
-      s4_mlp_epochs = 30L,
-      s4_mlp_es = 30L,
+      s4_xgb_nrounds = 500L,
+      s4_xgb_es = 40L,
+      s4_mlp_epochs = 32L,
+      s4_mlp_es = 32L,
       s4_mlp_lr = -1.0,
-      s4_mlp_hidden = 64L,
+      s4_mlp_hidden = 128L,
       s4_rf_ntrees = 150L,
       s4_rf_es = 25L
     ),
@@ -53,7 +53,7 @@
       s2_pop = 8L,
       s2_mlp_gen = 8L,
       s2_mlp_pop = 6L,
-      s2_nrounds = 300L,
+      s2_nrounds = 250L,
       s2_es = 25L,
       s2_mlp_epochs = 30L,
       s2_mlp_es = 30L,
@@ -65,16 +65,16 @@
       clust_cap = 25000L,
       s2_mbo_iters = 3L,
       s2_mbo_init_design = 4L,
-      mbo_iters = 10L,
-      mbo_init_design = 8L,
-      s4_lgb_lr = 0.005,
-      s4_lgb_nrounds = 50000L,
-      s4_lgb_es = 250L,
-      s4_xgb_lr = 0.008,
-      s4_xgb_nrounds = 35000L,
-      s4_xgb_es = 200L,
-      s4_mlp_epochs = 250L,
-      s4_mlp_es = 250L,
+      mbo_iters = 8L,
+      mbo_init_design = 6L,
+      s4_lgb_lr = 0.02,
+      s4_lgb_nrounds = 4000L,
+      s4_lgb_es = 100L,
+      s4_xgb_lr = 0.025,
+      s4_xgb_nrounds = 3000L,
+      s4_xgb_es = 100L,
+      s4_mlp_epochs = 120L,
+      s4_mlp_es = 120L,
       s4_mlp_lr = -1.0,
       s4_mlp_hidden = 256L,
       s4_rf_ntrees = 300L,
@@ -87,7 +87,7 @@
       s2_pop = 10L,
       s2_mlp_gen = 10L,
       s2_mlp_pop = 8L,
-      s2_nrounds = 400L,
+      s2_nrounds = 350L,
       s2_es = 30L,
       s2_mlp_epochs = 40L,
       s2_mlp_es = 40L,
@@ -99,16 +99,16 @@
       clust_cap = 50000L,
       s2_mbo_iters = 5L,
       s2_mbo_init_design = 6L,
-      mbo_iters = 25L,
-      mbo_init_design = 12L,
-      s4_lgb_lr = 0.003,
-      s4_lgb_nrounds = 50000L,
-      s4_lgb_es = 300L,
-      s4_xgb_lr = 0.005,
-      s4_xgb_nrounds = 40000L,
-      s4_xgb_es = 250L,
-      s4_mlp_epochs = 400L,
-      s4_mlp_es = 400L,
+      mbo_iters = 16L,
+      mbo_init_design = 8L,
+      s4_lgb_lr = 0.01,
+      s4_lgb_nrounds = 8000L,
+      s4_lgb_es = 150L,
+      s4_xgb_lr = 0.015,
+      s4_xgb_nrounds = 6000L,
+      s4_xgb_es = 150L,
+      s4_mlp_epochs = 240L,
+      s4_mlp_es = 240L,
       s4_mlp_lr = -1.0,
       s4_mlp_hidden = 384L,
       s4_rf_ntrees = 500L,
@@ -153,6 +153,7 @@
   pkg_map <- c(
     lightgbm = "lightgbm",
     lightgbm_rf = "lightgbm",
+    glm_lgb = "lightgbm",
     xgboost = "xgboost",
     catboost = "catboost",
     keras3 = "keras3",
@@ -226,6 +227,8 @@
 .evaluator_stage_args <- function(ev, stage, cfg, n_rows, custom_evaluator_args = NULL) {
   base_ev <- get_base_evaluator(ev)
   is_tuned <- is_tuned_evaluator(ev)
+  is_tw <- .is_tabweave_evaluator(base_ev)
+  is_tw_fixed_stage <- grepl("^tabweave_v0\\.[1-5]$", base_ev)
   args <- if (stage == 2L) {
     if (base_ev == "lightgbm") {
       list(
@@ -261,6 +264,17 @@
       )
     } else if (base_ev == "lm") {
       list(alpha = 0.5, s = "lambda.min")
+    } else if (base_ev == "glm_lgb") {
+      list(
+        glm_alpha = 0.5,
+        glm_s = "lambda.min",
+        learning_rate = 0.06,
+        num_leaves = 7L,
+        max_depth = 3L,
+        min_data_in_leaf = 20L,
+        nrounds = cfg$s2_nrounds,
+        early_stopping_rounds = cfg$s2_es
+      )
     } else if (base_ev == "lightgbm_rf") {
       list(
         boosting = "rf",
@@ -288,6 +302,16 @@
         lr = if (bs >= 256L) 0.003 else 0.002,
         batch_size = bs
       )
+    } else if (is_tw) {
+      is_fast_s2 <- !is.null(cfg$s2_nrounds) && is.finite(cfg$s2_nrounds) && cfg$s2_nrounds <= 80L
+      tw_s2 <- list(serializable = FALSE)
+      if (!is_tw_fixed_stage) {
+        tw_s2$tabweave_stage <- if (is_fast_s2) 2L else 3L
+      }
+      if (is_fast_s2) {
+        tw_s2$n_rounds <- as.integer(cfg$s2_nrounds)
+      }
+      tw_s2
     } else {
       list(nrounds = cfg$s2_nrounds, early_stopping_rounds = cfg$s2_es)
     }
@@ -341,6 +365,19 @@
           mbo_iters = mbo_it,
           mbo_init_design = mbo_id
         )
+      } else if (base_ev == "glm_lgb") {
+        list(
+          glm_alpha = 0.5,
+          glm_s = "lambda.min",
+          learning_rate = cfg$s4_lgb_lr,
+          num_leaves = 7L,
+          max_depth = 3L,
+          min_data_in_leaf = 20L,
+          nrounds = cfg$s4_lgb_nrounds,
+          early_stopping_rounds = cfg$s4_lgb_es,
+          mbo_iters = mbo_it,
+          mbo_init_design = mbo_id
+        )
       } else if (base_ev == "lightgbm_rf") {
         list(
           boosting = "rf",
@@ -386,6 +423,15 @@
           mbo_iters = max(2L, as.integer(ceiling(mbo_it * 0.7))),
           mbo_init_design = max(3L, as.integer(ceiling(mbo_id * 0.75)))
         )
+      } else if (is_tw) {
+        tw_s4_tuned <- list(
+          mbo_iters = max(2L, as.integer(ceiling(mbo_it * 0.7))),
+          mbo_init_design = max(3L, as.integer(ceiling(mbo_id * 0.75)))
+        )
+        if (!is_tw_fixed_stage) {
+          tw_s4_tuned$tabweave_stage <- 5L
+        }
+        tw_s4_tuned
       } else {
         list(
           learning_rate = cfg$s4_lgb_lr,
@@ -444,6 +490,17 @@
           alpha = 0.5,
           s = "lambda.min"
         )
+      } else if (base_ev == "glm_lgb") {
+        list(
+          glm_alpha = 0.5,
+          glm_s = "lambda.min",
+          learning_rate = cfg$s4_lgb_lr,
+          num_leaves = 7L,
+          max_depth = 3L,
+          min_data_in_leaf = 20L,
+          nrounds = cfg$s4_lgb_nrounds,
+          early_stopping_rounds = cfg$s4_lgb_es
+        )
       } else if (base_ev == "lightgbm_rf") {
         list(
           boosting = "rf",
@@ -483,6 +540,8 @@
           lr = if (bs >= 256L) 0.003 else 0.002,
           batch_size = bs
         )
+      } else if (is_tw) {
+        if (is_tw_fixed_stage) list() else list(tabweave_stage = 5L)
       } else {
         list(nrounds = cfg$s4_xgb_nrounds, early_stopping_rounds = cfg$s4_xgb_es)
       }
@@ -496,7 +555,7 @@
   if (stage == 2L && is_tuned) {
     s2_it <- if (!is.null(cfg$s2_mbo_iters)) as.integer(cfg$s2_mbo_iters) else 2L
     s2_id <- if (!is.null(cfg$s2_mbo_init_design)) as.integer(cfg$s2_mbo_init_design) else 3L
-    if (base_ev %in% c("realmlp", "tabm")) {
+    if (base_ev %in% c("realmlp", "tabm") || is_tw) {
       args$mbo_iters <- max(1L, as.integer(ceiling(s2_it * 0.7)))
       args$mbo_init_design <- max(2L, as.integer(ceiling(s2_id * 0.75)))
     } else {
@@ -512,8 +571,10 @@
     # 1. Global / top-level arguments (not keyed by evaluator or stage)
     section_keys <- c(
       "stage2", "stage4",
-      "lightgbm", "lightgbm_rf", "xgboost", "realmlp", "catboost",
-      "lm", "spline_lm", "rff", "ranger", "tabm"
+      "lightgbm", "lightgbm_rf", "glm_lgb", "xgboost", "realmlp", "catboost",
+      "lm", "spline_lm", "rff", "ranger", "tabm",
+      "tabweave", "tabweave_v0.1", "tabweave_v0.2", "tabweave_v0.3",
+      "tabweave_v0.4", "tabweave_v0.5"
     )
     for (k in names(custom_evaluator_args)) {
       if (!k %in% section_keys && !has_evaluator(k)) {
@@ -569,6 +630,8 @@
     if ("lr" %in% custom_keys && !("realmlp_lr" %in% custom_keys)) args$realmlp_lr <- NULL
     if ("eta" %in% custom_keys && !("learning_rate" %in% custom_keys)) args$learning_rate <- NULL
     if ("learning_rate" %in% custom_keys && !("eta" %in% custom_keys)) args$eta <- NULL
+    if ("stage" %in% custom_keys && !("tabweave_stage" %in% custom_keys)) args$tabweave_stage <- NULL
+    if ("tabweave_stage" %in% custom_keys && !("stage" %in% custom_keys)) args$stage <- NULL
   }
 
   args
@@ -781,18 +844,25 @@
       }
       if (!is.finite(cand$score)) next
       margin <- 1e-12
+      passes_folds <- TRUE
       if (cand$n_cols > best_c$n_cols && !is.null(cand$fold_metrics) && !is.null(best_c$fold_metrics) &&
           length(cand$fold_metrics) == length(best_c$fold_metrics)) {
         d <- cand$fold_metrics - best_c$fold_metrics
         fin <- is.finite(d)
-        if (sum(fin) >= 2L) {
-          se_pair <- stats::sd(d[fin]) / sqrt(sum(fin))
+        n_fin <- sum(fin)
+        if (n_fin >= 2L) {
+          se_pair <- stats::sd(d[fin]) / sqrt(n_fin)
           if (is.finite(se_pair) && se_pair > 0) {
             margin <- max(1e-12, 0.25 * se_pair)
           }
+          if (n_fin >= 3L) {
+            n_wins <- sum(d[fin] > 0)
+            req_wins <- if (n_fin >= 4L) as.integer(ceiling(0.7 * n_fin)) else 2L
+            passes_folds <- n_wins >= req_wins
+          }
         }
       }
-      if (cand$score > best_c$score + margin) {
+      if (passes_folds && cand$score > best_c$score + margin) {
         best_c <- cand
       }
     }
@@ -1146,6 +1216,17 @@
 #' @param stage5_residual_blender Character string. Optional second-stage residual model
 #'   fit on top of Stage 5 ensemble margins: \code{"none"} (default), \code{"lm"}, or
 #'   \code{"spline_lm"}.
+#' @param transductive Character or logical. Unsupervised Stage 3 transductive feature
+#'   fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states
+#'   on unlabeled \code{train + test} rows when \code{cv_strategy != "time"}),
+#'   \code{"all"} / \code{TRUE} (always refit Stage 3 unsupervised states on
+#'   \code{train + test}), or \code{"none"} / \code{FALSE} (fit Stage 3 states on
+#'   discovery data only). Targets are never used during transductive refitting.
+#' @param external_oof Optional named list of precomputed external out-of-fold models
+#'   to stack alongside Stage 4 models in Stage 5 without retraining. Each element
+#'   may be an \code{evo_recipe} created by \code{\link{as_oof_recipe}} or a
+#'   \code{list(oof = ..., test = ...)}. When provided, predictions must match
+#'   \code{nrow(train)} and \code{nrow(test)} aligned to the canonical fold partition.
 #' @param submission_file Optional file path to write \code{$submission} via \code{data.table::fwrite()}.
 #' @param threads Integer thread count (default \code{default_threads()}).
 #' @param seed Integer RNG seed for reproducibility (caller's \code{.Random.seed} is preserved).
@@ -1156,7 +1237,8 @@
 #'   \code{stage2_recipes}, \code{stage3_views}, \code{stage3_view_types},
 #'   \code{stage4_recipes}, \code{scout_ensemble}, \code{train_mega}, \code{test_mega},
 #'   \code{adversarial}, \code{task}, \code{metric}, \code{target_transform},
-#'   \code{discovery_rows}, \code{train_rows}, and \code{stage4_fitness}.
+#'   \code{discovery_rows}, \code{train_rows}, \code{fold_ids}, \code{transductive},
+#'   and \code{stage4_fitness}.
 #' @export
 run_competition_pipeline <- function(
   train,
@@ -1188,6 +1270,8 @@ run_competition_pipeline <- function(
   rank_average = NULL,
   stage5_stack_space = c("auto", "prob", "logit"),
   stage5_residual_blender = c("none", "lm", "spline_lm"),
+  transductive = c("auto", "all", "none"),
+  external_oof = NULL,
   submission_file = NULL,
   threads = default_threads(),
   seed = 42L,
@@ -1228,6 +1312,18 @@ run_competition_pipeline <- function(
   }
   stage5_stack_space <- match.arg(stage5_stack_space)
   stage5_residual_blender <- match.arg(stage5_residual_blender)
+  use_transductive <- if (is.logical(transductive) && length(transductive) == 1L && !is.na(transductive)) {
+    isTRUE(transductive)
+  } else {
+    tr_mode <- match.arg(transductive, c("auto", "all", "none"))
+    if (identical(tr_mode, "all")) {
+      TRUE
+    } else if (identical(tr_mode, "none")) {
+      FALSE
+    } else {
+      !identical(cv_strategy, "time")
+    }
+  }
   any_tuned_input <- any(vapply(evaluators, function(e) {
     is.character(e) && length(e) == 1L && has_evaluator(e) && is_tuned_evaluator(e)
   }, logical(1L)))
@@ -1390,7 +1486,7 @@ run_competition_pipeline <- function(
   total_s2_islands <- length(s2_island_evaluators)
 
   base_evals <- vapply(active_evaluators, get_base_evaluator, character(1L))
-  all_mlp <- all(base_evals %in% c("realmlp", "tabm"))
+  all_mlp <- all(base_evals %in% c("realmlp", "tabm", "tabweave_v0.4", "tabweave_v0.5"))
 
   raw_s2_comp_pen <- if (!is.null(complexity_penalty)) complexity_penalty else cfg$s2_complexity_penalty
   raw_s2_comp_mode <- if (!identical(complexity_mode, "auto")) {
@@ -1584,6 +1680,35 @@ run_competition_pipeline <- function(
   }
 
   # Stage 3: Mega-Matrix Synthesis onto 100% of train_dt and test_dt
+  refit_ind_transductive <- function(ind, pool_dt) {
+    stripped <- strip_individual_state(ind, keep_unsupervised = FALSE)
+    if (!.individual_needs_state_fit(stripped)) {
+      return(strip_loo_state(ind))
+    }
+    res_tr <- tryCatch(
+      apply_individual(
+        stripped,
+        shallow_copy_dt(pool_dt),
+        val_data = NULL,
+        target_col = NULL,
+        allow_prune = TRUE,
+        state_cache = NULL,
+        full_data = NULL,
+        validate_genes = FALSE
+      ),
+      error = function(e) NULL
+    )
+    if (!is.null(res_tr) && !is.null(res_tr$ind)) strip_loo_state(res_tr$ind) else strip_loo_state(ind)
+  }
+
+  pool_unlabeled_dt <- NULL
+  if (isTRUE(use_transductive)) {
+    tr_feat_cols <- setdiff(names(train_dt), target_col)
+    x_tr_nolabel <- shallow_copy_dt(train_dt[, tr_feat_cols, with = FALSE])
+    x_te_nolabel <- shallow_copy_dt(test_dt[, intersect(tr_feat_cols, names(test_dt)), with = FALSE])
+    pool_unlabeled_dt <- data.table::rbindlist(list(x_tr_nolabel, x_te_nolabel), use.names = TRUE, fill = TRUE)
+  }
+
   if (length(stage2_recipes) >= 2L || total_s2_islands >= 2L) {
     scout_ens <- ensemble_islands(
       recipe = stage2_recipes,
@@ -1594,13 +1719,36 @@ run_competition_pipeline <- function(
       train_models = FALSE,
       verbose = FALSE
     )
+    if (!is.null(pool_unlabeled_dt) && length(scout_ens$active_recipes) > 0L) {
+      did_trans <- FALSE
+      for (nm_s3 in names(scout_ens$active_recipes)) {
+        if (.individual_needs_state_fit(strip_individual_state(scout_ens$active_recipes[[nm_s3]], keep_unsupervised = FALSE))) {
+          scout_ens$active_recipes[[nm_s3]] <- refit_ind_transductive(scout_ens$active_recipes[[nm_s3]], pool_unlabeled_dt)
+          did_trans <- TRUE
+        }
+      }
+      if (isTRUE(did_trans) && show_msg) {
+        message(sprintf("[Stage 3] Transductively fitted unsupervised feature states on %d unlabeled train + test rows.",
+                        nrow(pool_unlabeled_dt)))
+      }
+    }
     train_mega <- stats::predict(scout_ens, newdata = train_dt)
     test_mega <- stats::predict(scout_ens, newdata = test_dt)
   } else {
     scout_ens <- NULL
+    if (!is.null(pool_unlabeled_dt) && !is.null(stage2_recipes[[1L]]$best_individual)) {
+      if (.individual_needs_state_fit(strip_individual_state(stage2_recipes[[1L]]$best_individual, keep_unsupervised = FALSE))) {
+        stage2_recipes[[1L]]$best_individual <- refit_ind_transductive(stage2_recipes[[1L]]$best_individual, pool_unlabeled_dt)
+        if (show_msg) {
+          message(sprintf("[Stage 3] Transductively fitted unsupervised feature states on %d unlabeled train + test rows.",
+                          nrow(pool_unlabeled_dt)))
+        }
+      }
+    }
     train_mega <- stats::predict(stage2_recipes[[1L]], newdata = train_dt)
     test_mega <- stats::predict(stage2_recipes[[1L]], newdata = test_dt)
   }
+  rm(pool_unlabeled_dt)
 
   # Preserve group_col / time_col if Stage 2 active masks pruned them
   if (!data.table::is.data.table(train_mega)) train_mega <- data.table::as.data.table(train_mega)
@@ -1751,14 +1899,50 @@ run_competition_pipeline <- function(
     if (is.null(val) || !is.finite(val)) r$best_individual$fitness else val
   }, numeric(1L))
 
+  canonical_fold_ids <- if (length(stage4_recipes) > 0L) stage4_recipes[[1L]]$fold_ids else NULL
+  canonical_classes <- if (length(stage4_recipes) > 0L) stage4_recipes[[1L]]$classes else NULL
+  ext_recipes <- list()
+  if (!is.null(external_oof)) {
+    if (!is.list(external_oof)) {
+      stop("'external_oof' must be NULL or a named list of evo_recipe objects / list(oof = ..., test = ...) entries.")
+    }
+    ext_nms <- names(external_oof)
+    if (is.null(ext_nms)) ext_nms <- paste0("ext_", seq_along(external_oof))
+    for (ei in seq_along(external_oof)) {
+      enm <- ext_nms[ei]
+      if (!nzchar(enm)) enm <- paste0("ext_", ei)
+      entry <- external_oof[[ei]]
+      if (inherits(entry, "evo_recipe")) {
+        ext_recipes[[enm]] <- entry
+      } else if (is.list(entry) && !is.null(entry$oof)) {
+        ext_recipes[[enm]] <- as_oof_recipe(
+          oof_preds = entry$oof,
+          y_true = train_dt[[target_col]],
+          test_preds = entry$test,
+          task = resolved_task,
+          metric = resolved_ens_metric,
+          classes = canonical_classes,
+          fold_ids = canonical_fold_ids,
+          name = enm,
+          target_col = target_col
+        )
+      } else {
+        stop(sprintf("external_oof[['%s']] must be an evo_recipe or list(oof = ..., test = ...).", enm))
+      }
+    }
+  }
+  stage5_recipes <- c(stage4_recipes, ext_recipes)
+
   # Stage 5: Stacked Ensembling & Test Inference
-  if (length(stage4_recipes) >= 2L) {
+  if (length(stage5_recipes) >= 2L) {
     if (show_msg) {
       rank_lbl <- if (isTRUE(resolved_rank_avg)) " (rank-averaged)" else ""
-      message(sprintf("[Stage 5] Stacking Stage 4 models via nested OOF elastic-net%s...", rank_lbl))
+      ext_lbl <- if (length(ext_recipes) > 0L) sprintf(" + %d external OOF", length(ext_recipes)) else ""
+      message(sprintf("[Stage 5] Stacking %d models%s via nested OOF elastic-net%s...",
+                      length(stage5_recipes), ext_lbl, rank_lbl))
     }
     final_model <- ensemble_islands(
-      recipe = stage4_recipes,
+      recipe = stage5_recipes,
       data = train_mega,
       target_col = target_col,
       method = "stack",
@@ -1774,7 +1958,7 @@ run_competition_pipeline <- function(
       verbose = show_msg
     )
   } else {
-    final_model <- stage4_recipes[[1L]]
+    final_model <- stage5_recipes[[1L]]
   }
 
   preds <- predict_model(final_model, test_mega, bag_folds = isTRUE(bag_folds), threads = threads)
@@ -1815,14 +1999,15 @@ run_competition_pipeline <- function(
     unname(stage4_fitness[1L])
   }
 
+  s5_names <- names(stage5_recipes)
   resolved_weights <- if (inherits(final_model, "evo_ensemble") && !is.null(final_model$weights)) {
     w_raw <- final_model$weights
-    stats::setNames(vapply(active_evaluators, function(ev) {
+    stats::setNames(vapply(s5_names, function(ev) {
       hit <- names(w_raw) == ev | startsWith(names(w_raw), paste0(ev, "_island_"))
       if (any(hit)) sum(w_raw[hit]) else 0.0
-    }, numeric(1L)), active_evaluators)
+    }, numeric(1L)), s5_names)
   } else {
-    stats::setNames(1.0, active_evaluators[1L])
+    stats::setNames(1.0, s5_names[1L])
   }
 
   structure(
@@ -1854,6 +2039,8 @@ run_competition_pipeline <- function(
       evaluators = active_evaluators,
       cv_folds = cv_folds,
       cv_strategy = cv_strategy,
+      fold_ids = canonical_fold_ids,
+      transductive = isTRUE(use_transductive),
       target_transform = resolved_tt,
       bag_folds = isTRUE(bag_folds),
       rank_average = resolved_rank_avg,
