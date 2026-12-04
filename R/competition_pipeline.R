@@ -44,7 +44,8 @@
       s4_mlp_lr = -1.0,
       s4_mlp_hidden = 128L,
       s4_rf_ntrees = 150L,
-      s4_rf_es = 25L
+      s4_rf_es = 25L,
+      s4_tabweave_preset = "fast"
     ),
     standard = list(
       islands = 4L,
@@ -78,7 +79,8 @@
       s4_mlp_lr = -1.0,
       s4_mlp_hidden = 256L,
       s4_rf_ntrees = 300L,
-      s4_rf_es = 50L
+      s4_rf_es = 50L,
+      s4_tabweave_preset = "balanced"
     ),
     max = list(
       islands = 6L,
@@ -112,7 +114,8 @@
       s4_mlp_lr = -1.0,
       s4_mlp_hidden = 384L,
       s4_rf_ntrees = 500L,
-      s4_rf_es = 75L
+      s4_rf_es = 75L,
+      s4_tabweave_preset = "best"
     )
   )
 
@@ -304,11 +307,14 @@
       )
     } else if (is_tw) {
       is_fast_s2 <- !is.null(cfg$s2_nrounds) && is.finite(cfg$s2_nrounds) && cfg$s2_nrounds <= 80L
-      tw_s2 <- list(serializable = FALSE)
+      tw_s2 <- list(
+        serializable = FALSE,
+        preset = "fast"
+      )
       if (!is_tw_fixed_stage) {
         tw_s2$tabweave_stage <- if (is_fast_s2) 2L else 3L
       }
-      if (is_fast_s2) {
+      if (!is.null(cfg$s2_nrounds) && is.finite(cfg$s2_nrounds) && cfg$s2_nrounds > 0L) {
         tw_s2$n_rounds <- as.integer(cfg$s2_nrounds)
       }
       tw_s2
@@ -424,7 +430,13 @@
           mbo_init_design = max(3L, as.integer(ceiling(mbo_id * 0.75)))
         )
       } else if (is_tw) {
+        tw_s4_preset <- if (!is.null(cfg$s4_tabweave_preset) && nzchar(cfg$s4_tabweave_preset)) {
+          as.character(cfg$s4_tabweave_preset)[1L]
+        } else {
+          "balanced"
+        }
         tw_s4_tuned <- list(
+          preset = tw_s4_preset,
           mbo_iters = max(2L, as.integer(ceiling(mbo_it * 0.7))),
           mbo_init_design = max(3L, as.integer(ceiling(mbo_id * 0.75)))
         )
@@ -541,7 +553,16 @@
           batch_size = bs
         )
       } else if (is_tw) {
-        if (is_tw_fixed_stage) list() else list(tabweave_stage = 5L)
+        tw_s4_preset <- if (!is.null(cfg$s4_tabweave_preset) && nzchar(cfg$s4_tabweave_preset)) {
+          as.character(cfg$s4_tabweave_preset)[1L]
+        } else {
+          "balanced"
+        }
+        if (is_tw_fixed_stage) {
+          list(preset = tw_s4_preset)
+        } else {
+          list(tabweave_stage = 5L, preset = tw_s4_preset)
+        }
       } else {
         list(nrounds = cfg$s4_xgb_nrounds, early_stopping_rounds = cfg$s4_xgb_es)
       }

@@ -1301,28 +1301,40 @@ test_that("TabWeave wiring isolates control params, stages presets, and skips tr
 
   cfg_fast <- .competition_preset_config("fast")
   cfg_std <- .competition_preset_config("standard")
+  cfg_max <- .competition_preset_config("max")
 
   s2_fast <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_fast, n_rows = 200L)
   expect_equal(s2_fast$tabweave_stage, 2L)
+  expect_equal(s2_fast$preset, "fast")
   expect_equal(s2_fast$n_rounds, cfg_fast$s2_nrounds)
   expect_false(s2_fast$serializable)
 
   s2_std <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_std, n_rows = 200L)
   expect_equal(s2_std$tabweave_stage, 3L)
-  expect_null(s2_std$n_rounds)
+  expect_equal(s2_std$preset, "fast")
+  expect_equal(s2_std$n_rounds, cfg_std$s2_nrounds)
   expect_false(s2_std$serializable)
 
   s4_untuned <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_std, n_rows = 200L)
   expect_equal(s4_untuned$tabweave_stage, 5L)
+  expect_equal(s4_untuned$preset, "balanced")
   expect_null(s4_untuned$nrounds)
   expect_null(s4_untuned$learning_rate)
   expect_null(s4_untuned$early_stopping_rounds)
 
+  s4_fast <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_fast, n_rows = 200L)
+  expect_equal(s4_fast$preset, "fast")
+
+  s4_max <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_max, n_rows = 200L)
+  expect_equal(s4_max$preset, "best")
+
   s4_fixed <- .evaluator_stage_args("tabweave_v0.4", stage = 4L, cfg = cfg_std, n_rows = 200L)
   expect_null(s4_fixed$tabweave_stage)
+  expect_equal(s4_fixed$preset, "balanced")
 
   s4_ta <- .evaluator_stage_args("tabweave_tabarena", stage = 4L, cfg = cfg_std, n_rows = 200L)
   expect_equal(s4_ta$tabweave_stage, 5L)
+  expect_equal(s4_ta$preset, "balanced")
   expect_true(!is.null(s4_ta$mbo_iters))
   expect_true(!is.null(s4_ta$mbo_init_design))
 

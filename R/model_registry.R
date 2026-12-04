@@ -458,6 +458,10 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   "tabweave_stage", "stage", "tabweave_seed", "tabweave_verbose",
   "use_ts_refinement", "tree_lr", "trunk_lr", "lambda_level", "colsample",
   "min_child_cnt", "enable_regime_gain", "regime_alpha", "serializable",
+  "preset", "k_folds", "time_limit_sec", "surrogate_mode",
+  "min_split_t2", "colsample_bynode", "nystrom_bw_mult",
+  "direct_hidden_dim", "k_pathways", "nn_wd_mult", "nn_dropout_mult",
+  "obv_depth", "obv_rounds",
   "glm_alpha", "glm_s", "precomputed_model", "val_preds",
   "weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights"
 )
