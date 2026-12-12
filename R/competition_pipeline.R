@@ -45,7 +45,8 @@
       s4_mlp_hidden = 128L,
       s4_rf_ntrees = 150L,
       s4_rf_es = 25L,
-      s4_tabweave_preset = "fast"
+      s2_tabweave_preset = "balanced",
+      s4_tabweave_preset = "balanced"
     ),
     standard = list(
       islands = 4L,
@@ -80,6 +81,7 @@
       s4_mlp_hidden = 256L,
       s4_rf_ntrees = 300L,
       s4_rf_es = 50L,
+      s2_tabweave_preset = "balanced",
       s4_tabweave_preset = "balanced"
     ),
     max = list(
@@ -115,6 +117,7 @@
       s4_mlp_hidden = 384L,
       s4_rf_ntrees = 500L,
       s4_rf_es = 75L,
+      s2_tabweave_preset = "balanced",
       s4_tabweave_preset = "best"
     )
   )
@@ -232,6 +235,7 @@
   is_tuned <- is_tuned_evaluator(ev)
   is_tw <- .is_tabweave_evaluator(base_ev)
   is_tw_fixed_stage <- grepl("^tabweave_v0\\.[1-5]$", base_ev)
+  is_glt <- .is_glt_evaluator(base_ev)
   args <- if (stage == 2L) {
     if (base_ev == "lightgbm") {
       list(
@@ -306,18 +310,29 @@
         batch_size = bs
       )
     } else if (is_tw) {
-      is_fast_s2 <- !is.null(cfg$s2_nrounds) && is.finite(cfg$s2_nrounds) && cfg$s2_nrounds <= 80L
+      tw_s2_preset <- if (!is.null(cfg$s2_tabweave_preset) && nzchar(cfg$s2_tabweave_preset)) {
+        as.character(cfg$s2_tabweave_preset)[1L]
+      } else {
+        "balanced"
+      }
       tw_s2 <- list(
         serializable = FALSE,
-        preset = "fast"
+        preset = tw_s2_preset
       )
       if (!is_tw_fixed_stage) {
-        tw_s2$tabweave_stage <- if (is_fast_s2) 2L else 3L
-      }
-      if (!is.null(cfg$s2_nrounds) && is.finite(cfg$s2_nrounds) && cfg$s2_nrounds > 0L) {
-        tw_s2$n_rounds <- as.integer(cfg$s2_nrounds)
+        tw_s2$tabweave_stage <- 5L
       }
       tw_s2
+    } else if (is_glt) {
+      glt_s2_preset <- if (!is.null(cfg$s2_tabweave_preset) && nzchar(cfg$s2_tabweave_preset)) {
+        as.character(cfg$s2_tabweave_preset)[1L]
+      } else {
+        "balanced"
+      }
+      list(
+        serializable = FALSE,
+        preset = glt_s2_preset
+      )
     } else {
       list(nrounds = cfg$s2_nrounds, early_stopping_rounds = cfg$s2_es)
     }
@@ -437,13 +452,24 @@
         }
         tw_s4_tuned <- list(
           preset = tw_s4_preset,
-          mbo_iters = max(2L, as.integer(ceiling(mbo_it * 0.7))),
-          mbo_init_design = max(3L, as.integer(ceiling(mbo_id * 0.75)))
+          mbo_iters = mbo_it,
+          mbo_init_design = mbo_id
         )
         if (!is_tw_fixed_stage) {
           tw_s4_tuned$tabweave_stage <- 5L
         }
         tw_s4_tuned
+      } else if (is_glt) {
+        glt_s4_preset <- if (!is.null(cfg$s4_tabweave_preset) && nzchar(cfg$s4_tabweave_preset)) {
+          as.character(cfg$s4_tabweave_preset)[1L]
+        } else {
+          "balanced"
+        }
+        list(
+          preset = glt_s4_preset,
+          mbo_iters = mbo_it,
+          mbo_init_design = mbo_id
+        )
       } else {
         list(
           learning_rate = cfg$s4_lgb_lr,
@@ -563,6 +589,13 @@
         } else {
           list(tabweave_stage = 5L, preset = tw_s4_preset)
         }
+      } else if (is_glt) {
+        glt_s4_preset <- if (!is.null(cfg$s4_tabweave_preset) && nzchar(cfg$s4_tabweave_preset)) {
+          as.character(cfg$s4_tabweave_preset)[1L]
+        } else {
+          "balanced"
+        }
+        list(preset = glt_s4_preset)
       } else {
         list(nrounds = cfg$s4_xgb_nrounds, early_stopping_rounds = cfg$s4_xgb_es)
       }
@@ -576,7 +609,7 @@
   if (stage == 2L && is_tuned) {
     s2_it <- if (!is.null(cfg$s2_mbo_iters)) as.integer(cfg$s2_mbo_iters) else 2L
     s2_id <- if (!is.null(cfg$s2_mbo_init_design)) as.integer(cfg$s2_mbo_init_design) else 3L
-    if (base_ev %in% c("realmlp", "tabm") || is_tw) {
+    if (base_ev %in% c("realmlp", "tabm")) {
       args$mbo_iters <- max(1L, as.integer(ceiling(s2_it * 0.7)))
       args$mbo_init_design <- max(2L, as.integer(ceiling(s2_id * 0.75)))
     } else {
@@ -593,7 +626,7 @@
     section_keys <- c(
       "stage2", "stage4",
       "lightgbm", "lightgbm_rf", "glm_lgb", "xgboost", "realmlp", "catboost",
-      "lm", "spline_lm", "rff", "ranger", "tabm",
+      "lm", "spline_lm", "rff", "ranger", "tabm", "glt",
       "tabweave", "tabweave_v0.1", "tabweave_v0.2", "tabweave_v0.3",
       "tabweave_v0.4", "tabweave_v0.5"
     )

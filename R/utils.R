@@ -716,7 +716,7 @@ apply_iteration_target <- function(args, target_iters, evaluator) {
     }
     return(args)
   }
-  if (unwrapped %in% c("lm", "spline_lm", "rff") || .is_tabweave_evaluator(unwrapped)) {
+  if (unwrapped %in% c("lm", "spline_lm", "rff") || .is_tabweave_evaluator(unwrapped) || .is_glt_evaluator(unwrapped)) {
     return(args)
   }
   if (is.null(target_iters) || !is.numeric(target_iters) || is.na(target_iters) || target_iters <= 0) {

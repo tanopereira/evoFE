@@ -1267,6 +1267,7 @@ test_that("TabWeave wiring isolates control params, stages presets, and skips tr
       has_val = !is.null(x_val),
       tabweave_stage = extra$tabweave_stage,
       stage = extra$stage,
+      preset = extra$preset,
       n_rounds = extra$n_rounds,
       serializable = extra$serializable
     )
@@ -1304,28 +1305,38 @@ test_that("TabWeave wiring isolates control params, stages presets, and skips tr
   cfg_max <- .competition_preset_config("max")
 
   s2_fast <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_fast, n_rows = 200L)
-  expect_equal(s2_fast$tabweave_stage, 2L)
-  expect_equal(s2_fast$preset, "fast")
-  expect_equal(s2_fast$n_rounds, cfg_fast$s2_nrounds)
+  expect_equal(s2_fast$tabweave_stage, 5L)
+  expect_equal(s2_fast$preset, "balanced")
+  expect_null(s2_fast$n_rounds)
   expect_false(s2_fast$serializable)
 
   s2_std <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_std, n_rows = 200L)
-  expect_equal(s2_std$tabweave_stage, 3L)
-  expect_equal(s2_std$preset, "fast")
-  expect_equal(s2_std$n_rounds, cfg_std$s2_nrounds)
+  expect_equal(s2_std$tabweave_stage, 5L)
+  expect_equal(s2_std$preset, "balanced")
+  expect_null(s2_std$n_rounds)
   expect_false(s2_std$serializable)
+
+  s2_max <- .evaluator_stage_args("tabweave", stage = 2L, cfg = cfg_max, n_rows = 200L)
+  expect_equal(s2_max$tabweave_stage, 5L)
+  expect_equal(s2_max$preset, "balanced")
+  expect_null(s2_max$n_rounds)
+  expect_false(s2_max$serializable)
 
   s4_untuned <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_std, n_rows = 200L)
   expect_equal(s4_untuned$tabweave_stage, 5L)
   expect_equal(s4_untuned$preset, "balanced")
   expect_null(s4_untuned$nrounds)
+  expect_null(s4_untuned$n_rounds)
   expect_null(s4_untuned$learning_rate)
   expect_null(s4_untuned$early_stopping_rounds)
 
   s4_fast <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_fast, n_rows = 200L)
-  expect_equal(s4_fast$preset, "fast")
+  expect_equal(s4_fast$tabweave_stage, 5L)
+  expect_equal(s4_fast$preset, "balanced")
+  expect_null(s4_fast$n_rounds)
 
   s4_max <- .evaluator_stage_args("tabweave", stage = 4L, cfg = cfg_max, n_rows = 200L)
+  expect_equal(s4_max$tabweave_stage, 5L)
   expect_equal(s4_max$preset, "best")
 
   s4_fixed <- .evaluator_stage_args("tabweave_v0.4", stage = 4L, cfg = cfg_std, n_rows = 200L)
@@ -1335,8 +1346,30 @@ test_that("TabWeave wiring isolates control params, stages presets, and skips tr
   s4_ta <- .evaluator_stage_args("tabweave_tabarena", stage = 4L, cfg = cfg_std, n_rows = 200L)
   expect_equal(s4_ta$tabweave_stage, 5L)
   expect_equal(s4_ta$preset, "balanced")
-  expect_true(!is.null(s4_ta$mbo_iters))
-  expect_true(!is.null(s4_ta$mbo_init_design))
+  expect_equal(s4_ta$mbo_iters, cfg_std$mbo_iters)
+  expect_equal(s4_ta$mbo_init_design, cfg_std$mbo_init_design)
+
+  # Standalone GLT stage predicate & Stage 2/4 args
+  glt_keys <- grep("^glt", ls(evo_evaluators, all.names = TRUE), value = TRUE)
+  snap_glt <- mget(glt_keys, envir = evo_evaluators)
+  on.exit({
+    cur_glt <- grep("^glt", ls(evo_evaluators, all.names = TRUE), value = TRUE)
+    if (length(cur_glt) > 0L) rm(list = cur_glt, envir = evo_evaluators)
+    for (nm in names(snap_glt)) assign(nm, snap_glt[[nm]], envir = evo_evaluators)
+  }, add = TRUE)
+  register_evaluator("glt", train_func = tw_mock_train, predict_func = tw_mock_pred, traits = tw_traits)
+  expect_true(evoFE:::.is_glt_evaluator("glt"))
+  expect_false(evoFE:::.is_glt_evaluator("tabweave"))
+  expect_identical(evoFE:::apply_iteration_target(it_args, 250L, "glt"), it_args)
+  glt_s2 <- .evaluator_stage_args("glt", stage = 2L, cfg = cfg_fast, n_rows = 200L)
+  expect_equal(glt_s2$preset, "balanced")
+  expect_false(glt_s2$serializable)
+  expect_null(glt_s2$nrounds)
+  expect_null(glt_s2$learning_rate)
+  glt_s4 <- .evaluator_stage_args("glt", stage = 4L, cfg = cfg_max, n_rows = 200L)
+  expect_equal(glt_s4$preset, "best")
+  expect_null(glt_s4$nrounds)
+  expect_null(glt_s4$learning_rate)
 
   s4_cust <- .evaluator_stage_args(
     "tabweave", stage = 4L, cfg = cfg_std, n_rows = 200L,
@@ -1377,12 +1410,12 @@ test_that("TabWeave wiring isolates control params, stages presets, and skips tr
   expect_s3_class(res_mock, "evo_competition_run")
   expect_length(res_mock$predictions, n_te)
 
-  s23_calls <- Filter(function(r) identical(r$tabweave_stage, 2L), calls_log$records)
-  s4_calls <- Filter(function(r) identical(r$tabweave_stage, 5L), calls_log$records)
+  s23_calls <- Filter(function(r) isFALSE(r$serializable), calls_log$records)
+  s4_calls <- Filter(function(r) !isFALSE(r$serializable), calls_log$records)
   expect_gt(length(s23_calls), 0L)
   expect_gt(length(s4_calls), 0L)
-  expect_true(all(vapply(s23_calls, function(r) isFALSE(r$serializable), logical(1L))))
-  expect_true(all(vapply(s4_calls, function(r) !isFALSE(r$serializable), logical(1L))))
+  expect_true(all(vapply(s23_calls, function(r) identical(r$tabweave_stage, 5L) && identical(r$preset, "balanced") && is.null(r$n_rounds), logical(1L))))
+  expect_true(all(vapply(s4_calls, function(r) identical(r$tabweave_stage, 5L) && identical(r$preset, "balanced") && is.null(r$n_rounds), logical(1L))))
 
   # 4. Conditional live integration with sibling ../XGMLP TabWeave repo
   tw_root <- Sys.getenv(

@@ -387,6 +387,19 @@ is_tree_evaluator <- function(evaluator) {
     (identical(base_ev, "tabweave") || grepl("^tabweave_v0\\.[1-5]$", base_ev))
 }
 
+#' Check Whether an Evaluator Is Standalone GLT
+#'
+#' @param evaluator Character name of evaluator.
+#' @return Logical scalar.
+#' @keywords internal
+#' @noRd
+.is_glt_evaluator <- function(evaluator) {
+  if (!is.character(evaluator) || length(evaluator) != 1L || is.na(evaluator)) {
+    return(FALSE)
+  }
+  identical(unwrap_evaluator(evaluator), "glt")
+}
+
 #' Scale Evaluator Iterations with Dataset Size
 #'
 #' Scales tree-based iteration/round counts proportionally when moving from validation fold
@@ -464,6 +477,8 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   "min_split_t2", "colsample_bynode", "nystrom_bw_mult",
   "direct_hidden_dim", "k_pathways", "nn_wd_mult", "nn_dropout_mult",
   "obv_depth", "obv_rounds",
+  "n_landmarks", "top_k", "tangent_dim", "emb_dim", "max_steps",
+  "metric_lr", "lambda_0", "bw_mult", "max_cliffs", "n_heads",
   "glm_alpha", "glm_s", "precomputed_model", "val_preds",
   "weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights"
 )
