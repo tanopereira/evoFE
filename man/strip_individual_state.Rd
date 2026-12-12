@@ -6,7 +6,8 @@
 \usage{
 strip_individual_state(
   ind,
-  keep_unsupervised = getOption("evoFE.global_unsupervised", TRUE)
+  keep_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
+  preserve_transformers = NULL
 )
 }
 \arguments{
@@ -15,6 +16,11 @@ strip_individual_state(
 \item{keep_unsupervised}{Logical. If TRUE (default), fitted states of
 unsupervised transformers are preserved since they contain no target
 information and do not cause data leakage across splits.}
+
+\item{preserve_transformers}{Optional character vector of untainted unsupervised
+transformer names (e.g. \code{c("umap", "umap_genie", "umap_lumbermark")}) whose
+already-fitted states are preserved even when \code{keep_unsupervised = FALSE},
+provided none of their upstream inputs were stripped.}
 }
 \value{
 The modified \code{evo_individual}.

@@ -1783,14 +1783,20 @@ run_competition_pipeline <- function(
   }
 
   # Stage 3: Mega-Matrix Synthesis onto 100% of train_dt and test_dt
-  .refit_unsupervised_states <- function(ind, pool_work_dt, state_cache) {
-    stripped <- strip_individual_state(ind, keep_unsupervised = FALSE)
-    if (!.individual_needs_state_fit(stripped)) {
-      return(list(ind = strip_loo_state(ind), pool = pool_work_dt, did_refit = FALSE))
-    }
+  # Preserve already-fitted stochastic UMAP embeddings so Stage 4 trains on the
+  # exact manifold orientation that earned Stage 2 fitness (projecting once via dedup)
+  s3_preserve_stochastic <- c("umap", "umap_genie", "umap_lumbermark")
+  .apply_stage3_pool <- function(ind, pool_work_dt, state_cache, preds_cache) {
+    stripped <- strip_individual_state(
+      ind,
+      keep_unsupervised = FALSE,
+      preserve_transformers = s3_preserve_stochastic
+    )
+    needs_refit <- .individual_needs_state_fit(stripped)
+    ind_in <- if (needs_refit) stripped else ind
     res_tr <- tryCatch(
       apply_individual(
-        stripped,
+        ind_in,
         shallow_copy_dt(pool_work_dt),
         val_data = NULL,
         target_col = NULL,
@@ -1798,24 +1804,45 @@ run_competition_pipeline <- function(
         state_cache = state_cache,
         full_data = pool_work_dt,
         global_unsupervised = TRUE,
-        validate_genes = FALSE
+        validate_genes = FALSE,
+        preds_cache_map = preds_cache
       ),
       error = function(e) NULL
     )
     if (!is.null(res_tr) && !is.null(res_tr$ind)) {
+      out_pool <- if (!is.null(res_tr$full)) res_tr$full else pool_work_dt
+      if (!is.null(res_tr$train)) {
+        new_cols <- setdiff(names(res_tr$train), names(out_pool))
+        for (nc in new_cols) {
+          data.table::set(out_pool, j = nc, value = res_tr$train[[nc]])
+        }
+      }
+      applied_ind <- strip_loo_state(res_tr$ind)
       list(
-        ind = strip_loo_state(res_tr$ind),
-        pool = if (!is.null(res_tr$full)) res_tr$full else pool_work_dt,
-        did_refit = TRUE
+        ind = applied_ind,
+        pool = out_pool,
+        did_refit = needs_refit,
+        features = extract_individual_features(applied_ind, target_col = target_col, unique = TRUE),
+        ok = TRUE
       )
     } else {
-      list(ind = strip_loo_state(ind), pool = pool_work_dt, did_refit = FALSE)
+      clean_ind <- strip_loo_state(ind)
+      list(
+        ind = clean_ind,
+        pool = pool_work_dt,
+        did_refit = FALSE,
+        features = extract_individual_features(clean_ind, target_col = target_col, unique = TRUE),
+        ok = FALSE
+      )
     }
   }
 
   pool_unlabeled_dt <- NULL
   s3_refit_cache <- NULL
+  s3_preds_cache <- NULL
   tr_feat_cols <- setdiff(names(train_dt), target_col)
+  n_tr_rows <- nrow(train_dt)
+  n_te_rows <- nrow(test_dt)
   if (isTRUE(use_transductive)) {
     x_tr_nolabel <- shallow_copy_dt(train_dt[, tr_feat_cols, with = FALSE])
     x_te_nolabel <- shallow_copy_dt(test_dt[, intersect(tr_feat_cols, names(test_dt)), with = FALSE])
@@ -1825,9 +1852,12 @@ run_competition_pipeline <- function(
   }
   if (!is.null(pool_unlabeled_dt)) {
     s3_refit_cache <- new.env(hash = TRUE, parent = emptyenv())
+    s3_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
     data.table::setattr(pool_unlabeled_dt, ".global_state_cache", s3_refit_cache)
   }
 
+  s3_pool_ok <- FALSE
+  s3_all_features <- character(0L)
   if (length(stage2_recipes) >= 2L || total_s2_islands >= 2L) {
     scout_ens <- ensemble_islands(
       recipe = stage2_recipes,
@@ -1840,12 +1870,16 @@ run_competition_pipeline <- function(
     )
     if (!is.null(pool_unlabeled_dt) && length(scout_ens$active_recipes) > 0L) {
       did_trans <- FALSE
+      all_ok <- TRUE
       for (nm_s3 in names(scout_ens$active_recipes)) {
-        rf <- .refit_unsupervised_states(scout_ens$active_recipes[[nm_s3]], pool_unlabeled_dt, s3_refit_cache)
+        rf <- .apply_stage3_pool(scout_ens$active_recipes[[nm_s3]], pool_unlabeled_dt, s3_refit_cache, s3_preds_cache)
         scout_ens$active_recipes[[nm_s3]] <- rf$ind
         pool_unlabeled_dt <- rf$pool
+        s3_all_features <- union(s3_all_features, rf$features)
         if (isTRUE(rf$did_refit)) did_trans <- TRUE
+        if (!isTRUE(rf$ok)) all_ok <- FALSE
       }
+      s3_pool_ok <- all_ok && length(s3_all_features) > 0L
       if (isTRUE(did_trans) && show_msg) {
         if (isTRUE(use_transductive)) {
           message(sprintf("[Stage 3] Transductively fitted unsupervised feature states on %d unlabeled train + test rows.",
@@ -1856,14 +1890,28 @@ run_competition_pipeline <- function(
         }
       }
     }
-    train_mega <- stats::predict(scout_ens, newdata = train_dt)
-    test_mega <- stats::predict(scout_ens, newdata = test_dt)
+    if (s3_pool_ok && isTRUE(use_transductive) && nrow(pool_unlabeled_dt) == (n_tr_rows + n_te_rows)) {
+      pool_filled <- .fill_missing_features(pool_unlabeled_dt, s3_all_features)
+      keep_cols <- intersect(s3_all_features, names(pool_filled))
+      train_mega <- pool_filled[seq_len(n_tr_rows), keep_cols, with = FALSE]
+      test_mega <- pool_filled[(n_tr_rows + 1L):(n_tr_rows + n_te_rows), keep_cols, with = FALSE]
+    } else if (s3_pool_ok && !isTRUE(use_transductive) && nrow(pool_unlabeled_dt) == n_tr_rows) {
+      pool_filled <- .fill_missing_features(pool_unlabeled_dt, s3_all_features)
+      keep_cols <- intersect(s3_all_features, names(pool_filled))
+      train_mega <- pool_filled[, keep_cols, with = FALSE]
+      test_mega <- stats::predict(scout_ens, newdata = test_dt)
+    } else {
+      train_mega <- stats::predict(scout_ens, newdata = train_dt)
+      test_mega <- stats::predict(scout_ens, newdata = test_dt)
+    }
   } else {
     scout_ens <- NULL
     if (!is.null(pool_unlabeled_dt) && !is.null(stage2_recipes[[1L]]$best_individual)) {
-      rf <- .refit_unsupervised_states(stage2_recipes[[1L]]$best_individual, pool_unlabeled_dt, s3_refit_cache)
+      rf <- .apply_stage3_pool(stage2_recipes[[1L]]$best_individual, pool_unlabeled_dt, s3_refit_cache, s3_preds_cache)
       stage2_recipes[[1L]]$best_individual <- rf$ind
       pool_unlabeled_dt <- rf$pool
+      s3_all_features <- rf$features
+      s3_pool_ok <- isTRUE(rf$ok) && length(s3_all_features) > 0L
       if (isTRUE(rf$did_refit) && show_msg) {
         if (isTRUE(use_transductive)) {
           message(sprintf("[Stage 3] Transductively fitted unsupervised feature states on %d unlabeled train + test rows.",
@@ -1874,10 +1922,22 @@ run_competition_pipeline <- function(
         }
       }
     }
-    train_mega <- stats::predict(stage2_recipes[[1L]], newdata = train_dt)
-    test_mega <- stats::predict(stage2_recipes[[1L]], newdata = test_dt)
+    if (s3_pool_ok && isTRUE(use_transductive) && nrow(pool_unlabeled_dt) == (n_tr_rows + n_te_rows)) {
+      pool_filled <- .fill_missing_features(pool_unlabeled_dt, s3_all_features)
+      keep_cols <- intersect(s3_all_features, names(pool_filled))
+      train_mega <- pool_filled[seq_len(n_tr_rows), keep_cols, with = FALSE]
+      test_mega <- pool_filled[(n_tr_rows + 1L):(n_tr_rows + n_te_rows), keep_cols, with = FALSE]
+    } else if (s3_pool_ok && !isTRUE(use_transductive) && nrow(pool_unlabeled_dt) == n_tr_rows) {
+      pool_filled <- .fill_missing_features(pool_unlabeled_dt, s3_all_features)
+      keep_cols <- intersect(s3_all_features, names(pool_filled))
+      train_mega <- pool_filled[, keep_cols, with = FALSE]
+      test_mega <- stats::predict(stage2_recipes[[1L]], newdata = test_dt)
+    } else {
+      train_mega <- stats::predict(stage2_recipes[[1L]], newdata = train_dt)
+      test_mega <- stats::predict(stage2_recipes[[1L]], newdata = test_dt)
+    }
   }
-  rm(pool_unlabeled_dt, s3_refit_cache)
+  rm(pool_unlabeled_dt, s3_refit_cache, s3_preds_cache)
 
   # Preserve group_col / time_col if Stage 2 active masks pruned them
   if (!data.table::is.data.table(train_mega)) train_mega <- data.table::as.data.table(train_mega)

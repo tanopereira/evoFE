@@ -1834,6 +1834,94 @@ test_that("run_competition_pipeline honors canonical fold_ids, stage5_method = '
   expect_true(all(is.finite(res$predictions) & res$predictions >= 0 & res$predictions <= 1))
 })
 
+test_that("umap and umap_genie use dedup fast path on training rows and deduplicate test transforms", {
+  skip_if_not_installed("uwot")
+  skip_if_not_installed("genieclust")
+  withr::local_seed(914)
+
+  # 30 unique rows repeated 3x = 90 rows with heavy duplicates
+  base_u <- data.table::data.table(
+    x1 = stats::rnorm(30L),
+    x2 = stats::rnorm(30L),
+    x3 = stats::rnorm(30L)
+  )
+  dt_tr <- base_u[rep(seq_len(30L), each = 3L)]
+  base_te <- data.table::data.table(
+    x1 = stats::rnorm(12L),
+    x2 = stats::rnorm(12L),
+    x3 = stats::rnorm(12L)
+  )
+  dt_te <- base_te[rep(seq_len(12L), each = 4L)]
+
+  old_v <- getOption("evoFE.verbose")
+  old_th <- getOption("evoFE.threads")
+  on.exit(options(evoFE.verbose = old_v, evoFE.threads = old_th), add = TRUE)
+  options(evoFE.verbose = TRUE, evoFE.threads = 1L)
+
+  # 1. UMAP
+  g_u <- create_gene("umap", c("x1", "x2", "x3"))
+  st_u <- evo_transformers$umap$fit_func(dt_tr, g_u)
+  expect_true(isTRUE(st_u$valid))
+  expect_equal(nrow(st_u$x_train), 30L)
+  expect_length(st_u$fit_inv_idx, 90L)
+
+  msgs_tr <- testthat::capture_messages(
+    p_tr <- evo_transformers$umap$apply_func(dt_tr, g_u, state = st_u)
+  )
+  expect_true(any(grepl("Fast Path", msgs_tr, fixed = TRUE)))
+  expect_false(any(grepl("Transform:", msgs_tr, fixed = TRUE)))
+  expect_length(p_tr, 90L)
+  # Repeated identical rows must get identical coordinates
+  expect_identical(p_tr[1L], p_tr[2L])
+  expect_identical(p_tr[2L], p_tr[3L])
+
+  msgs_te <- testthat::capture_messages(
+    p_te <- evo_transformers$umap$apply_func(dt_te, g_u, state = st_u)
+  )
+  expect_true(any(grepl("12 unique / 48 rows", msgs_te, fixed = TRUE)))
+  expect_length(p_te, 48L)
+  expect_identical(p_te[1L], p_te[2L])
+  expect_identical(p_te[1L], p_te[4L])
+
+  # 2. UMAP-Genie
+  g_ug <- create_gene("umap_genie", c("x1", "x2", "x3"))
+  st_ug <- evo_transformers$umap_genie$fit_func(dt_tr, g_ug)
+  expect_true(isTRUE(st_ug$valid))
+  expect_length(st_ug$fit_inv_idx, 90L)
+
+  msgs_ug_tr <- testthat::capture_messages(
+    p_ug_tr <- evo_transformers$umap_genie$apply_func(dt_tr, g_ug, state = st_ug)
+  )
+  expect_true(any(grepl("Fast Path", msgs_ug_tr, fixed = TRUE)))
+  expect_length(p_ug_tr, 90L)
+  expect_identical(p_ug_tr[1L], p_ug_tr[2L])
+
+  msgs_ug_te <- testthat::capture_messages(
+    p_ug_te <- evo_transformers$umap_genie$apply_func(dt_te, g_ug, state = st_ug)
+  )
+  expect_true(any(grepl("12 unique / 48 rows", msgs_ug_te, fixed = TRUE)))
+  expect_length(p_ug_te, 48L)
+  expect_identical(p_ug_te[1L], p_ug_te[4L])
+
+  # 3. strip_individual_state preserves fitted stochastic UMAP state while stripping deterministic PCA
+  g_pca <- create_gene("pca", c("x1", "x2", "x3"))
+  st_pca <- evo_transformers$pca$fit_func(dt_tr, g_pca)
+  g_u_fit <- g_u; g_u_fit$state <- st_u
+  g_pca_fit <- g_pca; g_pca_fit$state <- st_pca
+  ind_mix <- create_individual(
+    genes = list(g_u_fit, g_pca_fit),
+    numeric_cols = c("x1", "x2", "x3"),
+    all_numeric_cols = c("x1", "x2", "x3")
+  )
+  ind_s3 <- evoFE:::strip_individual_state(
+    ind_mix,
+    keep_unsupervised = FALSE,
+    preserve_transformers = c("umap", "umap_genie", "umap_lumbermark")
+  )
+  expect_identical(ind_s3$genes[[1L]]$state$training_embedding, st_u$training_embedding)
+  expect_null(ind_s3$genes[[2L]]$state)
+})
+
 
 
 

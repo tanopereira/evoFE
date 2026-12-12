@@ -288,7 +288,12 @@ evo_transformers$umap <- create_transformer(
     x_s <- .cluster_prep_x(x, min_rows = 15, verbose = verbose, tag = "UMAP Fit")
     if (is.null(x_s)) {
       x_s <- x
+      fit_inv_idx <- seq_len(nrow(x))
+    } else {
+      fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+      attr(x_s, "fit_inv_idx") <- NULL
     }
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
 
     n_neighbors <- if (!is.null(gene$params$n_neighbors)) gene$params$n_neighbors else 15
     if (nrow(x_s) < n_neighbors) {
@@ -319,6 +324,8 @@ evo_transformers$umap <- create_transformer(
         valid = TRUE,
         x_train = x_s,
         training_embedding = model$embedding,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
         preds_cache = preds_cache
       )
     }, error = function(e) {
@@ -350,37 +357,19 @@ evo_transformers$umap <- create_transformer(
       x[!is.finite(x)] <- 0
     }
 
-    compute <- function() {
-      if (nrow(x) == nrow(state$x_train) && all(x == state$x_train)) {
-        if (verbose) {
-          message("  [UMAP Apply] (Fast Path): using cached training predictions. 0.000 s")
-        }
-        state$training_embedding
-      } else {
-        t0 <- Sys.time()
+    preds <- .umap_apply_dedup(
+      x = x,
+      state = state,
+      transform_fn = function(x_u) {
         threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
-        preds <- uwot::umap_transform(x, model = state$model, n_threads = threads,
-                                      n_sgd_threads = threads, batch = (threads > 1L),
-                                      verbose = FALSE)
-        if (verbose) {
-          message(sprintf("  [UMAP Apply] Transform: %d test rows. %.3f s",
-                          nrow(x), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
-        }
-        preds
-      }
-    }
-
-    if (is.null(state$preds_cache)) {
-      preds <- compute()
-    } else {
-      x_key <- digest::digest(x, algo = "xxhash64")
-      if (exists(x_key, envir = state$preds_cache)) {
-        preds <- get(x_key, envir = state$preds_cache)
-      } else {
-        preds <- compute()
-        assign(x_key, preds, envir = state$preds_cache)
-      }
-    }
+        uwot::umap_transform(x_u, model = state$model, n_threads = threads,
+                             n_sgd_threads = threads, batch = (threads > 1L),
+                             verbose = FALSE)
+      },
+      train_preds = state$training_embedding,
+      verbose = verbose,
+      tag = "UMAP Apply"
+    )
 
     if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
     preds[, comp_idx]

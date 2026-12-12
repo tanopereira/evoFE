@@ -107,6 +107,9 @@ evo_transformers$umap_genie <- create_transformer(
     verbose <- is_verbose()
     x_s <- .cluster_prep_x(x, min_rows = max(15L, k), verbose = verbose, tag = "UMAP-Genie Fit")
     if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+    attr(x_s, "fit_inv_idx") <- NULL
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
 
     if (nrow(x_s) < n_neighbors) {
       n_neighbors <- max(2, nrow(x_s) - 1)
@@ -145,6 +148,8 @@ evo_transformers$umap_genie <- create_transformer(
         mu = sc$mu,
         sigma = sc$sigma,
         valid = TRUE,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
         preds_cache = preds_cache
       )
     }, error = function(e) {
@@ -161,53 +166,27 @@ evo_transformers$umap_genie <- create_transformer(
     x_test <- .extract_cluster_test_matrix(data, input_cols, state)
     verbose <- is_verbose()
 
-    # Fast path check on original x_test
-    if (nrow(x_test) == nrow(state$x_train) && all(x_test == state$x_train)) {
-      if (verbose) {
-        message("  [UMAP-Genie Apply] (Fast Path): using cached training predictions. 0.000 s")
-      }
-      return(state$labels)
-    }
-
-    compute <- function() {
-      t0 <- Sys.time()
-      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
-
-      # 1. Transform test data to UMAP space
-      x_test_umap <- uwot::umap_transform(x_test, model = state$umap_model, n_threads = threads,
-                                          n_sgd_threads = threads, batch = (threads > 1L),
-                                          verbose = FALSE)
-
-      # 2. KNN lookup in UMAP space
-      dummy_state <- list(
-        x_train = state$x_train_umap,
-        labels = state$labels,
-        valid = TRUE,
-        preds_cache = NULL
-      )
-
-      labels_test <- .cluster_knn_apply(x_test_umap, dummy_state, function(idx, s) s$labels[idx],
-                                        verbose = FALSE, tag = "UMAP-Genie Apply Internal")
-
-      if (verbose) {
-        message(sprintf("  [UMAP-Genie Apply] Transform + KNN: %d test rows. %.3f s",
-                        nrow(x_test), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
-      }
-      as.integer(labels_test)
-    }
-
-    if (is.null(state$preds_cache)) {
-      return(compute())
-    }
-
-    x_key <- digest::digest(x_test, algo = "xxhash64")
-    if (exists(x_key, envir = state$preds_cache)) {
-      return(get(x_key, envir = state$preds_cache))
-    }
-
-    preds <- compute()
-    assign(x_key, preds, envir = state$preds_cache)
-    preds
+    .umap_apply_dedup(
+      x = x_test,
+      state = state,
+      transform_fn = function(x_u) {
+        threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+        x_u_umap <- uwot::umap_transform(x_u, model = state$umap_model, n_threads = threads,
+                                         n_sgd_threads = threads, batch = (threads > 1L),
+                                         verbose = FALSE)
+        dummy_state <- list(
+          x_train = state$x_train_umap,
+          labels = state$labels,
+          valid = TRUE,
+          preds_cache = NULL
+        )
+        as.integer(.cluster_knn_apply(x_u_umap, dummy_state, function(idx, s) s$labels[idx],
+                                      verbose = FALSE, tag = "UMAP-Genie Apply Internal"))
+      },
+      train_preds = state$labels,
+      verbose = verbose,
+      tag = "UMAP-Genie Apply"
+    )
   },
   name_generator = function(gene) .gene_col_name(gene, "ug")
 )
@@ -230,6 +209,9 @@ evo_transformers$umap_lumbermark <- create_transformer(
     verbose <- is_verbose()
     x_s <- .cluster_prep_x(x, min_rows = max(15L, 2L * k), verbose = verbose, tag = "UMAP-Lumbermark Fit")
     if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+    attr(x_s, "fit_inv_idx") <- NULL
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
 
     if (nrow(x_s) < n_neighbors) {
       n_neighbors <- max(2, nrow(x_s) - 1)
@@ -268,6 +250,8 @@ evo_transformers$umap_lumbermark <- create_transformer(
         mu = sc$mu,
         sigma = sc$sigma,
         valid = TRUE,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
         preds_cache = preds_cache
       )
     }, error = function(e) {
@@ -284,53 +268,27 @@ evo_transformers$umap_lumbermark <- create_transformer(
     x_test <- .extract_cluster_test_matrix(data, input_cols, state)
     verbose <- is_verbose()
 
-    # Fast path check on original x_test
-    if (nrow(x_test) == nrow(state$x_train) && all(x_test == state$x_train)) {
-      if (verbose) {
-        message("  [UMAP-Lumb Apply] (Fast Path): using cached training predictions. 0.000 s")
-      }
-      return(state$labels)
-    }
-
-    compute <- function() {
-      t0 <- Sys.time()
-      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
-
-      # 1. Transform test data to UMAP space
-      x_test_umap <- uwot::umap_transform(x_test, model = state$umap_model, n_threads = threads,
-                                          n_sgd_threads = threads, batch = (threads > 1L),
-                                          verbose = FALSE)
-
-      # 2. KNN lookup in UMAP space
-      dummy_state <- list(
-        x_train = state$x_train_umap,
-        labels = state$labels,
-        valid = TRUE,
-        preds_cache = NULL
-      )
-
-      labels_test <- .cluster_knn_apply(x_test_umap, dummy_state, function(idx, s) s$labels[idx],
-                                        verbose = FALSE, tag = "UMAP-Lumb Apply Internal")
-
-      if (verbose) {
-        message(sprintf("  [UMAP-Lumb Apply] Transform + KNN: %d test rows. %.3f s",
-                        nrow(x_test), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
-      }
-      as.integer(labels_test)
-    }
-
-    if (is.null(state$preds_cache)) {
-      return(compute())
-    }
-
-    x_key <- digest::digest(x_test, algo = "xxhash64")
-    if (exists(x_key, envir = state$preds_cache)) {
-      return(get(x_key, envir = state$preds_cache))
-    }
-
-    preds <- compute()
-    assign(x_key, preds, envir = state$preds_cache)
-    preds
+    .umap_apply_dedup(
+      x = x_test,
+      state = state,
+      transform_fn = function(x_u) {
+        threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+        x_u_umap <- uwot::umap_transform(x_u, model = state$umap_model, n_threads = threads,
+                                         n_sgd_threads = threads, batch = (threads > 1L),
+                                         verbose = FALSE)
+        dummy_state <- list(
+          x_train = state$x_train_umap,
+          labels = state$labels,
+          valid = TRUE,
+          preds_cache = NULL
+        )
+        as.integer(.cluster_knn_apply(x_u_umap, dummy_state, function(idx, s) s$labels[idx],
+                                      verbose = FALSE, tag = "UMAP-Lumb Apply Internal"))
+      },
+      train_preds = state$labels,
+      verbose = verbose,
+      tag = "UMAP-Lumb Apply"
+    )
   },
   name_generator = function(gene) .gene_col_name(gene, "ulm")
 )

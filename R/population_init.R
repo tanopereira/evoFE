@@ -133,7 +133,8 @@ create_individual <- function(genes = list(), numeric_cols = character(0), categ
 #'   information and do not cause data leakage across splits.
 #' @return The modified \code{evo_individual}.
 #' @export
-strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.global_unsupervised", TRUE)) {
+strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
+                                   preserve_transformers = NULL) {
   ind$fitness <- NA_real_
   ind$raw_fitness <- NA_real_
   ind$penalty <- 0.0
@@ -142,9 +143,21 @@ strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.glo
   ind$y_val <- NULL
   if (length(ind$genes) > 0) {
     clf <- .classify_tainted_genes(ind$genes)
+    stripped_cols <- character(0L)
     for (i in seq_along(ind$genes)) {
-      if (!isTRUE(keep_unsupervised) || clf$tainted[i]) {
+      g_i <- ind$genes[[i]]
+      keep_this <- !clf$tainted[i] && (
+        isTRUE(keep_unsupervised) ||
+          (!is.null(preserve_transformers) &&
+           !is.null(g_i$state) &&
+           isTRUE(g_i$transformer %in% preserve_transformers) &&
+           !any(g_i$input_cols %in% stripped_cols))
+      )
+      if (!keep_this) {
         ind$genes[[i]]$state <- NULL
+        if (!is.null(g_i$output_col)) {
+          stripped_cols <- c(stripped_cols, g_i$output_col)
+        }
       }
     }
   }

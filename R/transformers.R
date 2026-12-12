@@ -328,14 +328,38 @@ is_verbose <- function() {
 
 # --- CLUSTERING SCAFFOLD HELPERS ---
 
+# Deduplicate finite numeric matrix rows and compute exact row-to-unique mapping.
+.dedup_matrix_rows <- function(x) {
+  n <- nrow(x)
+  if (n <= 1L || ncol(x) == 0L) {
+    return(list(x_unique = x, inv_idx = seq_len(n), has_dups = FALSE))
+  }
+  dt_x <- data.table::as.data.table(x)
+  cols <- paste0("c", seq_len(ncol(dt_x)))
+  data.table::setnames(dt_x, cols)
+  dup <- duplicated(dt_x)
+  if (!any(dup)) {
+    return(list(x_unique = x, inv_idx = seq_len(n), has_dups = FALSE))
+  }
+  u_idx <- which(!dup)
+  u_dt <- dt_x[u_idx]
+  inv_idx <- u_dt[dt_x, on = cols, which = TRUE]
+  if (length(inv_idx) != n || anyNA(inv_idx)) {
+    return(list(x_unique = x, inv_idx = seq_len(n), has_dups = FALSE))
+  }
+  list(x_unique = x[u_idx, , drop = FALSE], inv_idx = inv_idx, has_dups = TRUE)
+}
+
 # Deduplicate rows and optionally downsample to max_clustering_size.
 # Returns the processed matrix, or NULL if there are too few rows.
+# When no downsampling occurs, attaches attr(..., "fit_inv_idx") mapping each
+# original row of `x` to its row index in the returned unique matrix.
 # `min_rows` is checked *after* deduplication AND after downsampling.
 .cluster_prep_x <- function(x, min_rows = 6, verbose = FALSE, tag = "Fit") {
   t0 <- Sys.time()
-  dt_x <- data.table::as.data.table(x)
-  unique_idx <- which(!duplicated(dt_x))
-  x_unique <- x[unique_idx, , drop = FALSE]
+  dd <- .dedup_matrix_rows(x)
+  x_unique <- dd$x_unique
+  fit_inv_idx <- dd$inv_idx
   if (verbose)
     message(sprintf("  [%s] Dedup: %d unique / %d rows. %.3f s",
                     tag, nrow(x_unique), nrow(x), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
@@ -354,13 +378,74 @@ is_verbose <- function() {
       else if (exists(".Random.seed", envir = .GlobalEnv)) rm(".Random.seed", envir = .GlobalEnv)
     }, add = TRUE)
     x_unique <- x_unique[sample(seq_len(nrow(x_unique)), max_size), , drop = FALSE]
+    fit_inv_idx <- NULL
     if (verbose)
       message(sprintf("  [%s] Downsampled to %d rows. %.3f s",
                       tag, nrow(x_unique), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
   }
 
   if (nrow(x_unique) < min_rows) return(NULL)
+  if (!is.null(fit_inv_idx)) {
+    attr(x_unique, "fit_inv_idx") <- fit_inv_idx
+  }
   x_unique
+}
+
+# Shared dedup-aware UMAP apply helper:
+# 1. Exact fit-matrix fast path (including duplicate rows via state$fit_inv_idx)
+# 2. Exact unique-matrix fast path
+# 3. Deduplicated test-row transform (only unique rows passed to umap_transform)
+.umap_apply_dedup <- function(x, state, transform_fn, train_preds,
+                              verbose = FALSE, tag = "UMAP Apply") {
+  index_preds <- function(p, idx) {
+    if (is.matrix(p)) p[idx, , drop = FALSE] else p[idx]
+  }
+  x_key <- digest::digest(x, algo = "xxhash64")
+
+  if (!is.null(state$preds_cache) && exists(x_key, envir = state$preds_cache)) {
+    return(get(x_key, envir = state$preds_cache))
+  }
+
+  preds <- NULL
+  if (!is.null(state$fit_x_key) && !is.null(state$fit_inv_idx) &&
+      nrow(x) == length(state$fit_inv_idx) && identical(x_key, state$fit_x_key)) {
+    if (verbose) {
+      message(sprintf("  [%s] (Fast Path): using cached training predictions (%d rows). 0.000 s", tag, nrow(x)))
+    }
+    preds <- index_preds(train_preds, state$fit_inv_idx)
+  } else if (nrow(x) == nrow(state$x_train) && all(x == state$x_train)) {
+    if (verbose) {
+      message(sprintf("  [%s] (Fast Path): using cached training predictions. 0.000 s", tag))
+    }
+    preds <- train_preds
+  } else {
+    dd <- .dedup_matrix_rows(x)
+    if (nrow(dd$x_unique) == nrow(state$x_train) && all(dd$x_unique == state$x_train)) {
+      if (verbose) {
+        message(sprintf("  [%s] (Fast Path): matched %d unique training rows for %d rows. 0.000 s",
+                        tag, nrow(dd$x_unique), nrow(x)))
+      }
+      preds <- index_preds(train_preds, dd$inv_idx)
+    } else {
+      t0 <- Sys.time()
+      u_preds <- transform_fn(dd$x_unique)
+      preds <- if (isTRUE(dd$has_dups)) index_preds(u_preds, dd$inv_idx) else u_preds
+      if (verbose) {
+        if (isTRUE(dd$has_dups)) {
+          message(sprintf("  [%s] Transform: %d unique / %d rows. %.3f s",
+                          tag, nrow(dd$x_unique), nrow(x), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+        } else {
+          message(sprintf("  [%s] Transform: %d test rows. %.3f s",
+                          tag, nrow(x), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+        }
+      }
+    }
+  }
+
+  if (!is.null(state$preds_cache)) {
+    assign(x_key, preds, envir = state$preds_cache)
+  }
+  preds
 }
 
 # Cache-aware KNN apply for clustering transformers.
