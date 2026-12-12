@@ -61,6 +61,7 @@ Suggests:
     DiceKriging,
     rgenoud,
     mlr3learners,
+    spacefillr,
     withr
 VignetteBuilder: knitr
 Config/roxygen2/version: 8.1.0

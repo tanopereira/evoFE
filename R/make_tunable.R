@@ -1,22 +1,964 @@
+# Internal Sobol & BHBO Hyperparameter Tuning Helpers
+
+.tuner_control_arg_names <- c(
+  "fold_data", "tune_strategy", "mbo_design",
+  "bhbo_min_folds", "bhbo_budget_folds", "bhbo_explore_frac",
+  "bhbo_time_limit", "bhbo_keep_top_k",
+  "mbo_iters", "mbo_init_design", "mbo_folds", "mbo_infill_opt"
+)
+
+.tuner_strip_control_args <- function(params) {
+  for (nm in .tuner_control_arg_names) {
+    params[[nm]] <- NULL
+  }
+  params
+}
+
+.tuner_coerce_domain_params <- function(raw_list, tunable_defs, fixed_params = list()) {
+  out <- vector("list", length(tunable_defs))
+  names(out) <- names(tunable_defs)
+  for (pname in names(tunable_defs)) {
+    val <- raw_list[[pname]]
+    if (is.factor(val)) val <- as.character(val)
+    def <- tunable_defs[[pname]]
+    if (identical(def$type, "discrete")) {
+      if (is.logical(def$values)) {
+        val <- as.logical(val)
+      } else if (is.numeric(def$values)) {
+        if (is.integer(def$values) || all(def$values == as.integer(def$values))) {
+          val <- as.integer(val)
+        } else {
+          val <- as.numeric(val)
+        }
+      } else {
+        val <- as.character(val)
+      }
+    } else if (identical(def$type, "integer")) {
+      num <- as.numeric(val)
+      val <- as.integer(round(min(as.numeric(def$upper), max(as.numeric(def$lower), num))))
+    } else {
+      num <- as.numeric(val)
+      val <- as.numeric(min(as.numeric(def$upper), max(as.numeric(def$lower), num)))
+    }
+    out[[pname]] <- val
+  }
+  if (length(fixed_params) > 0L) {
+    out <- utils::modifyList(fixed_params, out)
+  }
+  out
+}
+
+.tuner_search_row_to_domain <- function(row_dt, search_ps, tunable_defs, fixed_params = list()) {
+  ids <- search_ps$ids()
+  x_list <- as.list(row_dt[1L, ids, with = FALSE])
+  raw <- if (isTRUE(search_ps$has_trafo)) search_ps$trafo(x_list) else x_list
+  .tuner_coerce_domain_params(raw, tunable_defs, fixed_params)
+}
+
+.tuner_seed_best_params_row <- function(best_params, tunable_defs, search_ps, design_template = NULL) {
+  if (is.null(best_params) || !is.list(best_params)) return(NULL)
+  req_params <- names(tunable_defs)
+  if (!all(req_params %in% names(best_params))) return(NULL)
+
+  seed_list <- best_params[req_params]
+  for (pname in req_params) {
+    def <- tunable_defs[[pname]]
+    if (is.null(def)) next
+    if (def$type %in% c("numeric", "integer")) {
+      val <- suppressWarnings(as.numeric(seed_list[[pname]]))
+      if (length(val) != 1L || !is.finite(val)) return(NULL)
+      val <- min(as.numeric(def$upper), max(as.numeric(def$lower), val))
+      if (def$type == "numeric" && (isTRUE(def$log) || isTRUE(def$logscale))) {
+        val <- log(max(1e-12, val))
+        val <- min(log(def$upper), max(log(def$lower), val))
+      } else if (def$type == "integer") {
+        val <- as.integer(round(val))
+      }
+      seed_list[[pname]] <- val
+    } else if (def$type == "discrete") {
+      val_ch <- as.character(seed_list[[pname]])
+      lvls_ch <- as.character(def$values)
+      if (length(val_ch) != 1L || !(val_ch %in% lvls_ch)) return(NULL)
+      seed_list[[pname]] <- val_ch
+    }
+  }
+
+  best_df <- data.table::as.data.table(seed_list)
+  for (col in names(best_df)) {
+    if (!is.null(design_template) && col %in% names(design_template)) {
+      tmpl <- design_template[[col]]
+      if (is.factor(tmpl)) {
+        best_df[[col]] <- factor(as.character(best_df[[col]]), levels = levels(tmpl))
+      } else if (is.integer(tmpl)) {
+        best_df[[col]] <- as.integer(best_df[[col]])
+      } else if (is.numeric(tmpl)) {
+        best_df[[col]] <- as.numeric(best_df[[col]])
+      } else {
+        best_df[[col]] <- as.character(best_df[[col]])
+      }
+    } else {
+      def <- tunable_defs[[col]]
+      if (identical(def$type, "integer")) {
+        best_df[[col]] <- as.integer(best_df[[col]])
+      } else if (identical(def$type, "numeric")) {
+        best_df[[col]] <- as.numeric(best_df[[col]])
+      } else {
+        best_df[[col]] <- as.character(best_df[[col]])
+      }
+    }
+  }
+  best_df
+}
+
+.tuner_config_key <- function(row_dt, tunable_defs) {
+  parts <- vapply(names(tunable_defs), function(pname) {
+    def <- tunable_defs[[pname]]
+    v <- row_dt[[pname]][1L]
+    if (identical(def$type, "discrete")) {
+      as.character(v)
+    } else if (identical(def$type, "integer")) {
+      as.character(as.integer(round(as.numeric(v))))
+    } else {
+      formatC(signif(as.numeric(v), 6L), digits = 6L, format = "g")
+    }
+  }, character(1L))
+  paste(parts, collapse = "|")
+}
+
+.tuner_coerce_search_dt <- function(dt, tunable_defs) {
+  out <- data.table::copy(dt)
+  for (pname in names(tunable_defs)) {
+    def <- tunable_defs[[pname]]
+    if (identical(def$type, "integer")) {
+      out[[pname]] <- as.integer(round(as.numeric(out[[pname]])))
+    } else if (identical(def$type, "numeric")) {
+      out[[pname]] <- as.numeric(out[[pname]])
+    } else {
+      out[[pname]] <- as.character(out[[pname]])
+    }
+  }
+  out
+}
+
+.tuner_prepare_surrogate_df <- function(dt, tunable_defs) {
+  cols <- lapply(names(tunable_defs), function(pname) {
+    def <- tunable_defs[[pname]]
+    v <- dt[[pname]]
+    if (identical(def$type, "discrete")) {
+      factor(as.character(v), levels = as.character(def$values))
+    } else {
+      as.numeric(v)
+    }
+  })
+  names(cols) <- names(tunable_defs)
+  as.data.frame(cols, stringsAsFactors = FALSE)
+}
+
+.make_sobol_stream <- function(search_ps, tunable_defs, design_method = c("sobol", "lhs"),
+                               seed = NULL, initial_cap = 64L) {
+  design_method <- match.arg(design_method)
+  ids <- search_ps$ids()
+  dim_d <- length(ids)
+  use_sobol <- identical(design_method, "sobol") && requireNamespace("spacefillr", quietly = TRUE)
+
+  if (!is.null(seed) && is.numeric(seed) && length(seed) >= 1L && is.finite(seed[1L])) {
+    stream_seed <- max(1L, as.integer(abs(as.numeric(seed[1L])) %% (.Machine$integer.max - 100000L)) + 1L)
+  } else {
+    stream_seed <- sample.int(.Machine$integer.max - 100000L, size = 1L)
+  }
+
+  env <- new.env(parent = emptyenv())
+  env$use_sobol <- use_sobol
+  env$stream_seed <- stream_seed
+  env$cursor <- 0L
+  env$lhs_used <- FALSE
+  env$cand_call <- 0L
+  env$cap <- if (use_sobol) max(16L, as.integer(2^ceiling(log2(max(2L, as.integer(initial_cap)))))) else 0L
+  env$u_mat <- if (use_sobol) {
+    spacefillr::generate_sobol_owen_set(env$cap, dim = dim_d, seed = env$stream_seed)
+  } else {
+    NULL
+  }
+
+  map_unit_matrix <- function(u) {
+    if (!is.matrix(u)) u <- matrix(u, ncol = dim_d)
+    colnames(u) <- ids
+    dt <- search_ps$qunif(u)
+    .tuner_coerce_search_dt(dt, tunable_defs)
+  }
+
+  env$next_batch <- function(k) {
+    k <- as.integer(k)
+    if (k <= 0L) return(map_unit_matrix(matrix(numeric(0), nrow = 0L, ncol = dim_d)))
+    if (env$use_sobol) {
+      need <- env$cursor + k
+      if (need > env$cap) {
+        new_cap <- env$cap
+        while (new_cap < need) new_cap <- new_cap * 2L
+        env$cap <- new_cap
+        env$u_mat <- spacefillr::generate_sobol_owen_set(env$cap, dim = dim_d, seed = env$stream_seed)
+      }
+      idx <- (env$cursor + 1L):need
+      env$cursor <- need
+      u_sub <- env$u_mat[idx, , drop = FALSE]
+      map_unit_matrix(u_sub)
+    } else if (!env$lhs_used && k >= 2L) {
+      env$lhs_used <- TRUE
+      dt <- paradox::generate_design_lhs(search_ps, n = k)$data
+      .tuner_coerce_search_dt(dt, tunable_defs)
+    } else {
+      env$lhs_used <- TRUE
+      dt <- paradox::generate_design_random(search_ps, n = k)$data
+      .tuner_coerce_search_dt(dt, tunable_defs)
+    }
+  }
+
+  env$global_candidates <- function(m = 768L) {
+    m <- as.integer(m)
+    env$cand_call <- env$cand_call + 1L
+    if (requireNamespace("spacefillr", quietly = TRUE)) {
+      c_seed <- ((env$stream_seed + env$cand_call * 7919L) %% (.Machine$integer.max - 1L)) + 1L
+      u_cand <- spacefillr::generate_sobol_owen_set(m, dim = dim_d, seed = c_seed)
+      map_unit_matrix(u_cand)
+    } else {
+      dt <- paradox::generate_design_random(search_ps, n = m)$data
+      .tuner_coerce_search_dt(dt, tunable_defs)
+    }
+  }
+
+  env$local_candidates <- function(top_rows_dt, n_local = 256L, progress = 0.5) {
+    n_local <- as.integer(n_local)
+    if (is.null(top_rows_dt) || nrow(top_rows_dt) == 0L || n_local <= 0L) {
+      return(NULL)
+    }
+    n_anc <- nrow(top_rows_dt)
+    anc_idx <- sample.int(n_anc, size = n_local, replace = TRUE)
+    cand <- data.table::copy(top_rows_dt[anc_idx, , drop = FALSE])
+    sigma <- max(0.04, 0.20 * (1.0 - 0.70 * min(1.0, max(0.0, progress))))
+    p_mut <- min(1.0, 3.0 / max(1L, dim_d))
+
+    mut_mat <- matrix(stats::runif(n_local * dim_d) < p_mut, nrow = n_local, ncol = dim_d)
+    empty_rows <- which(rowSums(mut_mat) == 0L)
+    if (length(empty_rows) > 0L) {
+      mut_mat[cbind(empty_rows, sample.int(dim_d, length(empty_rows), replace = TRUE))] <- TRUE
+    }
+
+    pnames <- names(tunable_defs)
+    for (j in seq_along(pnames)) {
+      pname <- pnames[j]
+      def <- tunable_defs[[pname]]
+      rows_j <- which(mut_mat[, j])
+      if (length(rows_j) == 0L) next
+      if (identical(def$type, "discrete")) {
+        lvls <- as.character(def$values)
+        if (length(lvls) >= 2L) {
+          flip <- rows_j[stats::runif(length(rows_j)) < 0.35]
+          if (length(flip) > 0L) {
+            cand[[pname]][flip] <- sample(lvls, length(flip), replace = TRUE)
+          }
+        }
+      } else {
+        is_log <- identical(def$type, "numeric") && (isTRUE(def$log) || isTRUE(def$logscale))
+        lo <- if (is_log) log(as.numeric(def$lower)) else as.numeric(def$lower)
+        hi <- if (is_log) log(as.numeric(def$upper)) else as.numeric(def$upper)
+        span <- max(1e-12, hi - lo)
+        cur <- as.numeric(cand[[pname]][rows_j])
+        prop <- pmin(hi, pmax(lo, cur + stats::rnorm(length(rows_j), mean = 0.0, sd = sigma * span)))
+        if (identical(def$type, "integer")) {
+          cand[[pname]][rows_j] <- as.integer(round(prop))
+        } else {
+          cand[[pname]][rows_j] <- prop
+        }
+      }
+    }
+    .tuner_coerce_search_dt(cand, tunable_defs)
+  }
+
+  env
+}
+
+.bhbo_resolve_r_min <- function(k_max, n_rows, y_vec = NULL, task = "regression", bhbo_min_folds = NULL) {
+  k_max <- as.integer(k_max)
+  if (k_max <= 1L) return(1L)
+  if (!is.null(bhbo_min_folds) && is.numeric(bhbo_min_folds) && is.finite(bhbo_min_folds)) {
+    return(max(1L, min(k_max, as.integer(bhbo_min_folds))))
+  }
+  if (is.null(n_rows) || !is.finite(n_rows) || n_rows < 400L) {
+    return(k_max)
+  }
+  if (task %in% c("classification", "multiclass") && !is.null(y_vec) && length(y_vec) > 0L) {
+    tbl <- table(y_vec)
+    min_per_fold <- if (length(tbl) > 0L) min(tbl) / k_max else Inf
+    if (!is.finite(min_per_fold) || min_per_fold < 15) {
+      return(k_max)
+    }
+  }
+  if (n_rows < 1500L) {
+    return(min(2L, k_max))
+  }
+  1L
+}
+
+.bhbo_compute_fold_offsets <- function(trials, k_max, inc_trial = NULL) {
+  offsets <- numeric(k_max)
+  if (k_max <= 1L || length(trials) == 0L) {
+    return(list(offsets = offsets, sigma_pair = 1e-9))
+  }
+
+  full_idx <- which(vapply(trials, function(tr) !tr$failed && tr$r >= k_max && all(is.finite(tr$fold_scores[seq_len(k_max)])), logical(1L)))
+  if (length(full_idx) >= 1L) {
+    mat <- do.call(rbind, lapply(trials[full_idx], function(tr) tr$fold_scores[seq_len(k_max)]))
+    dev <- mat - rowMeans(mat)
+    m <- nrow(dev)
+    beta <- (m / (m + 1.0)) * colMeans(dev)
+    offsets <- beta - mean(beta)
+  }
+
+  sigma_pair <- NA_real_
+  if (!is.null(inc_trial) && length(full_idx) >= 2L && all(is.finite(inc_trial$fold_scores[seq_len(k_max)]))) {
+    inc_sc <- inc_trial$fold_scores[seq_len(k_max)]
+    diff_vals <- unlist(lapply(trials[full_idx], function(tr) {
+      if (identical(tr$id, inc_trial$id)) numeric(0) else tr$fold_scores[seq_len(k_max)] - inc_sc
+    }), use.names = FALSE)
+    if (length(diff_vals) >= 2L) {
+      sd_d <- stats::sd(diff_vals)
+      if (is.finite(sd_d) && sd_d > 0) sigma_pair <- sd_d
+    }
+  }
+  if (!is.finite(sigma_pair)) {
+    r1_scores <- vapply(trials, function(tr) {
+      if (!tr$failed && tr$r >= 1L && is.finite(tr$fold_scores[1L])) tr$fold_scores[1L] else NA_real_
+    }, numeric(1L))
+    r1_scores <- r1_scores[is.finite(r1_scores)]
+    if (length(r1_scores) >= 2L) {
+      sd_r1 <- 0.5 * stats::sd(r1_scores)
+      if (is.finite(sd_r1) && sd_r1 > 0) sigma_pair <- sd_r1
+    }
+  }
+  if (!is.finite(sigma_pair) || sigma_pair <= 0) sigma_pair <- 1e-9
+  list(offsets = offsets, sigma_pair = sigma_pair)
+}
+
+.bhbo_adjusted_score <- function(trial, offsets) {
+  if (isTRUE(trial$failed) || trial$r <= 0L) return(NA_real_)
+  if (!identical(trial$mode, "cv_folds")) {
+    return(if (is.finite(trial$raw_score)) trial$raw_score else NA_real_)
+  }
+  r <- trial$r
+  if (length(trial$fold_scores) >= r && all(is.finite(trial$fold_scores[seq_len(r)]))) {
+    mean(trial$fold_scores[seq_len(r)] - offsets[seq_len(r)])
+  } else if (is.finite(trial$raw_score)) {
+    trial$raw_score
+  } else {
+    NA_real_
+  }
+}
+
+.bhbo_should_prune <- function(trial, r_now, k_max, inc_trial, all_trials, sigma_pair) {
+  if (is.null(inc_trial) || r_now >= k_max || r_now < 1L) return(FALSE)
+
+  if (identical(trial$mode, "param_fidelity")) {
+    if (!is.finite(trial$raw_score) || !is.finite(inc_trial$raw_score)) return(FALSE)
+    delta <- trial$raw_score - inc_trial$raw_score
+    if (!is.finite(delta) || delta >= 0.0) return(FALSE)
+
+    se_r <- max(1e-9, sigma_pair) / sqrt(r_now)
+    catastrophic_mult <- if (r_now == 1L) 1.25 else 1.00
+    if (delta < -catastrophic_mult * se_r) {
+      return(TRUE)
+    }
+
+    seen_means <- vapply(all_trials, function(tr) {
+      if (!tr$failed && length(tr$fold_scores) >= r_now && is.finite(tr$fold_scores[r_now])) {
+        tr$fold_scores[r_now]
+      } else {
+        NA_real_
+      }
+    }, numeric(1L))
+    seen_means <- seen_means[is.finite(seen_means)]
+    if (length(seen_means) < 3L) return(FALSE)
+
+    q_prob <- if (r_now == 1L) 0.60 else 0.65
+    q_cut <- stats::quantile(seen_means, probs = q_prob, names = FALSE, na.rm = TRUE)
+    cand_mean <- trial$raw_score
+    std_mult <- if (r_now == 1L) 0.50 else 0.35
+    return(isTRUE((delta < -std_mult * se_r) && (cand_mean < q_cut)))
+  }
+
+  idx <- seq_len(r_now)
+  if (length(trial$fold_scores) < r_now || length(inc_trial$fold_scores) < r_now) return(FALSE)
+  if (!all(is.finite(trial$fold_scores[idx])) || !all(is.finite(inc_trial$fold_scores[idx]))) return(FALSE)
+
+  delta <- mean(trial$fold_scores[idx] - inc_trial$fold_scores[idx])
+  if (!is.finite(delta) || delta >= 0.0) return(FALSE)
+
+  se_r <- max(1e-9, sigma_pair) / sqrt(r_now)
+  catastrophic_mult <- if (r_now == 1L) 1.25 else 1.00
+  if (delta < -catastrophic_mult * se_r) {
+    return(TRUE)
+  }
+
+  seen_means <- vapply(all_trials, function(tr) {
+    if (!tr$failed && tr$r >= r_now && all(is.finite(tr$fold_scores[idx]))) {
+      mean(tr$fold_scores[idx])
+    } else {
+      NA_real_
+    }
+  }, numeric(1L))
+  seen_means <- seen_means[is.finite(seen_means)]
+  if (length(seen_means) < 3L) return(FALSE)
+
+  q_prob <- if (r_now == 1L) 0.60 else 0.65
+  q_cut <- stats::quantile(seen_means, probs = q_prob, names = FALSE, na.rm = TRUE)
+  cand_mean <- mean(trial$fold_scores[idx])
+  std_mult <- if (r_now == 1L) 0.50 else 0.35
+  isTRUE((delta < -std_mult * se_r) && (cand_mean < q_cut))
+}
+
+.bhbo_propose_next <- function(trials, offsets, search_ps, tunable_defs, sobol_stream,
+                               evaluated_keys, best_y, explore_frac = 0.15, progress = 0.5) {
+  pick_unseen_sobol <- function() {
+    for (attempt in 1:24) {
+      batch <- sobol_stream$next_batch(1L)
+      if (nrow(batch) == 0L) next
+      key <- .tuner_config_key(batch, tunable_defs)
+      if (!(key %in% evaluated_keys)) {
+        return(list(row = batch, source = "sobol_explore"))
+      }
+    }
+    batch16 <- sobol_stream$next_batch(16L)
+    if (nrow(batch16) > 0L) {
+      keys16 <- vapply(seq_len(nrow(batch16)), function(i) .tuner_config_key(batch16[i, , drop = FALSE], tunable_defs), character(1L))
+      keep <- which(!(keys16 %in% evaluated_keys))
+      if (length(keep) > 0L) {
+        return(list(row = batch16[keep[1L], , drop = FALSE], source = "sobol_explore"))
+      }
+    }
+    NULL
+  }
+
+  fin_scores <- vapply(trials, function(tr) .bhbo_adjusted_score(tr, offsets), numeric(1L))
+  fin_idx <- which(is.finite(fin_scores))
+  if (length(fin_idx) < 4L || !requireNamespace("ranger", quietly = TRUE) || stats::runif(1L) < explore_frac) {
+    return(pick_unseen_sobol())
+  }
+
+  y_adj <- fin_scores[fin_idx]
+  y_sd <- stats::sd(y_adj)
+  if (!is.finite(y_sd) || y_sd <= 1e-12) {
+    return(pick_unseen_sobol())
+  }
+
+  r_vec <- vapply(trials[fin_idx], function(tr) as.numeric(max(1L, tr$r)), numeric(1L))
+  X_dt <- data.table::rbindlist(lapply(trials[fin_idx], function(tr) tr$search_row), use.names = TRUE)
+  train_df <- .tuner_prepare_surrogate_df(X_dt, tunable_defs)
+  train_df$.y <- y_adj
+
+  rf <- tryCatch(
+    ranger::ranger(
+      .y ~ .,
+      data = train_df,
+      num.trees = 128L,
+      min.node.size = 2L,
+      case.weights = r_vec,
+      respect.unordered.factors = "order",
+      num.threads = 1L
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(rf)) {
+    return(pick_unseen_sobol())
+  }
+
+  ord <- order(y_adj, decreasing = TRUE)
+  top_rows <- X_dt[ord[seq_len(min(3L, length(ord)))], , drop = FALSE]
+
+  g_cand <- sobol_stream$global_candidates(768L)
+  l_cand <- sobol_stream$local_candidates(top_rows, n_local = 256L, progress = progress)
+  cand_dt <- if (!is.null(l_cand) && nrow(l_cand) > 0L) {
+    data.table::rbindlist(list(g_cand, l_cand), use.names = TRUE)
+  } else {
+    g_cand
+  }
+
+  cand_keys <- vapply(seq_len(nrow(cand_dt)), function(i) {
+    .tuner_config_key(cand_dt[i, , drop = FALSE], tunable_defs)
+  }, character(1L))
+  keep <- which(!duplicated(cand_keys) & !(cand_keys %in% evaluated_keys))
+  if (length(keep) == 0L) {
+    return(pick_unseen_sobol())
+  }
+  cand_dt <- cand_dt[keep, , drop = FALSE]
+  cand_df <- .tuner_prepare_surrogate_df(cand_dt, tunable_defs)
+
+  pred_mat <- stats::predict(rf, data = cand_df, predict.all = TRUE, num.threads = 1L)$predictions
+  if (!is.matrix(pred_mat)) {
+    pred_mat <- matrix(pred_mat, nrow = nrow(cand_dt))
+  }
+  mu <- rowMeans(pred_mat)
+  sd_pred <- sqrt(pmax(1e-12, rowMeans((pred_mat - mu)^2)))
+  ref_best <- if (is.finite(best_y)) best_y else max(y_adj)
+  xi <- 0.01 * y_sd
+  imp <- mu - ref_best - xi
+  z <- imp / sd_pred
+  ei <- imp * stats::pnorm(z) + sd_pred * stats::dnorm(z)
+  best_idx <- which.max(ei)
+  if (length(best_idx) == 0L || !is.finite(ei[best_idx])) {
+    return(pick_unseen_sobol())
+  }
+  list(row = cand_dt[best_idx[1L], , drop = FALSE], source = "bo")
+}
+
+.bhbo_optimize <- function(eval_fold_fn, eval_split_fn, cleanup_trial_fn,
+                           search_ps, tunable_defs, fixed_params,
+                           mode = c("cv_folds", "param_fidelity", "single_fidelity"),
+                           k_max = 1L, n_rows_total = NA_integer_, y_all = NULL,
+                           task = "regression", mbo_init_design = 8L, mbo_iters = 5L,
+                           bhbo_min_folds = NULL, bhbo_budget_folds = NULL,
+                           bhbo_explore_frac = 0.15, bhbo_time_limit = NULL,
+                           bhbo_keep_top_k = 1L, mbo_design = c("sobol", "lhs"),
+                           best_params = NULL, seed = NULL, verbose = FALSE,
+                           base_model_name = "model") {
+  mode <- match.arg(mode)
+  mbo_design <- match.arg(mbo_design)
+  k_max <- max(1L, as.integer(k_max))
+  dim_d <- length(tunable_defs)
+
+  r_min <- if (identical(mode, "single_fidelity") || k_max <= 1L) {
+    k_max
+  } else {
+    .bhbo_resolve_r_min(k_max, n_rows_total, y_all, task, bhbo_min_folds)
+  }
+
+  rungs <- if (r_min >= k_max) {
+    k_max
+  } else if (r_min == 1L && k_max >= 4L) {
+    c(1L, 2L, k_max)
+  } else {
+    c(r_min, k_max)
+  }
+
+  default_budget <- as.integer(max(1L, mbo_init_design) + max(0L, mbo_iters)) * k_max
+  budget_units <- if (!is.null(bhbo_budget_folds) && is.numeric(bhbo_budget_folds) && is.finite(bhbo_budget_folds)) {
+    max(k_max, as.integer(bhbo_budget_folds))
+  } else {
+    max(k_max, default_budget)
+  }
+
+  sobol_stream <- .make_sobol_stream(
+    search_ps = search_ps,
+    tunable_defs = tunable_defs,
+    design_method = mbo_design,
+    seed = seed,
+    initial_cap = max(32L, as.integer(budget_units))
+  )
+
+  trials <- list()
+  evaluated_keys <- character(0)
+  inc_trial <- NULL
+  best_full_score <- -Inf
+  used_units <- 0L
+  t_start <- proc.time()[["elapsed"]]
+  keep_top_k <- max(1L, as.integer(bhbo_keep_top_k))
+  explore_frac <- min(0.95, max(0.0, as.numeric(bhbo_explore_frac)))
+
+  make_trial <- function(search_row, source_tag) {
+    dom <- .tuner_search_row_to_domain(search_row, search_ps, tunable_defs, fixed_params)
+    list(
+      id = length(trials) + 1L,
+      mode = mode,
+      search_row = search_row,
+      domain_params = dom,
+      key = .tuner_config_key(search_row, tunable_defs),
+      source = source_tag,
+      r = 0L,
+      fold_scores = rep(NA_real_, k_max),
+      fold_res = if (identical(mode, "cv_folds")) vector("list", k_max) else NULL,
+      res = NULL,
+      best_iters = integer(0),
+      lambdas = numeric(0),
+      raw_score = NA_real_,
+      failed = FALSE,
+      pruned = FALSE,
+      full_eval = FALSE
+    )
+  }
+
+  step_cost_to <- function(tr, target_r) {
+    target_r <- as.integer(target_r)
+    if (identical(mode, "cv_folds")) {
+      max(0L, target_r - tr$r)
+    } else if (identical(mode, "param_fidelity")) {
+      target_r
+    } else {
+      if (tr$r >= 1L) 0L else 1L
+    }
+  }
+
+  advance_trial <- function(tr, target_r) {
+    target_r <- as.integer(target_r)
+    if (tr$failed || tr$r >= target_r) return(tr)
+
+    if (identical(mode, "cv_folds")) {
+      for (k in seq.int(tr$r + 1L, target_r)) {
+        ev <- eval_fold_fn(tr$domain_params, k)
+        used_units <<- used_units + 1L
+        if (!isTRUE(ev$ok) || !is.finite(ev$score)) {
+          tr$failed <- TRUE
+          tr$raw_score <- NA_real_
+          cleanup_trial_fn(tr)
+          tr$fold_res <- vector("list", k_max)
+          return(tr)
+        }
+        tr$fold_scores[k] <- ev$score
+        tr$fold_res[[k]] <- ev$res
+        if (!is.null(ev$best_iteration)) tr$best_iters <- c(tr$best_iters, ev$best_iteration)
+        if (!is.null(ev$best_lambda)) tr$lambdas <- c(tr$lambdas, ev$best_lambda)
+        tr$r <- k
+      }
+      tr$raw_score <- mean(tr$fold_scores[seq_len(tr$r)])
+    } else {
+      af_arg <- if (identical(mode, "param_fidelity") && target_r < k_max) as.integer(target_r) else -1L
+      need_cost <- if (identical(mode, "param_fidelity")) target_r else 1L
+      retain_mod <- (target_r >= k_max)
+      ev <- eval_split_fn(tr$domain_params, active_folds = af_arg, retain_model = retain_mod)
+      used_units <<- used_units + need_cost
+      if (!isTRUE(ev$ok) || !is.finite(ev$score)) {
+        tr$failed <- TRUE
+        tr$raw_score <- NA_real_
+        cleanup_trial_fn(tr)
+        tr$res <- NULL
+        return(tr)
+      }
+      tr$r <- target_r
+      tr$raw_score <- ev$score
+      tr$fold_scores[target_r] <- ev$score
+      if (retain_mod) {
+        tr$res <- ev$res
+      }
+    }
+
+    if (tr$r >= k_max && !tr$failed) {
+      tr$full_eval <- TRUE
+    }
+    tr
+  }
+
+  protected_ids <- function() {
+    full_ids <- which(vapply(trials, function(t) isTRUE(t$full_eval) && !isTRUE(t$failed) && is.finite(t$raw_score), logical(1L)))
+    if (length(full_ids) == 0L) return(integer(0))
+    sc <- vapply(trials[full_ids], function(t) t$raw_score, numeric(1L))
+    ord <- order(sc, decreasing = TRUE)
+    full_ids[ord[seq_len(min(keep_top_k, length(ord)))]]
+  }
+
+  sync_retained_models <- function() {
+    keep_ids <- protected_ids()
+    for (idx in seq_along(trials)) {
+      tr <- trials[[idx]]
+      if (isTRUE(tr$pruned) || isTRUE(tr$failed) || (isTRUE(tr$full_eval) && !(tr$id %in% keep_ids))) {
+        trials[[idx]] <<- cleanup_trial_fn(tr)
+      }
+    }
+  }
+
+  record_full_if_better <- function(tr) {
+    if (!isTRUE(tr$full_eval) || isTRUE(tr$failed) || !is.finite(tr$raw_score)) return(invisible(FALSE))
+    if (is.null(inc_trial) || tr$raw_score > best_full_score) {
+      best_full_score <<- tr$raw_score
+      inc_trial <<- tr
+      return(invisible(TRUE))
+    }
+    invisible(FALSE)
+  }
+
+  register_and_store <- function(tr) {
+    trials[[tr$id]] <<- tr
+    if (!(tr$key %in% evaluated_keys)) {
+      evaluated_keys <<- c(evaluated_keys, tr$key)
+    }
+    tr
+  }
+
+  # Phase 1: Power-of-2 Owen-Scrambled Sobol screening
+  seed_row <- .tuner_seed_best_params_row(best_params, tunable_defs, search_ps)
+  if (r_min >= k_max) {
+    n_total_max <- max(1L, as.integer(floor(budget_units / k_max)))
+    n_init_eff <- min(max(1L, as.integer(mbo_init_design)), n_total_max)
+    n_rem <- n_init_eff - if (!is.null(seed_row)) 1L else 0L
+    s_batch <- if (n_rem > 0L) sobol_stream$next_batch(n_rem) else NULL
+    init_rows <- if (!is.null(seed_row) && !is.null(s_batch) && nrow(s_batch) > 0L) {
+      list(rows = data.table::rbindlist(list(seed_row, s_batch), use.names = TRUE),
+           srcs = c("warm_start", rep("sobol", nrow(s_batch))))
+    } else if (!is.null(seed_row)) {
+      list(rows = seed_row, srcs = "warm_start")
+    } else {
+      list(rows = s_batch, srcs = rep("sobol", nrow(s_batch)))
+    }
+  } else {
+    promo_cost <- if (identical(mode, "cv_folds")) (k_max - r_min) else k_max
+    p2_target <- if (dim_d <= 5L) 8L else 16L
+    desired_max <- max(p2_target, as.integer(mbo_init_design))
+    max_aff <- as.integer(floor((0.50 * budget_units - promo_cost) / r_min))
+    hard_aff <- max(1L, as.integer(floor((budget_units - promo_cost) / r_min)))
+    cap_sobol <- min(desired_max, max(1L, min(max(2L, max_aff), hard_aff)))
+    p2_choices <- c(32L, 16L, 8L, 4L, 2L)
+    p2_fit <- p2_choices[p2_choices <= cap_sobol]
+    n_sobol <- if (length(p2_fit) > 0L) p2_fit[1L] else max(1L, hard_aff)
+
+    rows_list <- list()
+    srcs <- character(0)
+    if (!is.null(seed_row) && ((n_sobol + 1L) * r_min + promo_cost <= budget_units)) {
+      rows_list[[1L]] <- seed_row
+      srcs <- c(srcs, "warm_start")
+    }
+    s_batch <- sobol_stream$next_batch(n_sobol)
+    if (!is.null(s_batch) && nrow(s_batch) > 0L) {
+      rows_list[[length(rows_list) + 1L]] <- s_batch
+      srcs <- c(srcs, rep("sobol", nrow(s_batch)))
+    }
+    init_rows <- list(
+      rows = data.table::rbindlist(rows_list, use.names = TRUE),
+      srcs = srcs
+    )
+  }
+
+  for (idx in seq_len(nrow(init_rows$rows))) {
+    row_i <- init_rows$rows[idx, , drop = FALSE]
+    k_i <- .tuner_config_key(row_i, tunable_defs)
+    if (k_i %in% evaluated_keys) next
+    tr <- make_trial(row_i, init_rows$srcs[idx])
+    if (step_cost_to(tr, r_min) > (budget_units - used_units)) break
+    tr <- advance_trial(tr, r_min)
+    register_and_store(tr)
+    if (r_min >= k_max) {
+      record_full_if_better(tr)
+      sync_retained_models()
+    }
+  }
+
+  # Promote top 1 (and #2 if affordable) from Phase 1 screen to full k_max
+  if (r_min < k_max && length(trials) > 0L) {
+    p1_fin <- which(vapply(trials, function(t) !t$failed && is.finite(t$raw_score), logical(1L)))
+    if (length(p1_fin) > 0L) {
+      p1_sc <- vapply(trials[p1_fin], function(t) t$raw_score, numeric(1L))
+      p1_ord <- p1_fin[order(p1_sc, decreasing = TRUE)]
+      promo_slots <- 1L
+      p_top <- trials[[p1_ord[1L]]]
+      promo_rungs <- if (identical(mode, "cv_folds")) rungs[rungs > p_top$r] else k_max
+      for (r_tgt in promo_rungs) {
+        if (step_cost_to(p_top, r_tgt) <= (budget_units - used_units)) {
+          p_top <- advance_trial(p_top, r_tgt)
+        }
+      }
+      trials[[p_top$id]] <- p_top
+      record_full_if_better(p_top)
+
+      if (length(p1_ord) >= 2L && (budget_units - used_units) >= (step_cost_to(trials[[p1_ord[2L]]], k_max) + k_max)) {
+        p_sec <- trials[[p1_ord[2L]]]
+        promo_rungs_2 <- if (identical(mode, "cv_folds")) rungs[rungs > p_sec$r] else k_max
+        for (r_tgt in promo_rungs_2) {
+          if (step_cost_to(p_sec, r_tgt) <= (budget_units - used_units)) {
+            p_sec <- advance_trial(p_sec, r_tgt)
+          }
+        }
+        trials[[p_sec$id]] <- p_sec
+        record_full_if_better(p_sec)
+        promo_slots <- 2L
+      }
+
+      if (length(p1_ord) > promo_slots) {
+        for (lose_id in p1_ord[-seq_len(promo_slots)]) {
+          trials[[lose_id]]$pruned <- TRUE
+        }
+      }
+      sync_retained_models()
+    }
+  }
+
+  # Phase 2 & 3: Continuous weighted-RF BO + paired fold-racing
+  while (used_units < budget_units) {
+    if (!is.null(bhbo_time_limit) && is.numeric(bhbo_time_limit) && is.finite(bhbo_time_limit) &&
+        !is.null(inc_trial) && (proc.time()[["elapsed"]] - t_start) >= bhbo_time_limit) {
+      break
+    }
+
+    rem <- budget_units - used_units
+    if (r_min < k_max && rem < k_max) {
+      stats_fo <- .bhbo_compute_fold_offsets(trials, k_max, inc_trial)
+      paused <- which(vapply(trials, function(t) !t$failed && !t$pruned && t$r < k_max && t$r >= 1L, logical(1L)))
+      if (length(paused) > 0L) {
+        adj_p <- vapply(trials[paused], function(t) .bhbo_adjusted_score(t, stats_fo$offsets), numeric(1L))
+        ord_p <- paused[order(adj_p, decreasing = TRUE)]
+        promoted_any <- FALSE
+        for (pid in ord_p) {
+          tr_p <- trials[[pid]]
+          need_full <- step_cost_to(tr_p, k_max)
+          adj_val <- .bhbo_adjusted_score(tr_p, stats_fo$offsets)
+          if (need_full > 0L && need_full <= rem && is.finite(adj_val) &&
+              (is.null(inc_trial) || adj_val >= best_full_score - 0.5 * stats_fo$sigma_pair)) {
+            tr_p <- advance_trial(tr_p, k_max)
+            trials[[pid]] <- tr_p
+            record_full_if_better(tr_p)
+            sync_retained_models()
+            promoted_any <- TRUE
+            break
+          }
+        }
+        if (promoted_any) next
+      }
+      break
+    }
+    if (r_min >= k_max && rem < k_max) {
+      break
+    }
+
+    stats_fo <- .bhbo_compute_fold_offsets(trials, k_max, inc_trial)
+    best_adj <- if (!is.null(inc_trial)) best_full_score else {
+      sc_all <- vapply(trials, function(t) .bhbo_adjusted_score(t, stats_fo$offsets), numeric(1L))
+      if (any(is.finite(sc_all))) max(sc_all[is.finite(sc_all)]) else -Inf
+    }
+
+    prop <- .bhbo_propose_next(
+      trials = trials,
+      offsets = stats_fo$offsets,
+      search_ps = search_ps,
+      tunable_defs = tunable_defs,
+      sobol_stream = sobol_stream,
+      evaluated_keys = evaluated_keys,
+      best_y = best_adj,
+      explore_frac = explore_frac,
+      progress = used_units / max(1.0, as.numeric(budget_units))
+    )
+    if (is.null(prop) || is.null(prop$row) || nrow(prop$row) == 0L) break
+
+    tr <- make_trial(prop$row, prop$source)
+    register_and_store(tr)
+
+    for (r_tgt in rungs) {
+      sc_cost <- step_cost_to(tr, r_tgt)
+      if (sc_cost > (budget_units - used_units)) break
+      tr <- advance_trial(tr, r_tgt)
+      trials[[tr$id]] <- tr
+      if (tr$failed) break
+      if (r_tgt < k_max && .bhbo_should_prune(tr, r_tgt, k_max, inc_trial, trials, stats_fo$sigma_pair)) {
+        tr$pruned <- TRUE
+        trials[[tr$id]] <- tr
+        if (verbose) {
+          message(sprintf("  [BHBO Pruned r=%d/%d | %s] score=%.4f vs inc=%.4f",
+                          r_tgt, k_max, tr$source, tr$raw_score, best_full_score))
+        }
+        break
+      }
+    }
+
+    if (tr$full_eval && !tr$failed) {
+      is_new <- record_full_if_better(tr)
+      if (verbose) {
+        message(sprintf("  [BHBO Full r=%d/%d | %s%s] Fitness: %.4f",
+                        k_max, k_max, tr$source, if (is_new) " *" else "", tr$raw_score))
+      }
+    }
+    sync_retained_models()
+  }
+
+  # Final cleanup & history assembly
+  stats_final <- .bhbo_compute_fold_offsets(trials, k_max, inc_trial)
+  full_ids <- which(vapply(trials, function(t) isTRUE(t$full_eval) && !isTRUE(t$failed) && is.finite(t$raw_score), logical(1L)))
+  if (is.null(inc_trial) && length(trials) > 0L) {
+    fin_any <- which(vapply(trials, function(t) !isTRUE(t$failed) && is.finite(t$raw_score), logical(1L)))
+    if (length(fin_any) > 0L) {
+      adj_any <- vapply(trials[fin_any], function(t) .bhbo_adjusted_score(t, stats_final$offsets), numeric(1L))
+      inc_trial <- trials[[fin_any[which.max(adj_any)]]]
+    }
+  }
+
+  # Clean non-incumbent models except explicit top-k full trials
+  keep_ids <- protected_ids()
+  for (idx in seq_along(trials)) {
+    if (!(trials[[idx]]$id %in% keep_ids)) {
+      trials[[idx]] <- cleanup_trial_fn(trials[[idx]])
+    }
+  }
+
+  top_k_configs <- NULL
+  if (keep_top_k > 1L && length(full_ids) > 0L) {
+    sc_full <- vapply(trials[full_ids], function(t) t$raw_score, numeric(1L))
+    ord_full <- full_ids[order(sc_full, decreasing = TRUE)]
+    sel <- ord_full[seq_len(min(keep_top_k, length(ord_full)))]
+    top_k_configs <- lapply(trials[sel], function(t) {
+      list(
+        params = t$domain_params,
+        score = t$raw_score,
+        best_lambda = if (length(t$lambdas) > 0L) stats::median(t$lambdas) else NULL,
+        fold_res = t$fold_res,
+        res = t$res
+      )
+    })
+  }
+
+  hist_rows <- lapply(trials, function(t) {
+    data.table::data.table(
+      trial_id = t$id,
+      r = t$r,
+      full_eval = isTRUE(t$full_eval),
+      pruned = isTRUE(t$pruned),
+      score = t$raw_score,
+      adj_score = .bhbo_adjusted_score(t, stats_final$offsets),
+      source = t$source
+    )
+  })
+  tune_history <- if (length(hist_rows) > 0L) {
+    data.table::rbindlist(hist_rows, use.names = TRUE)
+  } else {
+    data.table::data.table(
+      trial_id = integer(0), r = integer(0), full_eval = logical(0),
+      pruned = logical(0), score = numeric(0), adj_score = numeric(0),
+      source = character(0)
+    )
+  }
+
+  list(
+    inc_trial = inc_trial,
+    tune_history = tune_history,
+    top_k_configs = top_k_configs,
+    used_units = used_units,
+    budget_units = budget_units,
+    r_min = r_min
+  )
+}
+
 #' Create a Tunable Evaluator from a Registered Base Model
 #'
 #' @description
-#' Wraps an existing registered model evaluator in a Bayesian Optimization tuning loop
-#' using the \pkg{mlr3mbo} framework. It automatically generates a parameter space, constructs
-#' a cross-validation or split-validation objective function, searches for the optimal
-#' hyperparameters, and registers the tuned evaluator.
+#' Wraps an existing registered model evaluator in a hyperparameter optimization
+#' loop using either Owen-scrambled Sobol Bayesian Hyperband Optimization
+#' (\code{tune_strategy = "bhbo"}, default) or \pkg{mlr3mbo} (\code{"mbo"}).
+#' It automatically generates a parameter space, constructs a cross-validation or
+#' split-validation objective function, searches for the optimal hyperparameters,
+#' and registers the tuned evaluator.
 #'
 #' @details
-#' The tuning loop uses a Latin Hypercube Design (LHS) for the initial parameters layout. It uses
-#' the \pkg{mlr3mbo} package to run Bayesian Optimization to optimize hyperparameters.
+#' By default (\code{tune_strategy = "bhbo"}), tuning uses an Owen-scrambled Sobol
+#' initial screen followed by a weighted random-forest surrogate optimizing
+#' Expected Improvement over hybrid Sobol QMC + local trust-region candidates
+#' with lossless paired outer-fold racing. Setting \code{tune_strategy = "mbo"}
+#' uses \pkg{mlr3mbo} batch optimization with Sobol or LHS initialization.
 #'
 #' Evaluators registered via \code{make_tunable} accept several control parameters passed via \code{...}:
 #' \describe{
-#'   \item{\code{mbo_iters}}{Integer: Number of Bayesian Optimization iterations (default 5).}
+#'   \item{\code{mbo_iters}}{Integer: Number of optimization iterations beyond the initial design (default 5). Under \code{tune_strategy = "bhbo"}, defines the total fold budget \code{(mbo_init_design + mbo_iters) * folds}.}
 #'   \item{\code{mbo_init_design}}{Integer: Number of initial layout designs generated (default 8).}
 #'   \item{\code{mbo_folds}}{Integer: Number of internal CV folds used for evaluation when no validation split is provided (default 3).}
-#'   \item{\code{mbo_infill_opt}}{Character: Strategy for infill optimization to find the next candidate parameter set. Supported values are \code{"focussearch"} (default) and \code{"ea"} (deprecated).}
-#'   \item{\code{best_params}}{List: Optional list of initial parameters to seed the MBO search.}
+#'   \item{\code{mbo_infill_opt}}{Character: Strategy for infill optimization in legacy \code{"mbo"} mode. Supported values are \code{"focussearch"} (default) and \code{"ea"} (deprecated).}
+#'   \item{\code{tune_strategy}}{Character: Tuning engine, either \code{"bhbo"} (default; Owen-scrambled Sobol screening + continuous weighted random-forest BO with lossless paired fold-racing) or \code{"mbo"} (legacy \pkg{mlr3mbo} batch optimization).}
+#'   \item{\code{mbo_design}}{Character: Initial space-filling design family, either \code{"sobol"} (default; Owen-scrambled Sobol sequence via \pkg{spacefillr} when available) or \code{"lhs"} (maximin Latin Hypercube).}
+#'   \item{\code{bhbo_min_folds}}{Optional integer: Override for minimum starting fidelity folds in \code{"bhbo"}. When \code{NULL} (default), adapts automatically to sample size and minority class counts.}
+#'   \item{\code{bhbo_budget_folds}}{Optional integer: Explicit fold-unit budget for \code{"bhbo"}. Defaults to \code{(mbo_init_design + mbo_iters) * K}.}
+#'   \item{\code{bhbo_explore_frac}}{Numeric in \code{[0, 1)}: Probability of proposing a gap-filling Sobol continuation point instead of Expected Improvement (default 0.15).}
+#'   \item{\code{bhbo_time_limit}}{Optional numeric: Wall-clock limit in seconds for \code{"bhbo"} once at least one full-fidelity incumbent is certified.}
+#'   \item{\code{bhbo_keep_top_k}}{Integer: Number of top full-fidelity configurations retained in \code{top_k_configs} (default 1).}
+#'   \item{\code{best_params}}{List: Optional list of initial parameters to seed the search.}
 #' }
 #'
 #' @param base_model_name Character. Name of the registered base evaluator
@@ -147,16 +1089,34 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
                                task = "classification", threads = default_threads(), num_class = NULL,
                                metric = "default", mbo_iters = 5, mbo_init_design = 8,
                                mbo_folds = 3, mbo_infill_opt = "focussearch",
+                               tune_strategy = c("bhbo", "mbo"),
+                               mbo_design = c("sobol", "lhs"),
+                               bhbo_min_folds = NULL,
+                               bhbo_budget_folds = NULL,
+                               bhbo_explore_frac = 0.15,
+                               bhbo_time_limit = NULL,
+                               bhbo_keep_top_k = 1L,
                                verbose = FALSE, best_params = NULL, fold_data = NULL, ...) {
-    
-    # Check for required packages
-    if (!requireNamespace("mlr3mbo", quietly = TRUE) ||
-        !requireNamespace("paradox", quietly = TRUE) ||
-        !requireNamespace("bbotk", quietly = TRUE)) {
+    tune_strategy <- match.arg(tune_strategy)
+    mbo_design <- match.arg(mbo_design)
+
+    if (!mbo_infill_opt %in% c("focussearch", "ea")) {
+      stop("mbo_infill_opt must be either 'focussearch' or 'ea'.")
+    }
+    if (mbo_infill_opt == "ea") {
+      warning("mbo_infill_opt = 'ea' is deprecated and ignored. mlr3mbo handles infill optimisation internally.", call. = FALSE)
+    }
+
+    if (!requireNamespace("paradox", quietly = TRUE)) {
+      stop("The package 'paradox' is required to use the tuned evaluator. Please install it.")
+    }
+    if (identical(tune_strategy, "mbo") &&
+        (!requireNamespace("mlr3mbo", quietly = TRUE) || !requireNamespace("bbotk", quietly = TRUE))) {
       stop("The packages 'mlr3mbo', 'paradox', and 'bbotk' are required to use the tuned evaluator. Please install them.")
     }
 
     extra_args <- list(...)
+    base_extra_args <- .tuner_strip_control_args(extra_args)
     want_importances <- !isFALSE(extra_args$compute_importances)
     if (is.null(fold_data) && !is.null(extra_args$fold_data)) {
       fold_data <- extra_args$fold_data
@@ -170,19 +1130,13 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       mbo_folds <- length(fold_data)
     }
     use_split <- !use_fold_data && !is.null(x_val) && !is.null(y_val)
-    
+
     if (verbose) {
       metric_name <- if (is.function(metric)) "custom" else metric
-      if (use_fold_data) {
-        message(sprintf("\n[MBO] Starting %s Hyperparameter Tuning (Iters: %d, Strategy: global-cv-%d, Metric: %s)...", 
-                        base_model_name, mbo_iters, mbo_folds, metric_name))
-      } else if (use_split) {
-        message(sprintf("\n[MBO] Starting %s Hyperparameter Tuning (Iters: %d, Strategy: split, Metric: %s)...", 
-                        base_model_name, mbo_iters, metric_name))
-      } else {
-        message(sprintf("\n[MBO] Starting %s Hyperparameter Tuning (Iters: %d, Strategy: cv-%d, Metric: %s)...", 
-                        base_model_name, mbo_iters, mbo_folds, metric_name))
-      }
+      strat_lbl <- toupper(tune_strategy)
+      mode_lbl <- if (use_fold_data) sprintf("global-cv-%d", mbo_folds) else if (use_split) "split" else sprintf("cv-%d", mbo_folds)
+      message(sprintf("\n[%s] Starting %s Hyperparameter Tuning (Iters: %d, Strategy: %s, Design: %s, Metric: %s)...",
+                      strat_lbl, base_model_name, mbo_iters, mode_lbl, mbo_design, metric_name))
     }
 
     if (!use_split && !use_fold_data) {
@@ -197,7 +1151,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           y_train = y_train[idx_train],
           x_val = .slice_feature_matrix(x_train, idx_val),
           y_val = y_train[idx_val],
-          offset_args = .extract_sliced_offset_pair(extra_args, idx_train, idx_val, n_tr_total)
+          offset_args = .extract_sliced_offset_pair(base_extra_args, idx_train, idx_val, n_tr_total)
         )
       })
     }
@@ -206,7 +1160,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       x_val   <- .sanitize_feature_matrix(x_val, threads = threads,
                                           cat_schema = attr(x_train, "cat_schema", exact = TRUE))
     }
-    
+
     keep_models <- isTRUE(extra_args$retain_fold_models)
     strip_shadowed_aliases <- function(params, proposal) {
       p_nms <- names(proposal)
@@ -248,8 +1202,20 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         }
       }
     }
+    cleanup_trial_fn <- function(tr) {
+      if (!is.null(tr$fold_res)) {
+        cleanup_fold_list(tr$fold_res)
+        for (k in seq_along(tr$fold_res)) {
+          if (!is.null(tr$fold_res[[k]])) tr$fold_res[[k]]$model <- NULL
+        }
+      }
+      if (!is.null(tr$res$model) && !is.null(base_evaluator$cleanup_func)) {
+        tryCatch(base_evaluator$cleanup_func(tr$res$model), error = function(e) NULL)
+      }
+      if (!is.null(tr$res)) tr$res$model <- NULL
+      tr
+    }
 
-    # Cache winning trial outputs so use_fold_data and use_split modes never retrain post-MBO
     best_trial_cache <- new.env(parent = emptyenv())
     best_trial_cache$score <- -Inf
     best_trial_cache$worst_score <- Inf
@@ -258,6 +1224,8 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
     best_trial_cache$fold_res <- NULL
     best_trial_cache$best_iteration <- NULL
     best_trial_cache$best_lambda <- NULL
+    best_trial_cache$tune_history <- NULL
+    best_trial_cache$top_k_configs <- NULL
 
     extract_trial_lambda <- function(res) {
       lam <- if (!is.null(res$best_lambda)) res$best_lambda else if (!is.null(res$model$best_lambda)) res$model$best_lambda else NULL
@@ -280,336 +1248,371 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       }
     }
 
-    # Define optimization objective function
-    fn <- function(x) {
-      # Extract parameters from the MBO proposal and merge with fixed_params and extra args
-      trial_params <- utils::modifyList(list(...), fixed_params)
-      trial_params <- utils::modifyList(trial_params, x)
-      trial_params <- strip_shadowed_aliases(trial_params, x)
-      trial_params$fold_data <- NULL
-      trial_params$compute_importances <- FALSE
-      
+    build_trial_params <- function(x) {
+      tp <- utils::modifyList(base_extra_args, fixed_params)
+      tp <- utils::modifyList(tp, x)
+      tp <- strip_shadowed_aliases(tp, x)
+      tp <- .tuner_strip_control_args(tp)
+      tp$compute_importances <- FALSE
+      tp
+    }
+
+    eval_single_cv_fold <- function(x, fold_idx, retain_model = TRUE) {
+      trial_params <- build_trial_params(x)
       if (use_fold_data) {
-        # Global cross-validation mode across pre-computed folds
-        scores <- rep(NA_real_, mbo_folds)
-        trial_fold_res <- vector("list", mbo_folds)
-        trial_lambdas <- numeric(0)
-        trial_failed <- FALSE
-        for (i in seq_len(mbo_folds)) {
-          fd <- fold_data[[i]]
-          fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
-          if (!keep_models && is.null(fold_params$serializable)) {
-            fold_params$serializable <- FALSE
-          }
-          res <- tryCatch(
-            do.call(base_evaluator$train_func, .merge_call_args(
-              list(x_train = fd$x_train, y_train = fd$y_train,
-                   x_val = fd$x_val, y_val = fd$y_val,
-                   task = task, threads = threads, num_class = num_class,
-                   metric = metric, verbose = FALSE),
-              fold_params
-            )),
-            error = function(e) NULL
-          )
-          if (is.null(res) || is.null(res$predictions)) {
-            trial_failed <- TRUE
-            break
-          }
-          eval_preds <- res$predictions
-          eval_y_val <- fd$y_val
-          tt_st_fi <- fd$tt_state
-          if (!is.null(tt_st_fi)) {
-            if (isTRUE(fd$use_smearing) && !is.null(res$model) && !is.null(fd$y_train_raw)) {
-              tt_st_fi <- .estimate_model_train_smearing(
-                tt_st_fi, base_model_name, res$model, fd$x_train,
-                fd$y_train_raw, task = task, threads = threads
-              )
-            }
-            eval_preds <- .invert_target_transform(eval_preds, tt_st_fi, use_smearing = isTRUE(fd$use_smearing))
-            if (!is.null(fd$y_val_raw)) eval_y_val <- fd$y_val_raw
-            res$tt_state <- tt_st_fi
-          }
-          scores[i] <- compute_metric(eval_y_val, eval_preds, task, metric = metric, num_class = num_class, threads = threads)
-          res$score <- scores[i]
-          res$best_iteration <- extract_best_iteration(res)
-          lam_val <- extract_trial_lambda(res)
-          if (!is.null(lam_val)) {
-            res$best_lambda <- lam_val
-            trial_lambdas <- c(trial_lambdas, lam_val)
-          }
-          if (!keep_models) {
-            if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
-              tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
-            }
-            res$model <- NULL
-          }
-          trial_fold_res[[i]] <- res
+        fd <- fold_data[[fold_idx]]
+        fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
+        should_keep <- isTRUE(keep_models) && isTRUE(retain_model)
+        if (!should_keep && is.null(fold_params$serializable)) {
+          fold_params$serializable <- FALSE
         }
-        mean_score <- if (trial_failed) NA_real_ else mean(scores)
-        is_new_best <- !trial_failed && is.finite(mean_score) &&
-          (is.null(best_trial_cache$fold_res) || mean_score > best_trial_cache$score)
-        if (is_new_best) {
-          if (keep_models && !is.null(best_trial_cache$fold_res)) {
-            cleanup_fold_list(best_trial_cache$fold_res)
-          }
-          best_trial_cache$score <- mean_score
-          best_trial_cache$params <- x
-          best_trial_cache$fold_res <- trial_fold_res
-          best_trial_cache$best_lambda <- if (length(trial_lambdas) > 0L) stats::median(trial_lambdas) else NULL
-        } else if (keep_models) {
-          cleanup_fold_list(trial_fold_res)
-        }
-        out_score <- sanitize_trial_score(mean_score)
-        if (verbose) {
-          param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
-          message(sprintf("  [MBO Eval] %s -> Global CV Fitness: %.4f", param_str, out_score))
-        }
-        return(out_score)
-      } else if (use_split) {
-        # Train on split and compute target validation metric
         res <- tryCatch(
           do.call(base_evaluator$train_func, .merge_call_args(
-            list(x_train = x_train, y_train = y_train, x_val = x_val, y_val = y_val, task = task, 
-                 threads = threads, num_class = num_class, metric = metric, verbose = FALSE),
-            trial_params
+            list(x_train = fd$x_train, y_train = fd$y_train,
+                 x_val = fd$x_val, y_val = fd$y_val,
+                 task = task, threads = threads, num_class = num_class,
+                 metric = metric, verbose = FALSE),
+            fold_params
           )),
           error = function(e) NULL
         )
-        score <- if (!is.null(res) && !is.null(res$predictions)) {
-          compute_metric(y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
-        } else {
-          NA_real_
+        if (is.null(res) || is.null(res$predictions)) {
+          return(list(ok = FALSE, score = NA_real_, res = NULL, best_iteration = NULL, best_lambda = NULL))
         }
-        if (!is.null(res)) res$score <- score
-        if (!is.null(res) && is.finite(score) && (is.null(best_trial_cache$res) || score > best_trial_cache$score)) {
-          if (!is.null(base_evaluator$cleanup_func) && !is.null(best_trial_cache$res$model)) {
-            tryCatch(base_evaluator$cleanup_func(best_trial_cache$res$model), error = function(e) NULL)
+        eval_preds <- res$predictions
+        eval_y_val <- fd$y_val
+        tt_st_fi <- fd$tt_state
+        if (!is.null(tt_st_fi)) {
+          if (isTRUE(fd$use_smearing) && !is.null(res$model) && !is.null(fd$y_train_raw)) {
+            tt_st_fi <- .estimate_model_train_smearing(
+              tt_st_fi, base_model_name, res$model, fd$x_train,
+              fd$y_train_raw, task = task, threads = threads
+            )
           }
-          best_trial_cache$score <- score
-          best_trial_cache$params <- x
-          best_trial_cache$res <- res
-        } else {
+          eval_preds <- .invert_target_transform(eval_preds, tt_st_fi, use_smearing = isTRUE(fd$use_smearing))
+          if (!is.null(fd$y_val_raw)) eval_y_val <- fd$y_val_raw
+          res$tt_state <- tt_st_fi
+        }
+        sc <- compute_metric(eval_y_val, eval_preds, task, metric = metric, num_class = num_class, threads = threads)
+        res$score <- sc
+        iter_val <- extract_best_iteration(res)
+        res$best_iteration <- iter_val
+        lam_val <- extract_trial_lambda(res)
+        if (!is.null(lam_val)) res$best_lambda <- lam_val
+        if (!should_keep) {
           if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
             tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
           }
+          res$model <- NULL
         }
-        out_score <- sanitize_trial_score(score)
-        if (verbose) {
-          param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
-          message(sprintf("  [MBO Eval] %s -> Val Fitness: %.4f", param_str, out_score))
-        }
-        return(out_score)
+        list(ok = is.finite(sc), score = sc, res = res, best_iteration = iter_val, best_lambda = lam_val)
       } else {
-        # Cross-validation mode across pre-sliced folds
-        scores <- rep(NA_real_, mbo_folds)
-        trial_best_iters <- integer(0)
-        trial_lambdas <- numeric(0)
-        trial_failed <- FALSE
-        for (i in seq_len(mbo_folds)) {
-          fd <- cv_fold_data[[i]]
-          fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
-          if (is.null(fold_params$serializable)) {
-            fold_params$serializable <- FALSE
+        fd <- cv_fold_data[[fold_idx]]
+        fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
+        if (is.null(fold_params$serializable)) {
+          fold_params$serializable <- FALSE
+        }
+        res <- tryCatch(
+          do.call(base_evaluator$train_func, .merge_call_args(
+            list(x_train = fd$x_train, y_train = fd$y_train,
+                 x_val = fd$x_val, y_val = fd$y_val,
+                 task = task, threads = threads, num_class = num_class,
+                 metric = metric, verbose = FALSE),
+            fold_params
+          )),
+          error = function(e) NULL
+        )
+        if (is.null(res) || is.null(res$predictions)) {
+          return(list(ok = FALSE, score = NA_real_, res = NULL, best_iteration = NULL, best_lambda = NULL))
+        }
+        iter_val <- extract_best_iteration(res)
+        lam_val <- extract_trial_lambda(res)
+        if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
+          tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
+        }
+        sc <- compute_metric(fd$y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
+        list(ok = is.finite(sc), score = sc, res = NULL, best_iteration = iter_val, best_lambda = lam_val)
+      }
+    }
+
+    eval_split_fit <- function(x, active_folds = -1L, retain_model = TRUE) {
+      trial_params <- build_trial_params(x)
+      if (!is.null(active_folds) && active_folds > 0L && identical(base_evaluator$traits$fidelity_param, "active_folds")) {
+        trial_params$active_folds <- as.integer(active_folds)
+      } else if (identical(base_evaluator$traits$fidelity_param, "active_folds") && identical(as.integer(active_folds), -1L)) {
+        trial_params$active_folds <- -1L
+      }
+      if (!isTRUE(retain_model) && is.null(trial_params$serializable)) {
+        trial_params$serializable <- FALSE
+      }
+      res <- tryCatch(
+        do.call(base_evaluator$train_func, .merge_call_args(
+          list(x_train = x_train, y_train = y_train, x_val = x_val, y_val = y_val, task = task,
+               threads = threads, num_class = num_class, metric = metric, verbose = FALSE),
+          trial_params
+        )),
+        error = function(e) NULL
+      )
+      sc <- if (!is.null(res) && !is.null(res$predictions)) {
+        compute_metric(y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
+      } else {
+        NA_real_
+      }
+      if (!is.null(res)) res$score <- sc
+      if (!isTRUE(retain_model) && !is.null(res$model)) {
+        if (!is.null(base_evaluator$cleanup_func)) {
+          tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
+        }
+        res$model <- NULL
+      }
+      list(ok = !is.null(res) && is.finite(sc), score = sc, res = res)
+    }
+
+    # 4. Run optimization engine (BHBO vs legacy mlr3mbo)
+    if (identical(tune_strategy, "bhbo")) {
+      fid_param <- if (!is.null(base_evaluator$traits)) base_evaluator$traits$fidelity_param else NULL
+      bhbo_mode <- if (!use_split) {
+        if (mbo_folds >= 2L) "cv_folds" else "single_fidelity"
+      } else if (identical(fid_param, "active_folds")) {
+        "param_fidelity"
+      } else {
+        "single_fidelity"
+      }
+      k_max_bhbo <- if (identical(bhbo_mode, "cv_folds")) {
+        as.integer(mbo_folds)
+      } else if (identical(bhbo_mode, "param_fidelity")) {
+        if (!is.null(extra_args$k_folds) && is.numeric(extra_args$k_folds) && extra_args$k_folds > 0L) as.integer(extra_args$k_folds) else 5L
+      } else {
+        1L
+      }
+      n_rows_bhbo <- if (use_fold_data) {
+        nrow(fold_data[[1L]]$x_train) + nrow(fold_data[[1L]]$x_val)
+      } else {
+        nrow(x_train)
+      }
+      y_all_bhbo <- if (use_fold_data) {
+        c(fold_data[[1L]]$y_train, fold_data[[1L]]$y_val)
+      } else {
+        y_train
+      }
+
+      bhbo_res <- .bhbo_optimize(
+        eval_fold_fn = function(dom, k) eval_single_cv_fold(dom, k, retain_model = keep_models),
+        eval_split_fn = function(dom, active_folds = -1L, retain_model = TRUE) {
+          eval_split_fit(dom, active_folds = active_folds, retain_model = retain_model)
+        },
+        cleanup_trial_fn = cleanup_trial_fn,
+        search_ps = search_ps,
+        tunable_defs = tunable_defs,
+        fixed_params = fixed_params,
+        mode = bhbo_mode,
+        k_max = k_max_bhbo,
+        n_rows_total = n_rows_bhbo,
+        y_all = y_all_bhbo,
+        task = task,
+        mbo_init_design = mbo_init_design,
+        mbo_iters = mbo_iters,
+        bhbo_min_folds = bhbo_min_folds,
+        bhbo_budget_folds = bhbo_budget_folds,
+        bhbo_explore_frac = bhbo_explore_frac,
+        bhbo_time_limit = bhbo_time_limit,
+        bhbo_keep_top_k = bhbo_keep_top_k,
+        mbo_design = mbo_design,
+        best_params = best_params,
+        seed = extra_args$seed,
+        verbose = verbose,
+        base_model_name = base_model_name
+      )
+
+      best_trial_cache$tune_history <- bhbo_res$tune_history
+      best_trial_cache$top_k_configs <- bhbo_res$top_k_configs
+      if (!is.null(bhbo_res$inc_trial)) {
+        inc_t <- bhbo_res$inc_trial
+        best_hyperparams <- inc_t$domain_params
+        best_trial_cache$score <- inc_t$raw_score
+        best_trial_cache$params <- best_hyperparams
+        if (use_fold_data && isTRUE(inc_t$full_eval) && !is.null(inc_t$fold_res)) {
+          best_trial_cache$fold_res <- inc_t$fold_res
+          best_trial_cache$best_lambda <- if (length(inc_t$lambdas) > 0L) stats::median(inc_t$lambdas) else NULL
+        } else if (use_split && isTRUE(inc_t$full_eval) && !is.null(inc_t$res)) {
+          best_trial_cache$res <- inc_t$res
+          best_trial_cache$best_lambda <- extract_trial_lambda(inc_t$res)
+        } else {
+          best_trial_cache$best_iteration <- if (length(inc_t$best_iters) > 0L) as.integer(round(mean(inc_t$best_iters))) else NULL
+          best_trial_cache$best_lambda <- if (length(inc_t$lambdas) > 0L) stats::median(inc_t$lambdas) else NULL
+        }
+      } else {
+        best_hyperparams <- .tuner_search_row_to_domain(
+          .make_sobol_stream(search_ps, tunable_defs, design_method = mbo_design, seed = extra_args$seed)$next_batch(1L),
+          search_ps, tunable_defs, fixed_params
+        )
+      }
+
+      if (verbose) {
+        message(sprintf("[BHBO] Optimization Complete for %s (%d/%d fold-units). Best parameters: %s",
+                        base_model_name, bhbo_res$used_units, bhbo_res$budget_units,
+                        paste0(names(best_hyperparams), "=", unlist(best_hyperparams), collapse = ", ")))
+      }
+    } else {
+      # Legacy mlr3mbo optimization objective
+      fn <- function(x) {
+        if (use_fold_data) {
+          scores <- rep(NA_real_, mbo_folds)
+          trial_fold_res <- vector("list", mbo_folds)
+          trial_lambdas <- numeric(0)
+          trial_failed <- FALSE
+          for (i in seq_len(mbo_folds)) {
+            ev <- eval_single_cv_fold(x, i, retain_model = keep_models)
+            if (!isTRUE(ev$ok)) {
+              trial_failed <- TRUE
+              break
+            }
+            scores[i] <- ev$score
+            if (!is.null(ev$best_lambda)) trial_lambdas <- c(trial_lambdas, ev$best_lambda)
+            trial_fold_res[[i]] <- ev$res
           }
-          
-          res <- tryCatch(
-            do.call(base_evaluator$train_func, .merge_call_args(
-              list(x_train = fd$x_train, 
-                   y_train = fd$y_train, 
-                   x_val = fd$x_val, 
-                   y_val = fd$y_val,
-                   task = task, threads = threads, num_class = num_class, 
-                   metric = metric, verbose = FALSE),
-              fold_params
-            )),
-            error = function(e) NULL
-          )
-          if (is.null(res) || is.null(res$predictions)) {
-            trial_failed <- TRUE
-            break
+          mean_score <- if (trial_failed) NA_real_ else mean(scores)
+          is_new_best <- !trial_failed && is.finite(mean_score) &&
+            (is.null(best_trial_cache$fold_res) || mean_score > best_trial_cache$score)
+          if (is_new_best) {
+            if (keep_models && !is.null(best_trial_cache$fold_res)) {
+              cleanup_fold_list(best_trial_cache$fold_res)
+            }
+            best_trial_cache$score <- mean_score
+            best_trial_cache$params <- x
+            best_trial_cache$fold_res <- trial_fold_res
+            best_trial_cache$best_lambda <- if (length(trial_lambdas) > 0L) stats::median(trial_lambdas) else NULL
+          } else if (keep_models) {
+            cleanup_fold_list(trial_fold_res)
           }
-          iter_val <- extract_best_iteration(res)
-          if (!is.null(iter_val)) {
-            trial_best_iters <- c(trial_best_iters, iter_val)
+          out_score <- sanitize_trial_score(mean_score)
+          if (verbose) {
+            param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
+            message(sprintf("  [MBO Eval] %s -> Global CV Fitness: %.4f", param_str, out_score))
           }
-          lam_val <- extract_trial_lambda(res)
-          if (!is.null(lam_val)) {
-            trial_lambdas <- c(trial_lambdas, lam_val)
-          }
-          if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
+          return(out_score)
+        } else if (use_split) {
+          ev <- eval_split_fit(x, active_folds = -1L, retain_model = TRUE)
+          res <- ev$res
+          score <- ev$score
+          if (!is.null(res) && is.finite(score) && (is.null(best_trial_cache$res) || score > best_trial_cache$score)) {
+            if (!is.null(base_evaluator$cleanup_func) && !is.null(best_trial_cache$res$model)) {
+              tryCatch(base_evaluator$cleanup_func(best_trial_cache$res$model), error = function(e) NULL)
+            }
+            best_trial_cache$score <- score
+            best_trial_cache$params <- x
+            best_trial_cache$res <- res
+          } else if (!is.null(res$model) && !is.null(base_evaluator$cleanup_func)) {
             tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
           }
-          scores[i] <- compute_metric(fd$y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
-        }
-        
-        mean_score <- if (trial_failed) NA_real_ else mean(scores)
-        if (!trial_failed && is.finite(mean_score) && mean_score > best_trial_cache$score) {
-          best_trial_cache$score <- mean_score
-          best_trial_cache$params <- x
-          best_trial_cache$best_iteration <- if (length(trial_best_iters) > 0) as.integer(round(mean(trial_best_iters))) else NULL
-          best_trial_cache$best_lambda <- if (length(trial_lambdas) > 0L) stats::median(trial_lambdas) else NULL
-        }
-        out_score <- sanitize_trial_score(mean_score)
-        if (verbose) {
-          param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
-          message(sprintf("  [MBO Eval] %s -> CV Fitness: %.4f", param_str, out_score))
-        }
-        return(out_score)
-      }
-    }
-    
-    # 4. Run bbotk/mlr3mbo optimization
-    obj_fun_bbotk <- function(xs) {
-      params_list <- lapply(xs, function(val) {
-        if (is.factor(val)) as.character(val) else val
-      })
-      score <- fn(params_list)
-      list(y = score)
-    }
-    
-    codomain <- paradox::ps(y = paradox::p_dbl(tags = "maximize"))
-    
-    objective <- bbotk::ObjectiveRFun$new(
-      fun = obj_fun_bbotk,
-      domain = domain_ps,
-      codomain = codomain
-    )
-    
-    if (!mbo_infill_opt %in% c("focussearch", "ea")) {
-      stop("mbo_infill_opt must be either 'focussearch' or 'ea'.")
-    }
-    
-    if (mbo_infill_opt == "ea") {
-      warning("mbo_infill_opt = 'ea' is deprecated and ignored. mlr3mbo handles infill optimisation internally.", call. = FALSE)
-    }
-    
-    # Ensure initial design size is at least D + 2 for Kriging surrogate stability
-    D <- length(domain_ps$ids())
-    mbo_init_design <- max(mbo_init_design, D + 2)
-
-    instance <- bbotk::OptimInstanceBatchSingleCrit$new(
-      objective = objective,
-      search_space = search_ps,
-      terminator = bbotk::trm("evals", n_evals = mbo_init_design + mbo_iters)
-    )
-    
-    # Generate initial design in search space
-    design <- paradox::generate_design_lhs(search_ps, n = mbo_init_design)$data
-    
-    # Seed with previous best_params if provided
-    if (!is.null(best_params)) {
-      req_params <- names(tunable_defs)
-      if (all(req_params %in% names(best_params))) {
-        seed_list <- best_params[req_params]
-        seed_valid <- TRUE
-        for (pname in req_params) {
-          def <- tunable_defs[[pname]]
-          if (is.null(def)) next
-          if (def$type %in% c("numeric", "integer")) {
-            val <- suppressWarnings(as.numeric(seed_list[[pname]]))
-            if (!is.finite(val)) {
-              seed_valid <- FALSE
-              break
-            }
-            val <- min(as.numeric(def$upper), max(as.numeric(def$lower), val))
-            if (def$type == "numeric" && (isTRUE(def$log) || isTRUE(def$logscale))) {
-              val <- log(max(1e-12, val))
-              val <- min(log(def$upper), max(log(def$lower), val))
-            } else if (def$type == "integer") {
-              val <- as.integer(round(val))
-            }
-            seed_list[[pname]] <- val
-          } else if (def$type == "discrete") {
-            val_ch <- as.character(seed_list[[pname]])
-            lvls_ch <- as.character(def$values)
-            if (length(val_ch) != 1L || !(val_ch %in% lvls_ch)) {
-              seed_valid <- FALSE
-              break
-            }
-            seed_list[[pname]] <- val_ch
-          }
-        }
-        if (seed_valid) {
-          best_df <- data.table::as.data.table(seed_list)
-          for (col in names(best_df)) {
-            if (is.factor(design[[col]])) {
-              best_df[[col]] <- factor(as.character(best_df[[col]]), levels = levels(design[[col]]))
-            } else if (is.integer(design[[col]])) {
-              best_df[[col]] <- as.integer(best_df[[col]])
-            } else if (is.numeric(design[[col]])) {
-              best_df[[col]] <- as.numeric(best_df[[col]])
-            }
-          }
-          if (nrow(design) > 1L) {
-            design <- rbind(best_df, design[seq_len(nrow(design) - 1L), , drop = FALSE])
-          } else {
-            design <- best_df
-          }
+          out_score <- sanitize_trial_score(score)
           if (verbose) {
-            message("[MBO] Seeding initial design with best parameters from previous tuning.")
+            param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
+            message(sprintf("  [MBO Eval] %s -> Val Fitness: %.4f", param_str, out_score))
           }
-        }
-      }
-    }
-    
-    # Evaluate initial design points first
-    instance$eval_batch(design)
-    
-    # Run optimization
-    optimizer <- bbotk::opt("mbo")
-    surrogate <- mlr3mbo::default_surrogate(instance)
-    if (inherits(surrogate, "SurrogateLearner")) {
-      # Disable mlr3 encapsulation on the surrogate learner: the default
-      # "evaluate" method catches a logger serialization error on the trained
-      # model object and misreports it as a training failure, triggering the
-      # ranger fallback even when training succeeded.
-      surrogate$learner$encapsulate(method = "none")
-      if (surrogate$learner$id == "regr.km") {
-        surrogate$learner$param_set$values$nugget.stability <- 1e-5
-      }
-    }
-    optimizer$surrogate <- surrogate
-    optimizer$optimize(instance)
-    
-    # Extract best hyperparams in real domain coordinates (including fixed_params so unwrapping preserves them)
-    best_hyperparams <- if (!is.null(instance$result$x_domain) && length(instance$result$x_domain) > 0L) {
-      as.list(instance$result$x_domain[[1]])
-    } else {
-      as.list(instance$result[, domain_ps$ids(), with = FALSE])
-    }
-    best_hyperparams <- lapply(names(best_hyperparams), function(pname) {
-      val <- best_hyperparams[[pname]]
-      if (is.factor(val)) val <- as.character(val)
-      def <- tunable_defs[[pname]]
-      if (!is.null(def) && identical(def$type, "discrete") && is.numeric(def$values)) {
-        if (is.integer(def$values) || all(def$values == as.integer(def$values))) {
-          val <- as.integer(val)
+          return(out_score)
         } else {
-          val <- as.numeric(val)
+          scores <- rep(NA_real_, mbo_folds)
+          trial_best_iters <- integer(0)
+          trial_lambdas <- numeric(0)
+          trial_failed <- FALSE
+          for (i in seq_len(mbo_folds)) {
+            ev <- eval_single_cv_fold(x, i, retain_model = FALSE)
+            if (!isTRUE(ev$ok)) {
+              trial_failed <- TRUE
+              break
+            }
+            scores[i] <- ev$score
+            if (!is.null(ev$best_iteration)) trial_best_iters <- c(trial_best_iters, ev$best_iteration)
+            if (!is.null(ev$best_lambda)) trial_lambdas <- c(trial_lambdas, ev$best_lambda)
+          }
+          mean_score <- if (trial_failed) NA_real_ else mean(scores)
+          if (!trial_failed && is.finite(mean_score) && mean_score > best_trial_cache$score) {
+            best_trial_cache$score <- mean_score
+            best_trial_cache$params <- x
+            best_trial_cache$best_iteration <- if (length(trial_best_iters) > 0) as.integer(round(mean(trial_best_iters))) else NULL
+            best_trial_cache$best_lambda <- if (length(trial_lambdas) > 0L) stats::median(trial_lambdas) else NULL
+          }
+          out_score <- sanitize_trial_score(mean_score)
+          if (verbose) {
+            param_str <- paste0(names(x), "=", unlist(x), collapse = ", ")
+            message(sprintf("  [MBO Eval] %s -> CV Fitness: %.4f", param_str, out_score))
+          }
+          return(out_score)
         }
       }
-      val
-    })
-    names(best_hyperparams) <- domain_ps$ids()
-    if (length(fixed_params) > 0) {
-      best_hyperparams <- utils::modifyList(fixed_params, best_hyperparams)
+
+      obj_fun_bbotk <- function(xs) {
+        params_list <- lapply(xs, function(val) {
+          if (is.factor(val)) as.character(val) else val
+        })
+        score <- fn(params_list)
+        list(y = score)
+      }
+
+      codomain <- paradox::ps(y = paradox::p_dbl(tags = "maximize"))
+      objective <- bbotk::ObjectiveRFun$new(
+        fun = obj_fun_bbotk,
+        domain = domain_ps,
+        codomain = codomain
+      )
+
+      D <- length(domain_ps$ids())
+      mbo_init_design <- max(mbo_init_design, D + 2)
+
+      instance <- bbotk::OptimInstanceBatchSingleCrit$new(
+        objective = objective,
+        search_space = search_ps,
+        terminator = bbotk::trm("evals", n_evals = mbo_init_design + mbo_iters)
+      )
+
+      sobol_stream <- .make_sobol_stream(search_ps, tunable_defs, design_method = mbo_design, seed = extra_args$seed)
+      design <- sobol_stream$next_batch(mbo_init_design)
+      seed_row <- .tuner_seed_best_params_row(best_params, tunable_defs, search_ps, design_template = design)
+      if (!is.null(seed_row)) {
+        if (nrow(design) > 1L) {
+          design <- rbind(seed_row, design[seq_len(nrow(design) - 1L), , drop = FALSE])
+        } else {
+          design <- seed_row
+        }
+        if (verbose) {
+          message("[MBO] Seeding initial design with best parameters from previous tuning.")
+        }
+      }
+
+      instance$eval_batch(design)
+
+      optimizer <- bbotk::opt("mbo")
+      surrogate <- mlr3mbo::default_surrogate(instance)
+      if (inherits(surrogate, "SurrogateLearner")) {
+        surrogate$learner$encapsulate(method = "none")
+        if (surrogate$learner$id == "regr.km") {
+          surrogate$learner$param_set$values$nugget.stability <- 1e-5
+        }
+      }
+      optimizer$surrogate <- surrogate
+      optimizer$optimize(instance)
+
+      raw_best <- if (!is.null(instance$result$x_domain) && length(instance$result$x_domain) > 0L) {
+        as.list(instance$result$x_domain[[1]])
+      } else {
+        as.list(instance$result[, domain_ps$ids(), with = FALSE])
+      }
+      best_hyperparams <- .tuner_coerce_domain_params(raw_best, tunable_defs, fixed_params)
+
+      if (verbose) {
+        message(sprintf("[MBO] Optimization Complete for %s. Best parameters: %s",
+                        base_model_name, paste0(names(best_hyperparams), "=", unlist(best_hyperparams), collapse = ", ")))
+      }
     }
-    
-    if (verbose) {
-      message(sprintf("[MBO] Optimization Complete for %s. Best parameters: %s",
-                      base_model_name, paste0(names(best_hyperparams), "=", unlist(best_hyperparams), collapse = ", ")))
-    }
-    
+
     # 5. Return cached winning trial outputs (or train on full data when no split/fold_data was used)
     if (use_fold_data) {
       if (!is.null(best_trial_cache$fold_res)) {
         all_null_imp <- all(vapply(best_trial_cache$fold_res, function(fr) is.null(fr$importances), logical(1L)))
         if (want_importances && all_null_imp && length(fold_data) >= 1L) {
           fd1 <- fold_data[[1L]]
-          imp_params <- utils::modifyList(list(...), fixed_params)
-          imp_params <- utils::modifyList(imp_params, best_hyperparams)
-          imp_params <- strip_shadowed_aliases(imp_params, best_hyperparams)
-          imp_params$fold_data <- NULL
+          imp_params <- build_trial_params(best_hyperparams)
           imp_params$compute_importances <- TRUE
           if (is.null(imp_params$serializable)) {
             imp_params$serializable <- FALSE
@@ -642,15 +1645,16 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         if (!is.null(best_trial_cache$best_lambda)) {
           out$best_lambda <- best_trial_cache$best_lambda
         }
+        if (!is.null(best_trial_cache$tune_history)) {
+          out$tune_history <- best_trial_cache$tune_history
+        }
+        if (!is.null(best_trial_cache$top_k_configs)) {
+          out$top_k_configs <- best_trial_cache$top_k_configs
+        }
         return(out)
       }
-      final_params <- utils::modifyList(list(...), fixed_params)
-      final_params <- utils::modifyList(final_params, best_hyperparams)
-      final_params <- strip_shadowed_aliases(final_params, best_hyperparams)
-      final_params$fold_data <- NULL
-      if (is.null(final_params$compute_importances)) {
-        final_params$compute_importances <- FALSE
-      }
+      final_params <- build_trial_params(best_hyperparams)
+      final_params$compute_importances <- if (want_importances) TRUE else FALSE
 
       fold_res <- vector("list", mbo_folds)
       for (i in seq_len(mbo_folds)) {
@@ -664,10 +1668,12 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           fold_final_params
         ))
       }
-      return(list(
+      out <- list(
         best_params = best_hyperparams,
         fold_res = fold_res
-      ))
+      )
+      if (!is.null(best_trial_cache$tune_history)) out$tune_history <- best_trial_cache$tune_history
+      return(out)
     }
 
     if (use_split && !is.null(best_trial_cache$res)) {
@@ -676,13 +1682,19 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       if (is.null(final_res$best_lambda) && !is.null(final_res$model$best_lambda)) {
         final_res$best_lambda <- final_res$model$best_lambda
       }
+      if (!is.null(best_trial_cache$tune_history)) {
+        final_res$tune_history <- best_trial_cache$tune_history
+      }
+      if (!is.null(best_trial_cache$top_k_configs)) {
+        final_res$top_k_configs <- best_trial_cache$top_k_configs
+      }
       return(final_res)
     }
 
-    final_params <- utils::modifyList(list(...), fixed_params)
+    final_params <- utils::modifyList(base_extra_args, fixed_params)
     final_params <- utils::modifyList(final_params, best_hyperparams)
     final_params <- strip_shadowed_aliases(final_params, best_hyperparams)
-    final_params$fold_data <- NULL
+    final_params <- .tuner_strip_control_args(final_params)
     if (!is.null(best_trial_cache$best_lambda) && is.null(final_params$lambda)) {
       final_params$lambda <- best_trial_cache$best_lambda
     }
@@ -697,7 +1709,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       final_params <- apply_iteration_target(final_params, target_iters, base_model_name)
     }
     final_res <- do.call(base_evaluator$train_func, .merge_call_args(
-      list(x_train = x_train, y_train = y_train, x_val = x_val, y_val = y_val, task = task, 
+      list(x_train = x_train, y_train = y_train, x_val = x_val, y_val = y_val, task = task,
            threads = threads, num_class = num_class, metric = metric, verbose = verbose),
       final_params
     ))
@@ -712,6 +1724,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       }
     }
     final_res$best_params <- best_hyperparams
+    if (!is.null(best_trial_cache$tune_history)) {
+      final_res$tune_history <- best_trial_cache$tune_history
+    }
     return(final_res)
   }
   

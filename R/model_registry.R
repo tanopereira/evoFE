@@ -427,7 +427,9 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
 
 .evaluator_control_params <- c(
   "verbose", "metric", "best_params", "y_val", "mbo_iters", "mbo_init_design",
-  "mbo_folds", "mbo_infill_opt", "early_stopping_rounds", "early_stopping_round",
+  "mbo_folds", "mbo_infill_opt", "tune_strategy", "mbo_design",
+  "bhbo_min_folds", "bhbo_budget_folds", "bhbo_explore_frac", "bhbo_time_limit",
+  "bhbo_keep_top_k", "active_folds", "early_stopping_rounds", "early_stopping_round",
   "early_stop_round", "early_stopping", "od_wait", "od_type", "od_pval", "fold_data",
   "bag_folds", "supervised_stage4", "evaluator_extra_args",
   "realmlp_device", "n_cycles", "realmlp_n_cycles", "realmlp_lr",

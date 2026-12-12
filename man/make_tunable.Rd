@@ -34,22 +34,34 @@ Each parameter definition must be a list containing:
 Invisibly returns \code{NULL}. Registers the tuned evaluator in the global \code{evo_evaluators} environment.
 }
 \description{
-Wraps an existing registered model evaluator in a Bayesian Optimization tuning loop
-using the \pkg{mlr3mbo} framework. It automatically generates a parameter space, constructs
-a cross-validation or split-validation objective function, searches for the optimal
-hyperparameters, and registers the tuned evaluator.
+Wraps an existing registered model evaluator in a hyperparameter optimization
+loop using either Owen-scrambled Sobol Bayesian Hyperband Optimization
+(\code{tune_strategy = "bhbo"}, default) or \pkg{mlr3mbo} (\code{"mbo"}).
+It automatically generates a parameter space, constructs a cross-validation or
+split-validation objective function, searches for the optimal hyperparameters,
+and registers the tuned evaluator.
 }
 \details{
-The tuning loop uses a Latin Hypercube Design (LHS) for the initial parameters layout. It uses
-the \pkg{mlr3mbo} package to run Bayesian Optimization to optimize hyperparameters.
+By default (\code{tune_strategy = "bhbo"}), tuning uses an Owen-scrambled Sobol
+initial screen followed by a weighted random-forest surrogate optimizing
+Expected Improvement over hybrid Sobol QMC + local trust-region candidates
+with lossless paired outer-fold racing. Setting \code{tune_strategy = "mbo"}
+uses \pkg{mlr3mbo} batch optimization with Sobol or LHS initialization.
 
 Evaluators registered via \code{make_tunable} accept several control parameters passed via \code{...}:
 \describe{
-  \item{\code{mbo_iters}}{Integer: Number of Bayesian Optimization iterations (default 5).}
+  \item{\code{mbo_iters}}{Integer: Number of optimization iterations beyond the initial design (default 5). Under \code{tune_strategy = "bhbo"}, defines the total fold budget \code{(mbo_init_design + mbo_iters) * folds}.}
   \item{\code{mbo_init_design}}{Integer: Number of initial layout designs generated (default 8).}
   \item{\code{mbo_folds}}{Integer: Number of internal CV folds used for evaluation when no validation split is provided (default 3).}
-  \item{\code{mbo_infill_opt}}{Character: Strategy for infill optimization to find the next candidate parameter set. Supported values are \code{"focussearch"} (default) and \code{"ea"} (deprecated).}
-  \item{\code{best_params}}{List: Optional list of initial parameters to seed the MBO search.}
+  \item{\code{mbo_infill_opt}}{Character: Strategy for infill optimization in legacy \code{"mbo"} mode. Supported values are \code{"focussearch"} (default) and \code{"ea"} (deprecated).}
+  \item{\code{tune_strategy}}{Character: Tuning engine, either \code{"bhbo"} (default; Owen-scrambled Sobol screening + continuous weighted random-forest BO with lossless paired fold-racing) or \code{"mbo"} (legacy \pkg{mlr3mbo} batch optimization).}
+  \item{\code{mbo_design}}{Character: Initial space-filling design family, either \code{"sobol"} (default; Owen-scrambled Sobol sequence via \pkg{spacefillr} when available) or \code{"lhs"} (maximin Latin Hypercube).}
+  \item{\code{bhbo_min_folds}}{Optional integer: Override for minimum starting fidelity folds in \code{"bhbo"}. When \code{NULL} (default), adapts automatically to sample size and minority class counts.}
+  \item{\code{bhbo_budget_folds}}{Optional integer: Explicit fold-unit budget for \code{"bhbo"}. Defaults to \code{(mbo_init_design + mbo_iters) * K}.}
+  \item{\code{bhbo_explore_frac}}{Numeric in \code{[0, 1)}: Probability of proposing a gap-filling Sobol continuation point instead of Expected Improvement (default 0.15).}
+  \item{\code{bhbo_time_limit}}{Optional numeric: Wall-clock limit in seconds for \code{"bhbo"} once at least one full-fidelity incumbent is certified.}
+  \item{\code{bhbo_keep_top_k}}{Integer: Number of top full-fidelity configurations retained in \code{top_k_configs} (default 1).}
+  \item{\code{best_params}}{List: Optional list of initial parameters to seed the search.}
 }
 }
 \examples{

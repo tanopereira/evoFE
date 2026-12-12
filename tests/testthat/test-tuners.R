@@ -711,6 +711,272 @@ test_that("evolve_features upgrades _mbo discovery evaluator to _tabarena when t
   expect_true(!is.null(rec$best_individual$best_params))
 })
 
+test_that("Owen-scrambled Sobol stream preserves prefix property, D=1 handling, and mixed-type coercion", {
+  skip_if_not_installed("paradox")
+  skip_if_not_installed("spacefillr")
+
+  defs <- list(
+    lr = list(type = "numeric", lower = 0.001, upper = 0.1, log = TRUE),
+    depth = list(type = "integer", lower = 2L, upper = 10L),
+    use_gate = list(type = "discrete", values = c(TRUE, FALSE)),
+    k_bins = list(type = "discrete", values = c(8L, 16L, 32L)),
+    act = list(type = "discrete", values = c("relu", "silu"))
+  )
+  fixed <- list(tag = "fixed_ok")
+  search_ps <- paradox::ps(
+    lr = paradox::p_dbl(lower = 0.001, upper = 0.1, logscale = TRUE),
+    depth = paradox::p_int(lower = 2L, upper = 10L),
+    use_gate = paradox::p_fct(levels = c("TRUE", "FALSE")),
+    k_bins = paradox::p_fct(levels = c("8", "16", "32")),
+    act = paradox::p_fct(levels = c("relu", "silu"))
+  )
+
+  s1 <- evoFE:::.make_sobol_stream(search_ps, defs, design_method = "sobol", seed = 123L, initial_cap = 4L)
+  b1 <- s1$next_batch(4L)
+  b2 <- s1$next_batch(4L)
+  s2 <- evoFE:::.make_sobol_stream(search_ps, defs, design_method = "sobol", seed = 123L, initial_cap = 16L)
+  b_full <- s2$next_batch(8L)
+  expect_equal(rbind(b1, b2), b_full)
+
+  dom <- evoFE:::.tuner_search_row_to_domain(b1[1L, , drop = FALSE], search_ps, defs, fixed)
+  expect_true(is.numeric(dom$lr) && dom$lr >= 0.001 && dom$lr <= 0.1)
+  expect_true(is.integer(dom$depth) && dom$depth >= 2L && dom$depth <= 10L)
+  expect_true(is.logical(dom$use_gate))
+  expect_true(is.integer(dom$k_bins) && dom$k_bins %in% c(8L, 16L, 32L))
+  expect_true(is.character(dom$act) && dom$act %in% c("relu", "silu"))
+  expect_identical(dom$tag, "fixed_ok")
+
+  # D=1 stream + LHS fallback
+  ps1 <- paradox::ps(x = paradox::p_dbl(lower = 0.0, upper = 1.0))
+  defs1 <- list(x = list(type = "numeric", lower = 0.0, upper = 1.0))
+  s_d1 <- evoFE:::.make_sobol_stream(ps1, defs1, design_method = "sobol", seed = 7L, initial_cap = 2L)
+  expect_equal(nrow(s_d1$next_batch(1L)), 1L)
+  expect_equal(nrow(s_d1$global_candidates(16L)), 16L)
+
+  s_lhs <- evoFE:::.make_sobol_stream(search_ps, defs, design_method = "lhs", seed = 7L)
+  expect_equal(nrow(s_lhs$next_batch(4L)), 4L)
+  expect_equal(nrow(s_lhs$next_batch(2L)), 2L)
+})
+
+test_that("BHBO performs lossless outer-fold continuation, early pruning, and model cleanup", {
+  skip_if_not_installed("paradox")
+  skip_if_not_installed("ranger")
+  skip_if_not_installed("spacefillr")
+
+  tracker <- new.env(parent = emptyenv())
+  tracker$calls <- list()
+  tracker$live_ids <- integer(0)
+  tracker$next_id <- 0L
+  tracker$cleaned <- 0L
+
+  register_evaluator(
+    "mock_bhbo_base",
+    train_func = function(x_train, y_train, x_val = NULL, y_val = NULL,
+                          task = "regression", param_a = 1.0, param_b = 1L, ...) {
+      fold_id <- if (!is.null(y_val)) as.integer(round((y_val[1L] - 10.0) / 0.08 + 3.0)) else 0L
+      cfg_key <- sprintf("%.6f|%d", as.numeric(param_a), as.integer(param_b))
+      tracker$calls[[length(tracker$calls) + 1L]] <- list(cfg = cfg_key, fold = fold_id)
+      tracker$next_id <- tracker$next_id + 1L
+      mid <- tracker$next_id
+      tracker$live_ids <- c(tracker$live_ids, mid)
+      fold_shift <- (fold_id - 3.0) * 0.08
+      val_err <- 1.5 * abs(param_a - 4.5) + 0.5 * abs(param_b - 6.0)
+      pred_val <- (10.0 + fold_shift) - val_err
+      list(
+        model = list(mid = mid, pred_val = pred_val),
+        predictions = rep(pred_val, nrow(x_val)),
+        best_iteration = as.integer(10L + param_b)
+      )
+    },
+    predict_func = function(model, x_new, task = "regression", ...) rep(model$pred_val, nrow(x_new)),
+    cleanup_func = function(model) {
+      if (!is.null(model$mid) && model$mid %in% tracker$live_ids) {
+        tracker$live_ids <- setdiff(tracker$live_ids, model$mid)
+        tracker$cleaned <- tracker$cleaned + 1L
+      }
+      invisible(NULL)
+    }
+  )
+  on.exit(rm("mock_bhbo_base", envir = evo_evaluators), add = TRUE)
+
+  make_tunable(
+    "mock_bhbo_base",
+    list(
+      param_a = list(type = "numeric", lower = 0.0, upper = 10.0),
+      param_b = list(type = "integer", lower = 1L, upper = 10L)
+    ),
+    tuner_name = "mock_bhbo_tuned"
+  )
+  on.exit(rm("mock_bhbo_tuned", envir = evo_evaluators), add = TRUE)
+
+  set.seed(42)
+  K <- 5L
+  x_tr <- matrix(rnorm(40), ncol = 2, dimnames = list(NULL, c("x1", "x2")))
+  y_tr <- rep(10.0, 20)
+  x_va <- matrix(rnorm(10), ncol = 2, dimnames = list(NULL, c("x1", "x2")))
+  fold_data <- lapply(seq_len(K), function(k) {
+    list(x_train = x_tr, y_train = y_tr, x_val = x_va, y_val = rep(10.0 + (k - 3.0) * 0.08, 5L))
+  })
+
+  set.seed(123)
+  fit <- train_model(
+    task = "regression",
+    evaluator = "mock_bhbo_tuned",
+    fold_data = fold_data,
+    bhbo_min_folds = 1L,
+    bhbo_budget_folds = 45L,
+    compute_importances = FALSE,
+    retain_fold_models = TRUE,
+    seed = 99L,
+    verbose = FALSE
+  )
+
+  # 1. Zero duplicate (config, fold) evaluations => purely lossless continuation!
+  pair_keys <- vapply(tracker$calls, function(c) paste(c$cfg, c$fold, sep = "@"), character(1L))
+  expect_false(anyDuplicated(pair_keys) > 0L)
+
+  # 2. Pruning allowed more unique configs than 45/5 = 9 full CVs
+  n_unique_cfgs <- length(unique(vapply(tracker$calls, function(c) c$cfg, character(1L))))
+  expect_gt(n_unique_cfgs, 9L)
+  expect_true(nrow(fit$tune_history) == n_unique_cfgs)
+  expect_true(any(fit$tune_history$pruned))
+  expect_true("sobol" %in% fit$tune_history$source)
+  expect_true("bo" %in% fit$tune_history$source)
+
+  # 3. Winning fold_res has K=5 entries, cleanup ran on pruned/non-winning models, leaving only K=5 live
+  expect_length(fit$fold_res, K)
+  expect_true(is.finite(fit$score))
+  expect_equal(length(tracker$live_ids), K)
+  expect_equal(tracker$cleaned, length(tracker$calls) - K)
+
+  # 4. bhbo_keep_top_k = 2 retains models ONLY for top 2 full configs (10 models)
+  tracker$calls <- list()
+  tracker$live_ids <- integer(0)
+  tracker$cleaned <- 0L
+  set.seed(123)
+  fit_top2 <- train_model(
+    task = "regression",
+    evaluator = "mock_bhbo_tuned",
+    fold_data = fold_data,
+    bhbo_min_folds = 1L,
+    bhbo_budget_folds = 45L,
+    bhbo_keep_top_k = 2L,
+    compute_importances = FALSE,
+    retain_fold_models = TRUE,
+    seed = 99L,
+    verbose = FALSE
+  )
+  expect_true(length(fit_top2$top_k_configs) == 2L)
+  expect_gte(fit_top2$top_k_configs[[1L]]$score, fit_top2$top_k_configs[[2L]]$score)
+  expect_equal(length(tracker$live_ids), 2L * K)
+})
+
+test_that("BHBO respects N-adaptive r_min, active_folds single-split mode, time_limit, and legacy MBO", {
+  skip_if_not_installed("paradox")
+  skip_if_not_installed("mlr3mbo")
+  skip_if_not_installed("bbotk")
+
+  # 1. N-adaptive r_min rules
+  expect_equal(evoFE:::.bhbo_resolve_r_min(5L, 200L, NULL, "regression", NULL), 5L)
+  expect_equal(evoFE:::.bhbo_resolve_r_min(5L, 800L, NULL, "regression", NULL), 2L)
+  expect_equal(evoFE:::.bhbo_resolve_r_min(5L, 2000L, NULL, "regression", NULL), 1L)
+  # Imbalanced binary N=1000 with only 30 positives -> 6/fold < 15 -> safe full 5 folds
+  y_imb <- c(rep(1L, 30L), rep(0L, 970L))
+  expect_equal(evoFE:::.bhbo_resolve_r_min(5L, 1000L, y_imb, "classification", NULL), 5L)
+
+  # 2. Native active_folds fidelity in single-split mode + cleanup of partial models
+  af_log <- new.env(parent = emptyenv())
+  af_log$records <- list()
+  af_log$cleaned_partial <- 0L
+
+  register_evaluator(
+    "mock_af_base",
+    train_func = function(x_train, y_train, x_val = NULL, y_val = NULL,
+                          task = "regression", alpha = 0.5, active_folds = -1L, ...) {
+      af_log$records[[length(af_log$records) + 1L]] <- list(alpha = alpha, af = as.integer(active_folds))
+      err <- abs(alpha - 0.72)
+      base_y <- if (!is.null(y_val)) mean(y_val) else mean(y_train)
+      preds <- if (!is.null(x_val)) rep(base_y - err, nrow(x_val)) else NULL
+      list(
+        model = list(alpha = alpha, af = as.integer(active_folds), mean_y = base_y - err),
+        predictions = preds,
+        importances = stats::setNames(rep(1.0, ncol(x_train)), colnames(x_train)),
+        best_lambda = 0.05
+      )
+    },
+    predict_func = function(model, x_new, task = "regression", ...) rep(model$mean_y, nrow(x_new)),
+    cleanup_func = function(model) {
+      if (!is.null(model$af) && model$af > 0L) {
+        af_log$cleaned_partial <- af_log$cleaned_partial + 1L
+      }
+      invisible(NULL)
+    },
+    traits = list(is_tree = FALSE, fidelity_param = "active_folds")
+  )
+  on.exit(rm("mock_af_base", envir = evo_evaluators), add = TRUE)
+
+  make_tunable(
+    "mock_af_base",
+    list(alpha = list(type = "numeric", lower = 0.0, upper = 1.0)),
+    tuner_name = "mock_af_tuned"
+  )
+  on.exit(rm("mock_af_tuned", envir = evo_evaluators), add = TRUE)
+
+  set.seed(7)
+  x_tr <- matrix(rnorm(100), ncol = 2, dimnames = list(NULL, c("x1", "x2")))
+  y_tr <- rep(1.0, 50)
+  x_va <- matrix(rnorm(40), ncol = 2, dimnames = list(NULL, c("x1", "x2")))
+  y_va <- rep(1.0, 20)
+
+  fit_af <- train_model(
+    x_tr, y_tr, x_val = x_va, y_val = y_va,
+    task = "regression", evaluator = "mock_af_tuned",
+    bhbo_min_folds = 1L, bhbo_budget_folds = 30L,
+    best_params = list(alpha = 0.70), seed = 7L, verbose = FALSE
+  )
+  af_vals <- vapply(af_log$records, function(r) r$af, integer(1L))
+  expect_true(all(c(1L, 2L, -1L) %in% af_vals))
+  expect_equal(fit_af$model$af, -1L)
+  expect_equal(fit_af$best_lambda, 0.05)
+  expect_gt(af_log$cleaned_partial, 0L)
+
+  # 3. Legacy tune_strategy = "mbo" works with both sobol and lhs designs
+  fit_mbo_sobol <- train_model(
+    x_tr, y_tr, x_val = x_va, y_val = y_va,
+    task = "regression", evaluator = "mock_af_tuned",
+    tune_strategy = "mbo", mbo_design = "sobol",
+    mbo_init_design = 3L, mbo_iters = 1L, seed = 7L, verbose = FALSE
+  )
+  fit_mbo_lhs <- train_model(
+    x_tr, y_tr, x_val = x_va, y_val = y_va,
+    task = "regression", evaluator = "mock_af_tuned",
+    tune_strategy = "mbo", mbo_design = "lhs",
+    mbo_init_design = 3L, mbo_iters = 1L, seed = 7L, verbose = FALSE
+  )
+  expect_true(is.finite(fit_mbo_sobol$best_params$alpha))
+  expect_true(is.finite(fit_mbo_lhs$best_params$alpha))
+
+  # 4. Standalone CV mode with racing (bhbo_min_folds = 1L) still refits on full data + preserves importances
+  fit_cv_race <- train_model(
+    x_tr, y_tr,
+    task = "regression", evaluator = "mock_af_tuned",
+    mbo_folds = 3L, bhbo_min_folds = 1L, bhbo_budget_folds = 12L,
+    seed = 7L, verbose = FALSE
+  )
+  expect_true(!is.null(fit_cv_race$model))
+  expect_equal(fit_cv_race$best_lambda, 0.05)
+
+  # 5. Time limit stops cleanly after incumbent exists
+  fit_tl <- train_model(
+    x_tr, y_tr, x_val = x_va, y_val = y_va,
+    task = "regression", evaluator = "mock_af_tuned",
+    bhbo_min_folds = 1L, bhbo_budget_folds = 200L, bhbo_time_limit = 0.001,
+    seed = 7L, verbose = FALSE
+  )
+  expect_lt(nrow(fit_tl$tune_history), 40L)
+  expect_equal(fit_tl$model$af, -1L)
+})
+
 
 
 
