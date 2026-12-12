@@ -230,7 +230,7 @@ Executes the complete high-capacity tabular competition workflow from
     unsupervised Stage 2 scout recipes via \code{ensemble_islands(..., method = "equal")},
     projects learned states onto 100\% of \code{train} and \code{test}, and selects the
     best feature view (\code{"raw"}, \code{"own"}, \code{"mega"}, or \code{"mega_pruned"})
-    per evaluator via a fast CV View Tournament.
+    per evaluator via a fast holdout View Tournament.
   \item \strong{Stage 4 (High-Capacity Retraining)}: Trains each model family on 100\%
     of its winning \code{train_mega} view with low learning rates, deep early-stopping
     ceilings (or \code{_mbo} / \code{_tabarena} tuning), and \code{bag_folds = TRUE},

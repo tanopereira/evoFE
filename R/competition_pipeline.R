@@ -796,7 +796,7 @@
   if (length(cols) == 0L) available_cols else cols
 }
 
-#' Run a fast CV view tournament per evaluator across own, full, and pruned mega-matrix views
+#' Run a fast holdout view tournament per evaluator across raw, own, full, and pruned mega-matrix views
 #' @keywords internal
 #' @noRd
 .select_stage3_views <- function(train_mega, stage2_recipes, scout_ens, active_evaluators,
@@ -818,12 +818,22 @@
     seed = seed + 300L
   )
 
+  # Build one stratified / group-aware / time-aware holdout split (~80/20 for cv_folds >= 5)
+  # using the final fold as validation (chronologically latest block for cv_strategy = "time")
   v_folds <- max(2L, min(as.integer(cv_folds), 5L, nrow(view_dt)))
   fold_ids <- .build_cv_folds(
     view_dt, v_folds, cv_strategy, time_col, group_col,
     target_col = target_col, task = task
   )
-  shared_folds <- .build_shared_folds(view_dt, fold_ids)
+  val_fold_id <- max(fold_ids)
+  view_split_ids <- ifelse(fold_ids == val_fold_id, "val", "train")
+  tr_idx_v <- which(view_split_ids == "train")
+  va_idx_v <- which(view_split_ids == "val")
+  tr_dt_v <- data.table::as.data.table(view_dt[tr_idx_v, ])
+  va_dt_v <- data.table::as.data.table(view_dt[va_idx_v, ])
+  data.table::setattr(tr_dt_v, ".row_id", tr_idx_v)
+  data.table::setattr(va_dt_v, ".row_id", va_idx_v)
+  view_shared_splits <- list(train = tr_dt_v, val = va_dt_v)
   shared_full <- shallow_copy_dt(data.table::as.data.table(view_dt))
   view_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
@@ -832,9 +842,7 @@
   all_num_cols <- setdiff(available_cols[vapply(view_dt[, available_cols, with = FALSE], is.numeric, logical(1L))], all_dt_cols)
   all_cat_cols <- setdiff(available_cols, c(all_num_cols, all_dt_cols))
 
-  .eval_view_cols <- function(cols, base_ev, ev_fast_evolve_args, seed_genes_ev = NULL, need_imp = FALSE,
-                              eval_fold_ids = fold_ids, eval_shared_folds = shared_folds,
-                              eval_v_folds = v_folds, eval_state_cache = view_state_cache) {
+  .eval_view_cols <- function(cols, base_ev, ev_fast_evolve_args, seed_genes_ev = NULL, need_imp = FALSE) {
     active_seed_genes <- if (!is.null(seed_genes_ev) && length(seed_genes_ev) > 0L) {
       normalize_seed_genes(seed_genes_ev, cols)
     } else {
@@ -854,13 +862,13 @@
       data = view_dt,
       target_col = target_col,
       task = task,
-      cv_folds = eval_v_folds,
-      evaluation_strategy = "cv",
+      cv_folds = 1L,
+      evaluation_strategy = "split",
+      split_ids = view_split_ids,
+      shared_splits = view_shared_splits,
       evaluator = base_ev,
-      fold_ids = eval_fold_ids,
-      shared_folds = eval_shared_folds,
       shared_full = shared_full,
-      state_cache = eval_state_cache,
+      state_cache = view_state_cache,
       threads = threads,
       metric = metric,
       verbose = FALSE,
@@ -905,49 +913,11 @@
         next
       }
       if (!is.finite(cand$score)) next
-      margin <- 1e-12
-      passes_folds <- TRUE
-      if (cand$n_cols > best_c$n_cols && !is.null(cand$fold_metrics) && !is.null(best_c$fold_metrics) &&
-          length(cand$fold_metrics) == length(best_c$fold_metrics)) {
-        d <- cand$fold_metrics - best_c$fold_metrics
-        fin <- is.finite(d)
-        n_fin <- sum(fin)
-        if (n_fin >= 2L) {
-          se_pair <- stats::sd(d[fin]) / sqrt(n_fin)
-          if (is.finite(se_pair) && se_pair > 0) {
-            margin <- max(1e-12, 0.25 * se_pair)
-          }
-          if (n_fin >= 3L) {
-            n_wins <- sum(d[fin] > 0)
-            req_wins <- if (n_fin >= 4L) as.integer(ceiling(0.7 * n_fin)) else 2L
-            passes_folds <- n_wins >= req_wins
-          }
-        }
-      }
-      if (passes_folds && cand$score > best_c$score + margin) {
+      if (cand$score > best_c$score + 1e-12) {
         best_c <- cand
       }
     }
     best_c
-  }
-
-  # Independent 2-fold split for unbiased importance ranking (avoids in-sample view optimism)
-  fold_ids_imp <- NULL
-  shared_folds_imp <- NULL
-  imp_state_cache <- NULL
-  v_folds_imp <- 2L
-  if (!identical(cv_strategy, "time") && nrow(view_dt) >= 12L) {
-    f_imp_cand <- with_seed(seed + 317L, {
-      .build_cv_folds(
-        view_dt, v_folds_imp, cv_strategy, time_col, group_col,
-        target_col = target_col, task = task
-      )
-    })
-    if (length(unique(f_imp_cand)) >= 2L) {
-      fold_ids_imp <- f_imp_cand
-      shared_folds_imp <- .build_shared_folds(view_dt, fold_ids_imp)
-      imp_state_cache <- new.env(hash = TRUE, parent = view_state_cache)
-    }
   }
 
   views_list <- vector("list", length(active_evaluators))
@@ -957,7 +927,7 @@
   for (ev in active_evaluators) {
     base_ev <- get_base_evaluator(ev)
     ev_fast_args <- .evaluator_stage_args(
-      base_ev, stage = 2L, cfg = cfg, n_rows = nrow(view_dt),
+      base_ev, stage = 2L, cfg = cfg, n_rows = nrow(tr_dt_v),
       custom_evaluator_args = evaluator_args
     )
     ev_fast_evolve_args <- .map_evaluator_args_for_evolve(ev_fast_args)
@@ -971,13 +941,13 @@
       character(0)
     }
     n_cross_avail <- length(setdiff(available_cols, own_cols))
-    use_indep_imp <- !is.null(fold_ids_imp) &&
-      length(available_cols) > max(length(own_cols), 3L) &&
-      !(n_cross_avail <= 1L && length(available_cols) <= 6L)
+    want_prune <- !(n_cross_avail <= 1L && length(available_cols) <= 6L) &&
+      length(available_cols) > 3L
 
+    # Pull feature importances directly from the single holdout mega fit (zero extra importance pass)
     res_mega <- .eval_view_cols(
       available_cols, base_ev, ev_fast_evolve_args,
-      seed_genes_ev = ev_seed_genes, need_imp = !use_indep_imp && n_cross_avail > 0L
+      seed_genes_ev = ev_seed_genes, need_imp = want_prune
     )
 
     res_own <- if (setequal(own_cols, available_cols)) {
@@ -997,27 +967,10 @@
       .eval_view_cols(raw_view_cols, base_ev, ev_fast_evolve_args, seed_genes_ev = ev_seed_genes, need_imp = FALSE)
     }
 
-    imp_eval <- if (use_indep_imp) {
-      .eval_view_cols(
-        available_cols, base_ev, ev_fast_evolve_args,
-        seed_genes_ev = ev_seed_genes, need_imp = TRUE,
-        eval_fold_ids = fold_ids_imp, eval_shared_folds = shared_folds_imp,
-        eval_v_folds = v_folds_imp, eval_state_cache = imp_state_cache
-      )
-    } else {
-      NULL
-    }
-    imp_rank <- if (!is.null(imp_eval)) imp_eval$importances else res_mega$importances
-    if (use_indep_imp && !is.finite(imp_eval$score)) {
-      imp_rank <- .eval_view_cols(
-        available_cols, base_ev, ev_fast_evolve_args,
-        seed_genes_ev = ev_seed_genes, need_imp = TRUE
-      )$importances
-    }
+    imp_rank <- res_mega$importances
 
     res_pruned <- NULL
-    if (!(n_cross_avail <= 1L && length(available_cols) <= 6L) &&
-        !is.null(imp_rank) && length(imp_rank) > 0L) {
+    if (want_prune && !is.null(imp_rank) && length(imp_rank) > 0L) {
       imp <- imp_rank[intersect(names(imp_rank), available_cols)]
       imp <- imp[is.finite(imp)]
       if (length(imp) > 0L) {
@@ -1051,7 +1004,8 @@
           seen_keys <- character(0)
           for (raw_set in cand_sets) {
             pcols <- intersect(available_cols, unique(c(raw_set, ev_req_cols)))
-            if (length(pcols) == 0L || setequal(pcols, available_cols) || setequal(pcols, own_cols)) next
+            if (length(pcols) == 0L || setequal(pcols, available_cols) || setequal(pcols, own_cols) ||
+                (length(raw_view_cols) > 0L && setequal(pcols, raw_view_cols))) next
             pkey <- paste(sort(pcols), collapse = "\r")
             if (pkey %in% seen_keys) next
             seen_keys <- c(seen_keys, pkey)
