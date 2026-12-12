@@ -893,6 +893,9 @@ register_evaluator(
   if (is.null(glm_state) || !isTRUE(glm_state$active) || is.null(x_mat)) {
     return(NULL)
   }
+  if (!is.null(glm_state$ohe_state)) {
+    x_mat <- .build_categorical_ohe_or_matrix(x_mat, state = glm_state$ohe_state, threads = threads)
+  }
   x_std <- .to_standardized_glm_matrix(x_mat, glm_state$col_means, glm_state$col_sds, threads = threads)
   p_raw <- stats::predict(glm_state$fit, newx = x_std, s = glm_state$lambda, type = "link")
   n <- nrow(x_mat)
@@ -970,8 +973,10 @@ register_evaluator(
     nrow(x_train) >= 12L && ncol(x_train) >= 2L
 
   if (can_try_glm) {
-    tr_stats <- .impute_and_col_stats(x_train, means = NULL, compute_sd = TRUE, threads = threads)
-    x_glm_tr <- .to_standardized_glm_matrix(x_train, tr_stats$col_means, tr_stats$col_sds, threads = threads)
+    ohe_tr <- .build_categorical_ohe_or_matrix(x_train, cat_schema = cs, max_cat_levels = 32L, threads = threads)
+    x_glm_in <- ohe_tr$matrix
+    tr_stats <- .impute_and_col_stats(x_glm_in, means = NULL, compute_sd = TRUE, threads = threads)
+    x_glm_tr <- .to_standardized_glm_matrix(x_glm_in, tr_stats$col_means, tr_stats$col_sds, threads = threads)
 
     y_glm <- NULL
     fam <- NULL
@@ -1076,6 +1081,7 @@ register_evaluator(
             alpha = glm_alpha,
             col_means = tr_stats$col_means,
             col_sds = tr_stats$col_sds,
+            ohe_state = ohe_tr$state,
             classnames = fit_obj$classnames,
             target_levels = y_levels,
             fallback_mean = fallback_mean
@@ -1112,6 +1118,56 @@ register_evaluator(
     ...
   )
 
+  merged_imp <- lgb_res$importances
+  if (isTRUE(glm_state$active) && !is.null(lgb_res$importances) &&
+      !is.null(colnames(x_train)) && exists("ohe_tr", inherits = FALSE) &&
+      !is.null(ohe_tr$col_group)) {
+    p_orig <- ncol(x_train)
+    cn_orig <- colnames(x_train)
+    glm_raw <- tryCatch({
+      c_obj <- stats::coef(glm_state$fit, s = glm_state$lambda)
+      if (is.list(c_obj)) {
+        Reduce("+", lapply(c_obj, function(ck) abs(as.numeric(as.matrix(ck)[-1L, 1L]))))
+      } else {
+        abs(as.numeric(as.matrix(c_obj)[-1L, 1L]))
+      }
+    }, error = function(e) NULL)
+    if (!is.null(glm_raw) && length(glm_raw) > 0L) {
+      glm_orig <- numeric(p_orig)
+      cg <- ohe_tr$col_group
+      n_g <- min(length(glm_raw), length(cg))
+      for (jj in seq_len(n_g)) {
+        g <- cg[jj]
+        if (!is.na(g) && g >= 1L && g <= p_orig && is.finite(glm_raw[jj])) {
+          glm_orig[g] <- glm_orig[g] + glm_raw[jj]
+        }
+      }
+      lgb_vec <- numeric(p_orig)
+      names(lgb_vec) <- cn_orig
+      imp_raw <- lgb_res$importances
+      common_nm <- intersect(names(imp_raw), cn_orig)
+      if (length(common_nm) > 0L) {
+        lgb_vec[common_nm] <- as.numeric(imp_raw[common_nm])
+      } else if (length(imp_raw) == p_orig) {
+        lgb_vec[] <- as.numeric(imp_raw)
+      }
+      lgb_vec[!is.finite(lgb_vec) | lgb_vec < 0] <- 0.0
+      s_glm <- sum(glm_orig)
+      s_lgb <- sum(lgb_vec)
+      blended <- if (s_glm > 0.0 && s_lgb > 0.0) {
+        0.5 * (glm_orig / s_glm) + 0.5 * (lgb_vec / s_lgb)
+      } else if (s_glm > 0.0) {
+        glm_orig / s_glm
+      } else if (s_lgb > 0.0) {
+        lgb_vec / s_lgb
+      } else {
+        lgb_vec
+      }
+      names(blended) <- cn_orig
+      merged_imp <- blended
+    }
+  }
+
   wrapped_model <- list(
     glm = glm_state,
     lgb_model = lgb_res$model,
@@ -1120,7 +1176,7 @@ register_evaluator(
   list(
     model = wrapped_model,
     predictions = lgb_res$predictions,
-    importances = lgb_res$importances,
+    importances = merged_imp,
     best_iteration = lgb_res$best_iteration
   )
 }

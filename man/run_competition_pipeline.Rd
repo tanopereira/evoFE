@@ -35,8 +35,11 @@ run_competition_pipeline(
   rank_average = NULL,
   stage5_stack_space = c("auto", "prob", "logit"),
   stage5_residual_blender = c("none", "lm", "spline_lm"),
+  stage5_method = c("auto", "stack", "caruana", "laps", "equal"),
+  stage4_portfolio_k = NULL,
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
+  fold_ids = NULL,
   submission_file = NULL,
   threads = default_threads(),
   seed = 42L,
@@ -156,6 +159,16 @@ submitting to a rank-based competition evaluation metric like AUC.}
 fit on top of Stage 5 ensemble margins: \code{"none"} (default), \code{"lm"}, or
 \code{"spline_lm"}.}
 
+\item{stage5_method}{Character string. Stage 5 meta-blending strategy: \code{"auto"}
+(default, evaluates \code{"stack"}, \code{"laps"}, and \code{"equal"} via nested outer CV
+and selects the winning space/method), or explicitly \code{"stack"}, \code{"caruana"},
+\code{"laps"}, or \code{"equal"}.}
+
+\item{stage4_portfolio_k}{Optional integer (\code{NULL} default). Number of diverse
+top Stage 4 hyperparameter configs per tuned island to retain as a zero-retrain Stage 5
+portfolio (\code{3L} by default when Stage 4 tuning is enabled for non-TabWeave/GLT
+evaluators, \code{1L} otherwise).}
+
 \item{transductive}{Character or logical. Unsupervised Stage 3 transductive feature
 fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states
 on unlabeled \code{train + test} rows when \code{cv_strategy != "time"}),
@@ -168,6 +181,10 @@ to stack alongside Stage 4 models in Stage 5 without retraining. Each element
 may be an \code{evo_recipe} created by \code{\link{as_oof_recipe}} or a
 \code{list(oof = ..., test = ...)}. When provided, predictions must match
 \code{nrow(train)} and \code{nrow(test)} aligned to the canonical fold partition.}
+
+\item{fold_ids}{Optional integer/atomic vector of length \code{nrow(train)} supplying
+canonical Stage 4 CV fold assignments so all evaluators and external OOF models share
+exact out-of-fold splits.}
 
 \item{submission_file}{Optional file path to write \code{$submission} via \code{data.table::fwrite()}.}
 
@@ -212,7 +229,8 @@ Executes the complete high-capacity tabular competition workflow from
   \item \strong{Stage 3 (Mega-Matrix Synthesis & View Tournament)}: Combines all
     unsupervised Stage 2 scout recipes via \code{ensemble_islands(..., method = "equal")},
     projects learned states onto 100\% of \code{train} and \code{test}, and selects the
-    best feature view per evaluator via a fast CV View Tournament.
+    best feature view (\code{"raw"}, \code{"own"}, \code{"mega"}, or \code{"mega_pruned"})
+    per evaluator via a fast CV View Tournament.
   \item \strong{Stage 4 (High-Capacity Retraining)}: Trains each model family on 100\%
     of its winning \code{train_mega} view with low learning rates, deep early-stopping
     ceilings (or \code{_mbo} / \code{_tabarena} tuning), and \code{bag_folds = TRUE},

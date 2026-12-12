@@ -92,7 +92,8 @@ make_tunable(
     depth               = list(type = "integer", lower = 2, upper = 10),
     l2_leaf_reg         = list(type = "numeric", lower = 1.0, upper = 10.0),
     random_strength     = list(type = "numeric", lower = 1e-9, upper = 10.0, log = TRUE),
-    bagging_temperature = list(type = "numeric", lower = 0.0, upper = 1.0)
+    bagging_temperature = list(type = "numeric", lower = 0.0, upper = 1.0),
+    rsm                 = list(type = "numeric", lower = 0.5, upper = 1.0)
   ),
   tuner_name = "catboost_tabarena"
 )

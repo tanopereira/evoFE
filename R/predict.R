@@ -182,6 +182,10 @@ predict_model.evo_recipe <- function(object, newdata, bag_folds = NULL, ...) {
   user_args[c("threads", "nthreads", "nthread", "num_threads", "n_jobs")] <- NULL
 
   use_bag <- if (!is.null(bag_folds)) isTRUE(bag_folds) else (isTRUE(object$bag_folds) || !is.null(object$fold_models))
+  if (!use_bag && is.null(object$best_model) && !is.null(object$fold_models) && length(object$fold_models) > 0L) {
+    warning("No full-data 'best_model' stored (fit_full_model = FALSE); falling back to bagged fold_models.", call. = FALSE)
+    use_bag <- TRUE
+  }
   if (use_bag && !is.null(object$fold_models) && length(object$fold_models) > 0) {
     preds <- .predict_fold_models_bag(
       fold_models = object$fold_models,
@@ -276,9 +280,12 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
                      name, NROW(tp_i), nrow(dt_base)), call. = FALSE)
       }
       preds_i <- tp_i
-    } else if (use_bag && !is.null(object$active_fold_models) &&
+    } else if ((use_bag || is.null(mod_i)) && !is.null(object$active_fold_models) &&
         !is.null(object$active_fold_models[[name]]) &&
         length(object$active_fold_models[[name]]) > 0) {
+      if (!use_bag && is.null(mod_i)) {
+        warning(sprintf("No full-data model stored for ensemble member '%s'; falling back to bagged fold_models.", name), call. = FALSE)
+      }
       preds_i <- .predict_fold_models_bag(
         fold_models = object$active_fold_models[[name]],
         dt_input = dt_base,

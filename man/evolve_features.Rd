@@ -63,6 +63,8 @@ evolve_features(
   global_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
   tune_final = c("none", "mbo", "tabarena"),
   train_final_model = TRUE,
+  fold_ids = NULL,
+  fit_full_model = TRUE,
   ...
 )
 }
@@ -260,6 +262,14 @@ post-calibrator, and confirmation holdout evaluation after evolution completes
 (while still ensuring unsupervised gene states are populated for
 \code{predict()}). Useful for pure feature-discovery stages such as Stage 2
 of \code{\link{run_competition_pipeline}}.}
+
+\item{fold_ids}{Optional integer/atomic vector of length \code{nrow(data)} (with at
+least 2 distinct folds) supplying canonical CV fold assignments. When \code{holdout_frac > 0},
+\code{fold_ids} is subsetted to the non-holdout rows before CV.}
+
+\item{fit_full_model}{Logical (default \code{TRUE}). When \code{FALSE} alongside
+\code{bag_folds = TRUE} in \code{"cv"} or \code{"metacv"} mode, skips refitting the
+redundant full-dataset \code{best_model} and predicts by bagging \code{fold_models}.}
 
 \item{...}{Additional arguments passed to the underlying evaluator training
 functions.}

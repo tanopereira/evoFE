@@ -14,6 +14,14 @@
   params
 }
 
+.required_tuner_packages <- function(tune_strategy = "bhbo") {
+  if (identical(as.character(tune_strategy)[1L], "mbo")) {
+    c("mlr3mbo", "paradox", "bbotk")
+  } else {
+    "paradox"
+  }
+}
+
 .tuner_coerce_domain_params <- function(raw_list, tunable_defs, fixed_params = list()) {
   out <- vector("list", length(tunable_defs))
   names(out) <- names(tunable_defs)

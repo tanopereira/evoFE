@@ -61,6 +61,173 @@
   }
 }
 
+.select_nested_stage5_method <- function(y_true, val_preds_list, task, metric,
+                                        num_class = NULL, classes = NULL,
+                                        fold_partition = NULL,
+                                        rank_average = FALSE,
+                                        stack_space_opt = "auto",
+                                        stack_alpha = 0.5,
+                                        seed = NULL,
+                                        threads = NULL) {
+  n_obs <- if (is.matrix(val_preds_list[[1L]])) nrow(val_preds_list[[1L]]) else length(val_preds_list[[1L]])
+  n_cands <- length(val_preds_list)
+
+  default_space <- .resolve_stack_space(stack_space_opt, task, metric, rank_average)
+  cand_spaces <- if (identical(stack_space_opt, "auto") &&
+                     task %in% c("classification", "multiclass") &&
+                     !isTRUE(rank_average)) {
+    c("logit", "prob")
+  } else {
+    default_space
+  }
+
+  if (isTRUE(rank_average) && !metric_is_rank_invariant(metric, task) &&
+      task %in% c("classification", "multiclass")) {
+    metric <- "auc"
+  }
+
+  if (task == "classification") {
+    y_true <- encode_binary_target(y_true)
+  } else if (task == "multiclass") {
+    for (nm in names(val_preds_list)) {
+      p <- val_preds_list[[nm]]
+      if (!is.matrix(p)) val_preds_list[[nm]] <- matrix(p, ncol = num_class, byrow = FALSE)
+    }
+    if (!is.numeric(y_true) || any(y_true >= num_class) || any(y_true < 0)) {
+      y_true <- as.integer(factor(y_true, levels = classes)) - 1L
+    }
+  }
+
+  folds <- if (!is.null(fold_partition) && length(fold_partition) == n_obs &&
+               anyDuplicated(fold_partition) > 0L && length(unique(fold_partition)) >= 2L) {
+    as.integer(factor(fold_partition))
+  } else {
+    with_seed(if (!is.null(seed)) seed + 7919L else NULL, function() {
+      sample(rep(seq_len(max(2L, min(5L, n_obs - 1L))), length.out = n_obs))
+    })
+  }
+  u_folds <- sort(unique(folds))
+
+  eval_metric <- function(y, p) {
+    if (is.null(p) || length(p) == 0L) return(-Inf)
+    mask <- if (is.matrix(p)) !is.na(p[, 1L]) & !is.na(y) else !is.na(p) & !is.na(y)
+    if (!any(mask)) return(-Inf)
+    res <- tryCatch(
+      if (is.matrix(p)) compute_metric(y[mask], p[mask, , drop = FALSE], task = task, metric = metric, num_class = num_class, threads = threads)
+      else compute_metric(y[mask], p[mask], task = task, metric = metric, threads = threads),
+      error = function(e) -Inf
+    )
+    if (length(res) != 1L || !is.finite(res)) -Inf else res
+  }
+
+  preds_rank <- if (isTRUE(rank_average)) {
+    lapply(val_preds_list, rank_transform_predictions)
+  } else {
+    val_preds_list
+  }
+
+  rows_tbl <- list()
+  for (sp in cand_spaces) {
+    st_res <- .stack_select(
+      y_true = y_true,
+      val_preds_list = val_preds_list,
+      task = task,
+      metric = metric,
+      num_class = num_class,
+      classes = classes,
+      stack_folds = length(u_folds),
+      fold_partition = folds,
+      alpha = stack_alpha,
+      seed = seed,
+      rank_average = rank_average,
+      stack_space = sp,
+      verbose = FALSE
+    )
+    rows_tbl[[length(rows_tbl) + 1L]] <- list(
+      method = "stack",
+      stack_space = sp,
+      nested_cv_fitness = st_res$stack_cv_fitness
+    )
+
+    is_mat <- is.matrix(preds_rank[[1L]])
+    laps_oof <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = ncol(preds_rank[[1L]])) else rep(NA_real_, n_obs)
+    for (f in u_folds) {
+      tr <- which(folds != f)
+      te <- which(folds == f)
+      c_res <- tryCatch(
+        caruana_select(
+          y_true = if (is.matrix(y_true)) y_true[tr, , drop = FALSE] else y_true[tr],
+          val_preds_list = lapply(preds_rank, function(p) if (is.matrix(p)) p[tr, , drop = FALSE] else p[tr]),
+          task = task,
+          metric = metric,
+          rounds = 16L,
+          patience = 6L,
+          bag_samples = TRUE,
+          bag_bags = if (n_obs > 5000L) 3L else 6L,
+          pair_lookahead = (n_cands <= 8L && n_obs <= 5000L),
+          seed = seed,
+          num_class = num_class,
+          rank_average = FALSE,
+          stack_space = sp,
+          verbose = FALSE
+        ),
+        error = function(e) NULL
+      )
+      wf <- if (!is.null(c_res)) c_res$weights else stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_rank))
+      te_preds <- .blend_ensemble_preds(
+        lapply(preds_rank, function(p) if (is.matrix(p)) p[te, , drop = FALSE] else p[te]),
+        wf,
+        stack_space = sp
+      )
+      if (is_mat) laps_oof[te, ] <- te_preds else laps_oof[te] <- te_preds
+    }
+    rows_tbl[[length(rows_tbl) + 1L]] <- list(
+      method = "laps",
+      stack_space = sp,
+      nested_cv_fitness = eval_metric(y_true, laps_oof)
+    )
+
+    w_eq <- stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_rank))
+    eq_oof <- .blend_ensemble_preds(preds_rank, w_eq, stack_space = sp)
+    rows_tbl[[length(rows_tbl) + 1L]] <- list(
+      method = "equal",
+      stack_space = sp,
+      nested_cv_fitness = eval_metric(y_true, eq_oof)
+    )
+  }
+
+  tbl <- data.frame(
+    method = vapply(rows_tbl, function(r) r$method, character(1L)),
+    stack_space = vapply(rows_tbl, function(r) r$stack_space, character(1L)),
+    nested_cv_fitness = vapply(rows_tbl, function(r) r$nested_cv_fitness, numeric(1L)),
+    stringsAsFactors = FALSE
+  )
+
+  # Tie-break within 1e-6 by simplicity: equal > stack > laps, and default_space first
+  parsimony_rank <- c(equal = 3L, stack = 2L, laps = 1L)
+  fin_idx <- which(is.finite(tbl$nested_cv_fitness))
+  if (length(fin_idx) == 0L) {
+    return(list(method = "stack", stack_space = default_space, nested_cv_fitness = NA_real_, table = tbl))
+  }
+  max_sc <- max(tbl$nested_cv_fitness[fin_idx])
+  near_best <- fin_idx[tbl$nested_cv_fitness[fin_idx] >= max_sc - 1e-6]
+  if (length(near_best) > 1L) {
+    pr <- parsimony_rank[tbl$method[near_best]]
+    sp_pref <- as.integer(tbl$stack_space[near_best] == default_space)
+    ord_t <- order(pr, sp_pref, tbl$nested_cv_fitness[near_best], decreasing = TRUE)
+    pick <- near_best[ord_t[1L]]
+  } else {
+    pick <- near_best[1L]
+  }
+
+  list(
+    method = tbl$method[pick],
+    stack_space = tbl$stack_space[pick],
+    nested_cv_fitness = tbl$nested_cv_fitness[pick],
+    table = tbl
+  )
+}
+
 #' Caruana, Stacked, and Equal-Weight Island Ensembling
 #'
 #' Performs ensemble selection over the validation/out-of-fold predictions from evolved
@@ -578,10 +745,6 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       verbose = verbose
     )
   } else if (method == "stack") {
-    if (!requireNamespace("glmnet", quietly = TRUE)) {
-      stop("Package 'glmnet' is required for method = \"stack\". ",
-           "Install it or use method = \"caruana\".")
-    }
     fold_partition <- NULL
     stack_k <- stack_folds
     if (!is.null(stored_folds) && is.atomic(stored_folds) &&
@@ -744,9 +907,29 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     has_user_override <- length(user_args_passed) > 0 ||
       (!is.null(threads) && !is.null(rec_i$threads) && as.integer(threads) != as.integer(rec_i$threads))
 
+    ind_has_own_folds <- isTRUE(bag_folds) && !is.null(ind_i$fold_models) && length(ind_i$fold_models) > 0L
+    same_as_best <- identical(ind_str, best_ind_str) &&
+      identical(ind_i$best_params, rec_i$best_individual$best_params) &&
+      identical(ind_i$evaluator, rec_i$best_individual$evaluator)
     can_reuse_fold <- isTRUE(bag_folds) && !is.null(rec_i$fold_models) && length(rec_i$fold_models) > 0L
-    # Check if this candidate matches rec_i$best_individual & rec_i$best_model (or fold_models) is available
-    if (!has_user_override && ind_str == best_ind_str && (!is.null(rec_i$best_model) || can_reuse_fold)) {
+
+    if (!has_user_override && ind_has_own_folds) {
+      if (verbose) {
+        message(sprintf("  [%s] Evaluator: %s | Weight: %5.1f%% | Reusing pre-trained portfolio fold models (zero retraining).", name, eval_i, weights[[name]] * 100))
+      }
+      active_recipes[[name]] <- strip_loo_state(ind_i)
+      active_fold_models[[name]] <- ind_i$fold_models
+      cs_own <- if (!is.null(ind_i$fold_models[[1L]]$cat_schema)) ind_i$fold_models[[1L]]$cat_schema else ind_i$cat_schema
+      if (!is.null(cs_own)) {
+        active_cat_schemas[[name]] <- cs_own
+      }
+      if (!is.null(rec_i$target_transform_state)) {
+        active_target_transforms[[name]] <- list(
+          state = rec_i$target_transform_state,
+          use_smearing = !identical(rec_i$use_smearing, FALSE)
+        )
+      }
+    } else if (!has_user_override && same_as_best && (!is.null(rec_i$best_model) || can_reuse_fold)) {
       if (verbose) {
         message(sprintf("  [%s] Evaluator: %s | Weight: %5.1f%% | Reusing existing global best model (zero retraining).", name, eval_i, weights[[name]] * 100))
       }
@@ -946,26 +1129,40 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   }
 
   calibrator <- NULL
-  if (isTRUE(train_models) && !isTRUE(rank_average) && is.character(metric) && length(metric) == 1L &&
-      metric %in% c("ts_refinement", "cal_rmse", "cal_mae", "f1", "mcc", "balanced_accuracy", "accuracy", "qwk") &&
-      length(active_names) > 0) {
+  allow_cal <- isTRUE(train_models) && !isTRUE(rank_average) && is.character(metric) && length(metric) == 1L &&
+      metric %in% c("logloss", "ts_refinement", "cal_rmse", "cal_mae", "f1", "mcc", "balanced_accuracy", "accuracy", "qwk") &&
+      length(active_names) > 0 &&
+      (!identical(metric, "logloss") || length(val_preds_list) >= 2L || !is.null(res_blender))
+  if (allow_cal) {
     ens_val_preds <- if (!is.null(res_blender) && !is.null(res_blender$oof_preds)) {
       res_blender$oof_preds
-    } else {
+    } else if (!is.null(selection_res$pooled_preds) &&
+               NROW(selection_res$pooled_preds) == n_obs &&
+               !anyNA(selection_res$pooled_preds)) {
+      selection_res$pooled_preds
+    } else if (!is.null(y_val) && length(y_val) > 0L &&
+               all(vapply(val_preds_list[active_names], function(p) {
+                 !is.null(p) && NROW(p) == length(y_val) && !anyNA(p)
+               }, logical(1L)))) {
       .blend_ensemble_preds(
         val_preds_list[active_names],
         weights[active_names],
         stack_space = eff_space
       )
+    } else {
+      NULL
     }
-    calibrator <- fit_post_calibrator(
-      y_true = y_val,
-      y_pred = ens_val_preds,
-      task = task,
-      metric = metric,
-      num_class = num_class,
-      threads = threads
-    )
+    if (!is.null(ens_val_preds)) {
+      calibrator <- .fit_nested_gated_calibrator(
+        y_true = y_val,
+        oof_preds = ens_val_preds,
+        task = task,
+        metric = metric,
+        num_class = num_class,
+        fold_partition = stored_folds,
+        threads = threads
+      )
+    }
   }
   if (!is.null(res_blender)) {
     res_blender$oof_preds <- NULL

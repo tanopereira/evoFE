@@ -213,22 +213,31 @@ evolve_features <- function(data, target_col, task = "classification",
                             seed_genes = NULL,
                             global_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
                             tune_final = c("none", "mbo", "tabarena"),
-                            train_final_model = TRUE, ...) {
+                            train_final_model = TRUE,
+                            fold_ids = NULL,
+                            fit_full_model = TRUE, ...) {
   # Normalize thread aliases passed via ... (e.g. nthreads, nthread, num_threads, n_jobs)
   extra_args_top <- list(...)
   threads <- resolve_thread_count(threads, extra_args_top)
   tune_final <- match.arg(tune_final, c("none", "mbo", "tabarena"))
   if (tune_final %in% c("mbo", "tabarena")) {
-    missing_tuner_pkgs <- character(0)
-    for (pkg in c("mlr3mbo", "paradox", "bbotk")) {
-      if (!requireNamespace(pkg, quietly = TRUE)) {
-        missing_tuner_pkgs <- c(missing_tuner_pkgs, pkg)
-      }
-    }
+    ts_req <- if (!is.null(extra_args_top$tune_strategy)) extra_args_top$tune_strategy else "bhbo"
+    req_pkgs <- .required_tuner_packages(ts_req)
+    missing_tuner_pkgs <- req_pkgs[!vapply(req_pkgs, requireNamespace, logical(1L), quietly = TRUE)]
     if (length(missing_tuner_pkgs) > 0L) {
       stop(sprintf(
-        "tune_final = '%s' requires packages: %s. Please install them.",
-        tune_final, paste(missing_tuner_pkgs, collapse = ", ")
+        "tune_final = '%s' (tune_strategy = '%s') requires packages: %s. Please install them.",
+        tune_final, ts_req, paste(missing_tuner_pkgs, collapse = ", ")
+      ))
+    }
+  }
+  user_fold_ids <- fold_ids
+  if (!is.null(user_fold_ids)) {
+    if (!is.atomic(user_fold_ids) || length(user_fold_ids) != nrow(data) ||
+        anyNA(user_fold_ids) || length(unique(user_fold_ids)) < 2L) {
+      stop(sprintf(
+        "'fold_ids' must be a non-NA atomic vector of length %d with at least 2 distinct folds.",
+        nrow(data)
       ))
     }
   }
@@ -471,6 +480,12 @@ evolve_features <- function(data, target_col, task = "classification",
       keep_rows <- which(conf_ids != "val")
       confirmation_dt <- data.table::as.data.table(data[conf_rows, ])
       data <- data[keep_rows, ]
+      if (!is.null(user_fold_ids)) {
+        user_fold_ids <- user_fold_ids[keep_rows]
+        if (length(unique(user_fold_ids)) < 2L) {
+          stop("Remaining non-holdout rows in 'fold_ids' must contain at least 2 distinct folds.")
+        }
+      }
       if (!is.null(adv_info) && length(adv_info$weights) >= max(keep_rows)) {
         adv_info$weights <- adv_info$weights[keep_rows]
       }
@@ -583,8 +598,13 @@ evolve_features <- function(data, target_col, task = "classification",
   island_shared_folds <- NULL
 
   if (evaluation_strategy == "cv") {
-    fold_ids <- .build_cv_folds(data, cv_folds, cv_strategy, time_col, group_col,
-                                target_col = target_col, task = task)
+    if (!is.null(user_fold_ids)) {
+      fold_ids <- as.integer(factor(user_fold_ids))
+      cv_folds <- length(unique(fold_ids))
+    } else {
+      fold_ids <- .build_cv_folds(data, cv_folds, cv_strategy, time_col, group_col,
+                                  target_col = target_col, task = task)
+    }
 
     if (row_split_islands) {
       island_shared_folds <- lapply(seq_len(islands), function(j) list())
@@ -604,10 +624,21 @@ evolve_features <- function(data, target_col, task = "classification",
       shared_folds <- .build_shared_folds(data, fold_ids)
     }
   } else if (evaluation_strategy == "metacv") {
-    metacv_parts <- build_metacv_partitions(data, islands, cv_strategy, time_col, group_col, verbose,
-                                            target_col = target_col, task = task)
-    fold_ids <- metacv_parts$fold_ids
-    island_shared_splits <- metacv_parts$island_shared_splits
+    if (!is.null(user_fold_ids)) {
+      fold_ids <- as.integer(factor(user_fold_ids))
+      if (length(unique(fold_ids)) != islands) {
+        stop(sprintf(
+          "Provided 'fold_ids' has %d unique folds, which must equal 'islands' (%d) for evaluation_strategy = 'metacv'.",
+          length(unique(fold_ids)), islands
+        ))
+      }
+      island_shared_splits <- .build_shared_folds(data, fold_ids)
+    } else {
+      metacv_parts <- build_metacv_partitions(data, islands, cv_strategy, time_col, group_col, verbose,
+                                              target_col = target_col, task = task)
+      fold_ids <- metacv_parts$fold_ids
+      island_shared_splits <- metacv_parts$island_shared_splits
+    }
     shared_splits <- NULL
   } else if (evaluation_strategy == "split") {
     if (is.null(split_ids)) {
@@ -1426,6 +1457,7 @@ evolve_features <- function(data, target_col, task = "classification",
       baseline_fitness = baseline_ind$fitness,
       island_baseline_inds = island_baseline_inds,
       best_ind_source = best_ind_source, oof_preds = oof_preds,
+      retain_fold_models = isTRUE(train_final_model) && isTRUE(bag_folds) && identical(evaluation_strategy, "cv") && is.null(confirmation_dt),
       seed = seed, ...
     )
     best_ind <- tune_res$best_ind
@@ -1521,40 +1553,46 @@ evolve_features <- function(data, target_col, task = "classification",
   }
 
   if (isTRUE(train_final_model)) {
-    if (verbose) {
-      message("Training final model on full dataset...")
+    skip_full <- isFALSE(fit_full_model) && isTRUE(bag_folds) &&
+      evaluation_strategy %in% c("cv", "metacv") && !is.null(fold_ids)
+    if (!skip_full) {
+      if (verbose) {
+        message("Training final model on full dataset...")
+      }
+      final_model_args <- .expand_evaluator_extra_args(best_evaluator, list(...))
+      if (evaluation_strategy == "split" && !is.null(split_ids_val) && "holdout" %in% split_ids_val) {
+        final_model_args <- .slice_offset_extra_args(final_model_args, tr_ho_idx, NULL, nrow(data))
+      }
+      total_data_size <- nrow(res_full$train)
+      training_size_eff <- if (!is.null(best_ind$train_size) && is.numeric(best_ind$train_size) && best_ind$train_size > 0) {
+        as.numeric(best_ind$train_size)
+      } else if (evaluation_strategy == "cv" && !is.null(cv_folds) && cv_folds > 1) {
+        round(total_data_size * (cv_folds - 1) / cv_folds)
+      } else if (!is.null(split_ratio) && length(split_ratio) >= 2) {
+        round(total_data_size * split_ratio[1] / sum(split_ratio[1:2]))
+      } else {
+        total_data_size
+      }
+      fit_res <- .fit_final_individual_model(
+        ind = best_ind, train_dt = res_full$train, target_col = target_col,
+        task = task, classes = classes, num_class = num_class,
+        metric = metric, evaluator = best_evaluator,
+        best_params = best_params, extra_args = final_model_args,
+        threads = threads, seed = seed, target_transform = target_transform,
+        training_size = training_size_eff,
+        oof_y = cal_y_val, oof_preds_trans = cal_val_preds_trans,
+        verbose = verbose, log_iterations = TRUE
+      )
+      full_cat_schema <- fit_res$cat_schema
+      if (!is.null(full_cat_schema)) {
+        best_ind$cat_schema <- full_cat_schema
+      }
+      best_model <- fit_res$model
+      target_transform_state <- fit_res$target_transform_state
+      target_iters <- fit_res$target_iters
+    } else if (verbose) {
+      message("Finalizing K-fold bagged model (skipping redundant full-data refit)...")
     }
-    final_model_args <- .expand_evaluator_extra_args(best_evaluator, list(...))
-    if (evaluation_strategy == "split" && !is.null(split_ids_val) && "holdout" %in% split_ids_val) {
-      final_model_args <- .slice_offset_extra_args(final_model_args, tr_ho_idx, NULL, nrow(data))
-    }
-    total_data_size <- nrow(res_full$train)
-    training_size_eff <- if (!is.null(best_ind$train_size) && is.numeric(best_ind$train_size) && best_ind$train_size > 0) {
-      as.numeric(best_ind$train_size)
-    } else if (evaluation_strategy == "cv" && !is.null(cv_folds) && cv_folds > 1) {
-      round(total_data_size * (cv_folds - 1) / cv_folds)
-    } else if (!is.null(split_ratio) && length(split_ratio) >= 2) {
-      round(total_data_size * split_ratio[1] / sum(split_ratio[1:2]))
-    } else {
-      total_data_size
-    }
-    fit_res <- .fit_final_individual_model(
-      ind = best_ind, train_dt = res_full$train, target_col = target_col,
-      task = task, classes = classes, num_class = num_class,
-      metric = metric, evaluator = best_evaluator,
-      best_params = best_params, extra_args = final_model_args,
-      threads = threads, seed = seed, target_transform = target_transform,
-      training_size = training_size_eff,
-      oof_y = cal_y_val, oof_preds_trans = cal_val_preds_trans,
-      verbose = verbose, log_iterations = TRUE
-    )
-    full_cat_schema <- fit_res$cat_schema
-    if (!is.null(full_cat_schema)) {
-      best_ind$cat_schema <- full_cat_schema
-    }
-    best_model <- fit_res$model
-    target_transform_state <- fit_res$target_transform_state
-    target_iters <- fit_res$target_iters
     if (isTRUE(bag_folds) && evaluation_strategy %in% c("cv", "metacv") && !is.null(fold_ids)) {
       if (!is.null(best_ind$fold_models) && length(best_ind$fold_models) == length(unique(fold_ids))) {
         if (verbose) {
@@ -1574,6 +1612,12 @@ evolve_features <- function(data, target_col, task = "classification",
           seed = seed, state_cache = state_cache, shared_full = shared_full,
           shared_folds = shared_folds, target_transform = target_transform, verbose = verbose
         )
+      }
+      if (skip_full && is.null(full_cat_schema) && !is.null(fold_models) && length(fold_models) > 0L) {
+        full_cat_schema <- fold_models[[1L]]$cat_schema
+        if (!is.null(full_cat_schema)) {
+          best_ind$cat_schema <- full_cat_schema
+        }
       }
     }
     best_ind$fold_models <- NULL
@@ -1712,7 +1756,23 @@ evolve_features <- function(data, target_col, task = "classification",
     calculate_headroom(island_best_fit, island_baselines_vec, task, metric = metric)
   } else NULL
 
-  island_bests_list <- if (exists("island_best_individual") && !is.null(island_best_individual)) island_best_individual else list(best_ind)
+  portfolio_extra <- if (islands == 1L && !is.null(best_ind$portfolio_inds) && length(best_ind$portfolio_inds) > 0L) {
+    pe <- best_ind$portfolio_inds
+    best_ind$portfolio_inds <- NULL
+    pe
+  } else {
+    NULL
+  }
+
+  island_bests_list <- if (exists("island_best_individual") && !is.null(island_best_individual) && islands > 1L) {
+    island_best_individual
+  } else if (!is.null(portfolio_extra)) {
+    c(list(best_ind), portfolio_extra)
+  } else if (exists("island_best_individual") && !is.null(island_best_individual)) {
+    island_best_individual
+  } else {
+    list(best_ind)
+  }
   for (idx in seq_along(island_bests_list)) {
     if (is.null(island_bests_list[[idx]]$extra_args)) {
       island_bests_list[[idx]]$extra_args <- extra_args_top

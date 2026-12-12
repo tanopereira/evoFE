@@ -28,5 +28,15 @@ utils::globalVariables(c(
   "x",           # target_encode by column
   "x_key",       # numeric_target_encode exact key column
   "x_joint",     # cat_interaction_target_encode
-  "y"            # target_encode target column
+  "y",           # target_encode target column
+  # transformers_encodings_target.R data.table NSE symbols
+  "f", "fg_sum", "fg_n", "g_oof", "y_clean", "y_obs", "f_sum", "f_n",
+  "i.sum_y", "i.n", "i.g_oof", "oof_sum", "oof_n", "oof_val",
+  ".y", ".cnt", ".sum_y", "fb_sum", "fb_n", "oof_b_sum", "oof_b_n",
+  "bin_oof", "i.bin_oof", "fe_sum", "fe_n", "yc", "yc_clean",
+  "sum_yc", "sum_yc2", "raw_sd", "f_s1", "f_s2", "i.sum_yc", "i.sum_yc2",
+  "oof_s1", "oof_s2", "g_sd_oof", "i.g_sd_oof", "sd_oof",
+  "f_tot_ev", "f_tot_nev", "f_ev", "f_nev", "i.n_events", "i.n_nonevents",
+  "oof_ev", "oof_nev", "i.f_tot_ev", "i.f_tot_nev", "oof_tot_ev", "oof_tot_nev",
+  "oof_woe", "ev", "nev"
 ))

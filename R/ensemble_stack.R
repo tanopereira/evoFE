@@ -131,11 +131,342 @@
   sqrt(as.numeric(group_sz))
 }
 
-#' Internal Non-Negative Elastic-Net Stacking Engine
+#' Exact Analytical-Gradient Regularized Simplex Stacker
 #'
-#' Fits a non-negative elastic-net meta-learner over out-of-fold island predictions
-#' and produces an honest nested cross-validated estimate of the deployed stacking
-#' procedure (scalar normalized island weights + weighted prediction averaging).
+#' Minimizes the empirical task loss (MSE or log-loss) over the unit simplex
+#' with collinearity-weighted L2 shrinkage toward uniform weights, choosing the
+#' regularization strength and checking uniform / single-best baselines via inner
+#' cross-validation.
+#'
+#' @keywords internal
+#' @noRd
+.fit_simplex_loss_weights <- function(y_clean, raw_clean, work_clean, task,
+                                      num_class = NULL, use_logit = FALSE,
+                                      alpha = 0.5, foldid = NULL, seed = NULL) {
+  M <- length(raw_clean)
+  if (M <= 1L) return(rep(1.0, M))
+  n_clean <- length(y_clean)
+  u0 <- rep(1.0 / M, M)
+
+  pen <- .compute_stack_penalty_factor(work_clean)
+  if (length(pen) != M || any(!is.finite(pen))) pen <- rep(1.0, M)
+
+  C <- if (identical(task, "multiclass")) {
+    if (!is.null(num_class)) as.integer(num_class) else ncol(raw_clean[[1L]])
+  } else {
+    NULL
+  }
+
+  # Build task-specific evaluator + exact gradient closures on arbitrary row subsets
+  if (identical(task, "regression")) {
+    y_num <- as.numeric(y_clean)
+    y_var <- max(1e-12, stats::var(y_num))
+    P_mat <- do.call(cbind, lapply(work_clean, as.numeric))
+
+    make_reg_stats <- function(idx) {
+      Ps <- P_mat[idx, , drop = FALSE]
+      ys <- y_num[idx]
+      ns <- length(ys)
+      list(G = crossprod(Ps) / ns, c = as.numeric(crossprod(Ps, ys)) / ns,
+           syy = mean(ys * ys), n = ns)
+    }
+    eval_stats_mse <- function(st, w) {
+      as.numeric(st$syy - 2.0 * sum(w * st$c) + crossprod(w, as.numeric(st$G %*% w)))
+    }
+    solve_gamma <- function(st, gamma) {
+      sp <- gamma * y_var * pen
+      fn <- function(u) {
+        ew <- exp(u - max(u))
+        w <- ew / sum(ew)
+        eval_stats_mse(st, w) + sum(sp * (w - u0)^2)
+      }
+      gr <- function(u) {
+        ew <- exp(u - max(u))
+        w <- ew / sum(ew)
+        gw <- 2.0 * (as.numeric(st$G %*% w) - st$c) + 2.0 * sp * (w - u0)
+        w * (gw - sum(w * gw))
+      }
+      opt <- tryCatch(
+        stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
+                     control = list(maxit = 200L, reltol = 1e-10)),
+        error = function(e) NULL
+      )
+      if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+        ew <- exp(opt$par - max(opt$par))
+        ew / sum(ew)
+      } else {
+        u0
+      }
+    }
+    gamma_grid <- c(0.0, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
+    full_st <- make_reg_stats(seq_len(n_clean))
+    loss_on_rows <- function(w, idx = NULL) {
+      if (is.null(idx)) return(eval_stats_mse(full_st, w))
+      eval_stats_mse(make_reg_stats(idx), w)
+    }
+    fit_on_rows <- function(idx, gamma) {
+      st <- if (is.null(idx)) full_st else make_reg_stats(idx)
+      solve_gamma(st, gamma)
+    }
+  } else if (identical(task, "classification")) {
+    y_num <- as.numeric(encode_binary_target(y_clean))
+    if (isTRUE(use_logit)) {
+      Z_mat <- do.call(cbind, lapply(work_clean, as.numeric))
+      eval_loss <- function(idx, w) {
+        eta <- as.numeric(Z_mat[idx, , drop = FALSE] %*% w)
+        mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - y_num[idx] * eta)
+      }
+      fit_on_rows <- function(idx, gamma) {
+        Zs <- Z_mat[idx, , drop = FALSE]
+        ys <- y_num[idx]
+        ns <- length(ys)
+        sp <- gamma * pen
+        fn <- function(u) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          eta <- as.numeric(Zs %*% w)
+          mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - ys * eta) + sum(sp * (w - u0)^2)
+        }
+        gr <- function(u) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          eta <- pmin(pmax(as.numeric(Zs %*% w), -35.0), 35.0)
+          p_hat <- stats::plogis(eta)
+          gw <- as.numeric(crossprod(Zs, p_hat - ys)) / ns + 2.0 * sp * (w - u0)
+          w * (gw - sum(w * gw))
+        }
+        opt <- tryCatch(
+          stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
+                       control = list(maxit = 200L, reltol = 1e-10)),
+          error = function(e) NULL
+        )
+        if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+          ew <- exp(opt$par - max(opt$par))
+          ew / sum(ew)
+        } else {
+          u0
+        }
+      }
+    } else {
+      P_mat <- do.call(cbind, lapply(raw_clean, function(p) {
+        pmin(pmax(as.numeric(p), 1e-7), 1.0 - 1e-7)
+      }))
+      eval_loss <- function(idx, w) {
+        ys <- y_num[idx]
+        ph <- pmin(pmax(as.numeric(P_mat[idx, , drop = FALSE] %*% w), 1e-7), 1.0 - 1e-7)
+        -mean(ys * log(ph) + (1.0 - ys) * log(1.0 - ph))
+      }
+      fit_on_rows <- function(idx, gamma) {
+        Ps <- P_mat[idx, , drop = FALSE]
+        ys <- y_num[idx]
+        ns <- length(ys)
+        sp <- gamma * pen
+        fn <- function(u) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          ph <- pmin(pmax(as.numeric(Ps %*% w), 1e-7), 1.0 - 1e-7)
+          -mean(ys * log(ph) + (1.0 - ys) * log(1.0 - ph)) + sum(sp * (w - u0)^2)
+        }
+        gr <- function(u) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          ph <- pmin(pmax(as.numeric(Ps %*% w), 1e-7), 1.0 - 1e-7)
+          r_vec <- (1.0 - ys) / (1.0 - ph) - ys / ph
+          gw <- as.numeric(crossprod(Ps, r_vec)) / ns + 2.0 * sp * (w - u0)
+          w * (gw - sum(w * gw))
+        }
+        opt <- tryCatch(
+          stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
+                       control = list(maxit = 200L, reltol = 1e-10)),
+          error = function(e) NULL
+        )
+        if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+          ew <- exp(opt$par - max(opt$par))
+          ew / sum(ew)
+        } else {
+          u0
+        }
+      }
+    }
+    gamma_grid <- c(0.0, 1e-4, 1e-3, 1e-2, 1e-1)
+    loss_on_rows <- function(w, idx = NULL) {
+      eval_loss(if (is.null(idx)) seq_len(n_clean) else idx, w)
+    }
+  } else {
+    y_col <- .encode_multiclass_zero_index(y_clean, C) + 1L
+    if (!isTRUE(use_logit)) {
+      T_mat <- matrix(1e-7, nrow = n_clean, ncol = M)
+      row_id_all <- cbind(seq_len(n_clean), y_col)
+      for (j in seq_len(M)) {
+        Pj <- raw_clean[[j]]
+        Pj <- pmax(Pj, 0.0)
+        rs <- rowSums(Pj)
+        pos <- is.finite(rs) & rs > 0.0
+        if (any(pos)) Pj[pos, ] <- Pj[pos, , drop = FALSE] / rs[pos]
+        if (any(!pos)) Pj[!pos, ] <- 1.0 / C
+        T_mat[, j] <- pmin(pmax(Pj[row_id_all], 1e-7), 1.0)
+      }
+      eval_loss <- function(idx, w) {
+        pt <- pmax(as.numeric(T_mat[idx, , drop = FALSE] %*% w), 1e-7)
+        -mean(log(pt))
+      }
+      fit_on_rows <- function(idx, gamma) {
+        Ts <- T_mat[idx, , drop = FALSE]
+        ns <- nrow(Ts)
+        sp <- gamma * pen
+        fn <- function(u) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          pt <- pmax(as.numeric(Ts %*% w), 1e-7)
+          -mean(log(pt)) + sum(sp * (w - u0)^2)
+        }
+        gr <- function(u) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          pt <- pmax(as.numeric(Ts %*% w), 1e-7)
+          gw <- -as.numeric(crossprod(Ts, 1.0 / pt)) / ns + 2.0 * sp * (w - u0)
+          w * (gw - sum(w * gw))
+        }
+        opt <- tryCatch(
+          stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
+                       control = list(maxit = 200L, reltol = 1e-10)),
+          error = function(e) NULL
+        )
+        if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+          ew <- exp(opt$par - max(opt$par))
+          ew / sum(ew)
+        } else {
+          u0
+        }
+      }
+    } else {
+      Z_mats <- work_clean
+      eval_loss <- function(idx, w) {
+        ns <- length(idx)
+        H <- matrix(0.0, nrow = ns, ncol = C)
+        for (j in seq_len(M)) {
+          if (w[j] > 0) H <- H + w[j] * Z_mats[[j]][idx, , drop = FALSE]
+        }
+        rmax <- H[cbind(seq_len(ns), max.col(H, ties.method = "first"))]
+        eh <- exp(H - rmax)
+        rs <- rowSums(eh)
+        idx_mat <- cbind(seq_len(ns), y_col[idx])
+        mean(rmax + log(rs) - H[idx_mat])
+      }
+      fit_on_rows <- function(idx, gamma) {
+        ns <- length(idx)
+        Z_flat <- vapply(Z_mats, function(Zm) as.numeric(Zm[idx, , drop = FALSE]), numeric(ns * C))
+        idx_mat <- cbind(seq_len(ns), y_col[idx])
+        sp <- gamma * pen
+        eval_nll_grad <- function(w) {
+          H <- matrix(as.numeric(Z_flat %*% w), nrow = ns, ncol = C)
+          rmax <- H[cbind(seq_len(ns), max.col(H, ties.method = "first"))]
+          eh <- exp(H - rmax)
+          rs <- rowSums(eh)
+          nll <- mean(rmax + log(rs) - H[idx_mat]) + sum(sp * (w - u0)^2)
+          D <- eh / rs
+          D[idx_mat] <- D[idx_mat] - 1.0
+          gw <- as.numeric(crossprod(Z_flat, as.numeric(D))) / ns + 2.0 * sp * (w - u0)
+          list(val = nll, gw = gw)
+        }
+        last_u <- NULL
+        last_res <- NULL
+        cache_u <- function(u) {
+          if (!identical(u, last_u)) {
+            ew <- exp(u - max(u))
+            w <- ew / sum(ew)
+            res <- eval_nll_grad(w)
+            res$w <- w
+            last_u <<- u
+            last_res <<- res
+          }
+          last_res
+        }
+        opt <- tryCatch(
+          stats::optim(
+            rep(0.0, M),
+            fn = function(u) cache_u(u)$val,
+            gr = function(u) {
+              cr <- cache_u(u)
+              cr$w * (cr$gw - sum(cr$w * cr$gw))
+            },
+            method = "BFGS",
+            control = list(maxit = 200L, reltol = 1e-10)
+          ),
+          error = function(e) NULL
+        )
+        if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+          ew <- exp(opt$par - max(opt$par))
+          ew / sum(ew)
+        } else {
+          u0
+        }
+      }
+    }
+    gamma_grid <- c(0.0, 1e-4, 1e-3, 1e-2, 1e-1)
+    loss_on_rows <- function(w, idx = NULL) {
+      eval_loss(if (is.null(idx)) seq_len(n_clean) else idx, w)
+    }
+  }
+
+  # Inner CV selection over regularization grid, uniform weights, and single-best corners
+  u_folds <- if (!is.null(foldid) && length(foldid) == n_clean) sort(unique(foldid)) else integer(0)
+  use_inner_cv <- length(u_folds) >= 2L && n_clean >= 6L
+
+  if (!use_inner_cv) {
+    w_best <- fit_on_rows(seq_len(n_clean), 1e-3)
+  } else {
+    fold_tr_idx <- lapply(u_folds, function(fk) which(foldid != fk))
+    fold_va_idx <- lapply(u_folds, function(fk) which(foldid == fk))
+    fold_wts <- vapply(fold_va_idx, length, integer(1L)) / n_clean
+
+    gamma_cv <- vapply(gamma_grid, function(gam) {
+      tot <- 0.0
+      for (fi in seq_along(u_folds)) {
+        wf <- fit_on_rows(fold_tr_idx[[fi]], gam)
+        tot <- tot + fold_wts[fi] * loss_on_rows(wf, fold_va_idx[[fi]])
+      }
+      if (is.finite(tot)) tot else Inf
+    }, numeric(1L))
+
+    best_g_idx <- which.min(gamma_cv)
+    best_gamma <- gamma_grid[best_g_idx]
+    best_gam_loss <- gamma_cv[best_g_idx]
+
+    # Compare directly against fixed uniform & single-best corners (zero variance)
+    full_loss_u0 <- loss_on_rows(u0)
+    solo_losses <- vapply(seq_len(M), function(j) {
+      ej <- numeric(M); ej[j] <- 1.0
+      loss_on_rows(ej)
+    }, numeric(1L))
+    best_solo_j <- which.min(solo_losses)
+    best_solo_loss <- solo_losses[best_solo_j]
+
+    if (is.finite(full_loss_u0) && full_loss_u0 <= best_gam_loss - 1e-12 && full_loss_u0 <= best_solo_loss) {
+      w_best <- u0
+    } else if (is.finite(best_solo_loss) && best_solo_loss < best_gam_loss - 1e-12 && best_solo_loss < full_loss_u0) {
+      w_best <- numeric(M); w_best[best_solo_j] <- 1.0
+    } else {
+      w_best <- fit_on_rows(seq_len(n_clean), best_gamma)
+    }
+  }
+
+  # Safe sparsity pruning of near-zero weights only when full-fit loss does not worsen
+  prune_thr <- if (alpha >= 0.5) 5e-3 else 1e-4
+  if (any(w_best > 0 & w_best < prune_thr) && any(w_best >= prune_thr)) {
+    w_sp <- ifelse(w_best < prune_thr, 0.0, w_best)
+    w_sp <- w_sp / sum(w_sp)
+    if (loss_on_rows(w_sp) <= loss_on_rows(w_best) + 1e-7) {
+      w_best <- w_sp
+    }
+  }
+  w_best
+}
+#' Internal Regularized Simplex Stacking Engine
+#'
+#' Fits a non-negative convex-combination meta-learner over out-of-fold island
+#' predictions and produces an honest nested cross-validated estimate of the
+#' deployed stacking procedure.
 #'
 #' @keywords internal
 #' @noRd
@@ -188,41 +519,11 @@
     }
   }
 
-  # Level-2 design matrix: one block of columns per candidate island
+  # Level-2 working predictions in prob or logit space
   preds_for_fit <- if (identical(resolved_space, "logit") && task %in% c("classification", "multiclass")) {
     lapply(val_preds_list, .prob_to_logit)
   } else {
     val_preds_list
-  }
-  blocks <- lapply(preds_for_fit, function(p) {
-    if (is.matrix(p)) p else matrix(p, ncol = 1)
-  })
-  block_ncols <- vapply(blocks, ncol, integer(1))
-  col_end <- cumsum(block_ncols)
-  col_start <- col_end - block_ncols + 1L
-
-  X_fit <- do.call(cbind, blocks)
-  X_fit[!is.finite(X_fit)] <- 0
-
-  cand_penalty <- .compute_stack_penalty_factor(preds_for_fit)
-  col_penalty <- rep(1.0, ncol(X_fit))
-  for (j in seq_len(n_candidates)) {
-    col_penalty[col_start[j]:col_end[j]] <- cand_penalty[j]
-  }
-  use_penalty_factor <- any(abs(col_penalty - 1.0) > 1e-12)
-
-  if (task == "regression") {
-    y_fit <- as.numeric(y_true)
-  } else {
-    lv <- if (!is.null(classes)) classes else sort(unique(as.character(y_true)))
-    # Multiclass/classification targets may arrive integer-encoded; map back to labels
-    y_lab <- if (is.numeric(y_true) && length(lv) > 0 &&
-                 all(stats::na.omit(y_true) %in% (seq_along(lv) - 1))) {
-      lv[as.integer(y_true) + 1]
-    } else {
-      as.character(y_true)
-    }
-    y_fit <- factor(y_lab, levels = lv)
   }
 
   # Nesting folds: reuse the evolution partition when provided, else internal balanced folds
@@ -236,40 +537,6 @@
   }
   nest_folds <- sort(unique(folds))
   k_fmt <- nchar(as.character(length(nest_folds)))
-
-  aggregate_weights <- function(fit) {
-    if (is.null(fit)) return(NULL)
-    raw_w <- if (fam == "multinomial") {
-      cls_coefs <- tryCatch(glmnet::coef.glmnet(fit, s = "lambda.min"), error = function(e) NULL)
-      if (is.null(cls_coefs)) return(NULL)
-      mat <- do.call(cbind, lapply(cls_coefs, function(m) as.numeric(m)[-1]))
-      mat <- pmax(mat, 0)
-      k_cls <- ncol(mat)
-      diag_w <- vapply(seq_len(n_candidates), function(j) {
-        cols_j <- col_start[j]:col_end[j]
-        k_use <- min(length(cols_j), k_cls)
-        if (k_use == 0L) return(0.0)
-        sum(vapply(seq_len(k_use), function(k) mat[cols_j[k], k], numeric(1))) / k_use
-      }, numeric(1))
-      if (sum(diag_w) > 0) {
-        diag_w
-      } else {
-        vapply(seq_len(n_candidates), function(j) {
-          sum(mat[col_start[j]:col_end[j], , drop = FALSE]) / k_cls
-        }, numeric(1))
-      }
-    } else {
-      cf <- tryCatch(as.numeric(glmnet::coef.glmnet(fit, s = "lambda.min"))[-1], error = function(e) NULL)
-      if (is.null(cf)) return(NULL)
-      cf <- pmax(cf, 0)
-      vapply(seq_len(n_candidates), function(j) sum(cf[col_start[j]:col_end[j]]), numeric(1))
-    }
-    total <- sum(raw_w)
-    if (!is.finite(total) || total <= 0) {
-      return(NULL)
-    }
-    stats::setNames(raw_w / total, candidate_names)
-  }
 
   blend_with <- function(w, rows = NULL) {
     preds_sub <- if (is.null(rows)) {
@@ -295,7 +562,7 @@
     stats::setNames(ifelse(candidate_names == best, 1, 0), candidate_names)
   }
 
-  # Class-balanced (or random, for regression) internal CV fold ids for cv.glmnet.
+  # Class-balanced (or random, for regression) deterministic internal CV fold ids
   sample_counter <- 0L
   seeded_sample <- function(...) {
     sample_counter <<- sample_counter + 1L
@@ -325,68 +592,7 @@
     fid
   }
 
-  fit_net <- function(rows) {
-    y_tr <- y_fit[rows]
-    if (fam != "gaussian") {
-      tab <- table(y_tr)
-      if (length(tab[tab > 0]) < 2L || any(tab[tab > 0] < 2L)) {
-        fit_direct <- tryCatch({
-          d_args <- list(
-            x = X_fit[rows, , drop = FALSE],
-            y = y_tr,
-            family = fam,
-            alpha = alpha,
-            standardize = TRUE,
-            lambda = 0.01
-          )
-          if (use_penalty_factor) d_args$penalty.factor <- col_penalty
-          if (fam != "multinomial") d_args$lower.limits <- 0
-          do.call(glmnet::glmnet, d_args)
-        }, error = function(e) NULL)
-        return(fit_direct)
-      }
-      nf <- max(3L, min(10L, length(rows) %/% 4L))
-      nf <- min(nf, min(tab[tab > 0]))
-      nf <- max(2L, min(nf, length(rows)))
-    } else {
-      nf <- max(3L, min(10L, length(rows) %/% 4L))
-      nf <- max(2L, min(nf, length(rows)))
-    }
-    args <- list(
-      x = X_fit[rows, , drop = FALSE],
-      y = y_tr,
-      family = fam,
-      alpha = alpha,
-      standardize = TRUE,
-      foldid = make_foldid(y_tr, nf)
-    )
-    if (use_penalty_factor) args$penalty.factor <- col_penalty
-    if (fam != "multinomial") args$lower.limits <- 0
-    tryCatch({
-      do.call(glmnet::cv.glmnet, args)
-    }, error = function(e) {
-      tryCatch({
-        fb_args <- list(
-          x = X_fit[rows, , drop = FALSE],
-          y = y_tr,
-          family = fam,
-          alpha = alpha,
-          standardize = TRUE,
-          lambda = 0.01
-        )
-        if (use_penalty_factor) fb_args$penalty.factor <- col_penalty
-        if (fam != "multinomial") fb_args$lower.limits <- 0
-        do.call(glmnet::glmnet, fb_args)
-      }, error = function(e2) NULL)
-    })
-  }
-
-  cm <- if (is.character(metric) && length(metric) == 1L) canonical_metric_name(metric, task) else NULL
-  use_metric_opt <- is.function(metric) || is.null(cm) ||
-    !((task == "regression" && cm %in% c("rmse", "r2", "cal_rmse")) ||
-      (task %in% c("classification", "multiclass") && cm %in% c("logloss", "ts_refinement")))
-
-  fit_metric_weights <- function(rows) {
+  extract_clean_subset <- function(rows) {
     y_sub <- if (is.matrix(y_true)) y_true[rows, , drop = FALSE] else y_true[rows]
     raw_sub <- lapply(val_preds_list, function(p) {
       if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows]
@@ -398,18 +604,27 @@
     for (pv in work_sub) {
       valid_sub <- valid_sub & (if (is.matrix(pv)) apply(is.finite(pv), 1L, all) else is.finite(pv))
     }
-    if (!any(valid_sub)) {
-      return(fallback_weights(rows))
-    }
+    if (!any(valid_sub)) return(NULL)
     if (!all(valid_sub)) {
-      y_clean <- if (is.matrix(y_sub)) y_sub[valid_sub, , drop = FALSE] else y_sub[valid_sub]
-      raw_clean <- lapply(raw_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub])
-      work_clean <- lapply(work_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub])
+      list(
+        y_clean = if (is.matrix(y_sub)) y_sub[valid_sub, , drop = FALSE] else y_sub[valid_sub],
+        raw_clean = lapply(raw_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub]),
+        work_clean = lapply(work_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub])
+      )
     } else {
-      y_clean <- y_sub
-      raw_clean <- raw_sub
-      work_clean <- work_sub
+      list(y_clean = y_sub, raw_clean = raw_sub, work_clean = work_sub)
     }
+  }
+
+  cm <- if (is.character(metric) && length(metric) == 1L) canonical_metric_name(metric, task) else NULL
+  use_metric_opt <- is.function(metric) || is.null(cm) ||
+    !((task == "regression" && cm %in% c("rmse", "r2", "cal_rmse")) ||
+      (task %in% c("classification", "multiclass") && cm %in% c("logloss", "ts_refinement")))
+
+  fit_metric_weights <- function(rows, sub) {
+    y_clean <- sub$y_clean
+    raw_clean <- sub$raw_clean
+    work_clean <- sub$work_clean
 
     w0 <- tryCatch({
       caruana_select(
@@ -514,16 +729,39 @@
   }
 
   fit_weights_fold <- function(rows) {
-    if (use_metric_opt) {
-      return(fit_metric_weights(rows))
+    sub <- extract_clean_subset(rows)
+    if (is.null(sub)) {
+      return(fallback_weights(rows))
     }
-    fit <- fit_net(rows)
-    w <- aggregate_weights(fit)
-    if (is.null(w)) fallback_weights(rows) else w
+    if (use_metric_opt) {
+      return(fit_metric_weights(rows, sub))
+    }
+    n_c <- length(sub$y_clean)
+    nf_in <- max(2L, min(5L, n_c %/% 4L))
+    inner_fid <- if (n_c >= 6L) make_foldid(sub$y_clean, nf_in) else NULL
+    w <- tryCatch(
+      .fit_simplex_loss_weights(
+        y_clean = sub$y_clean,
+        raw_clean = sub$raw_clean,
+        work_clean = sub$work_clean,
+        task = task,
+        num_class = num_class,
+        use_logit = identical(resolved_space, "logit") && task %in% c("classification", "multiclass"),
+        alpha = alpha,
+        foldid = inner_fid,
+        seed = seed
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(w) || length(w) != n_candidates || !all(is.finite(w)) || sum(w) <= 0) {
+      fallback_weights(rows)
+    } else {
+      stats::setNames(w / sum(w), candidate_names)
+    }
   }
 
   if (verbose) {
-    opt_label <- if (use_metric_opt) sprintf("metric-aware simplex (%s)", if (is.function(metric)) "custom" else metric) else sprintf("non-negative elastic net (alpha = %.2f)", alpha)
+    opt_label <- if (use_metric_opt) sprintf("metric-aware simplex (%s)", if (is.function(metric)) "custom" else metric) else sprintf("regularized simplex (space = %s)", resolved_space)
     message(sprintf("  Stacking %d island models with %s, nested over %d folds...",
                     n_candidates, opt_label, length(nest_folds)))
   }

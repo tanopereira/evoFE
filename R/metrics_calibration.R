@@ -161,6 +161,90 @@ make_calibration_eval_fn <- function(y_val, custom_eval_type, task = "classifica
   }
 }
 
+#' Fit a Post-Hoc Calibrator With Nested-CV Gate for Logloss
+#'
+#' For calibration-specific / threshold metrics, fits \code{fit_post_calibrator}
+#' directly. For \code{"logloss"} in classification or multiclass, validates
+#' temperature scaling via out-of-fold nested splits and returns a fitted
+#' calibrator only if it strictly improves out-of-fold log-loss.
+#'
+#' @keywords internal
+#' @noRd
+.fit_nested_gated_calibrator <- function(y_true, oof_preds, task = "classification",
+                                         metric = NULL, num_class = NULL,
+                                         fold_partition = NULL, threads = 1L) {
+  if (!is.character(metric) || length(metric) != 1L) {
+    return(NULL)
+  }
+  cm <- canonical_metric_name(metric, task)
+  if (cm %in% c("ts_refinement", "cal_rmse", "cal_mae", "f1", "mcc", "balanced_accuracy", "accuracy", "qwk")) {
+    return(fit_post_calibrator(y_true, oof_preds, task = task, metric = cm,
+                               num_class = num_class, threads = threads))
+  }
+  if (!identical(cm, "logloss") || !task %in% c("classification", "multiclass")) {
+    return(NULL)
+  }
+  n_obs <- length(y_true)
+  if (n_obs < 40L || is.null(oof_preds) || is.null(fold_partition) ||
+      length(fold_partition) != n_obs || anyNA(fold_partition)) {
+    return(NULL)
+  }
+  u_folds <- sort(unique(fold_partition))
+  if (length(u_folds) < 2L) return(NULL)
+
+  if (task == "multiclass") {
+    n_cls <- if (!is.null(num_class)) as.integer(num_class) else if (is.matrix(oof_preds)) ncol(oof_preds) else 0L
+    if (is.na(n_cls) || n_cls < 2L) return(NULL)
+    p_work <- if (is.matrix(oof_preds)) oof_preds else matrix(oof_preds, ncol = n_cls, byrow = FALSE)
+    if (nrow(p_work) != n_obs) return(NULL)
+    yt_work <- .encode_multiclass_zero_index(y_true, n_cls)
+    cal_oof <- matrix(NA_real_, nrow = n_obs, ncol = n_cls, dimnames = dimnames(p_work))
+  } else {
+    n_cls <- NULL
+    yt_work <- encode_binary_target(y_true)
+    p_work <- as.numeric(oof_preds)
+    if (length(p_work) != n_obs) return(NULL)
+    cal_oof <- numeric(n_obs)
+  }
+
+  slice_p <- function(x, idx) if (is.matrix(x)) x[idx, , drop = FALSE] else x[idx]
+  for (f in u_folds) {
+    tr <- which(fold_partition != f)
+    te <- which(fold_partition == f)
+    p_tr <- slice_p(p_work, tr)
+    p_te <- slice_p(p_work, te)
+    cal_f <- tryCatch(
+      fit_post_calibrator(yt_work[tr], p_tr, task = task, metric = "ts_refinement",
+                          num_class = n_cls, threads = threads),
+      error = function(e) NULL
+    )
+    p_cal_te <- if (!is.null(cal_f)) apply_post_calibrator(p_te, cal_f) else p_te
+    if (is.matrix(cal_oof)) {
+      cal_oof[te, ] <- p_cal_te
+    } else {
+      cal_oof[te] <- p_cal_te
+    }
+  }
+
+  raw_sc <- compute_metric(yt_work, p_work, task = task, metric = "logloss", num_class = n_cls, threads = threads)
+  cal_sc <- compute_metric(yt_work, cal_oof, task = task, metric = "logloss", num_class = n_cls, threads = threads)
+  if (!is.finite(raw_sc) || !is.finite(cal_sc) || cal_sc <= raw_sc + 1e-5) {
+    return(NULL)
+  }
+
+  full_cal <- tryCatch(
+    fit_post_calibrator(yt_work, p_work, task = task, metric = "ts_refinement",
+                        num_class = n_cls, threads = threads),
+    error = function(e) NULL
+  )
+  if (is.null(full_cal) || is.null(full_cal$beta) || !is.finite(full_cal$beta) ||
+      full_cal$beta < 0.25 || full_cal$beta > 4.0) {
+    return(NULL)
+  }
+  full_cal$nested_improvement <- cal_sc - raw_sc
+  full_cal
+}
+
 #' Fit a Post-Hoc Calibrator for Calibration-Refined Metrics
 #'
 #' Extracts the optimal temperature scaling parameter (\code{beta = 1 / T}) for

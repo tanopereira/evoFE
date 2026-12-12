@@ -1409,3 +1409,57 @@ test_that("glm_lgb evaluator fits cross-fitted GLM + shallow residual LightGBM a
   expect_equal(dim(p_mc), c(n_te, 3L))
   expect_true(all(abs(rowSums(p_mc) - 1.0) < 1e-5))
 })
+
+test_that("glm_lgb applies bounded OHE to non-ordinal categorical factors in regression and classification", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+  withr::local_seed(930)
+
+  lvls <- c("L0", "L1", "L2", "L3")
+  eff <- c(L0 = 4.0, L1 = -4.0, L2 = 4.0, L3 = -4.0)
+  mk_cat_df <- function(n) {
+    c1 <- factor(sample(lvls, n, replace = TRUE), levels = lvls)
+    x1 <- stats::rnorm(n)
+    data.frame(x1 = x1, cat = c1)
+  }
+
+  x_tr <- mk_cat_df(160L)
+  x_va <- mk_cat_df(60L)
+  x_te <- mk_cat_df(60L)
+  # Inject unseen factor level in test set to verify safe fallback encoding
+  x_te$cat <- factor(as.character(x_te$cat), levels = c(lvls, "L_UNSEEN"))
+  x_te$cat[1L:3L] <- "L_UNSEEN"
+
+  y_tr_r <- eff[as.character(x_tr$cat)] + 0.5 * x_tr$x1 + stats::rnorm(nrow(x_tr), sd = 0.25)
+  y_va_r <- eff[as.character(x_va$cat)] + 0.5 * x_va$x1 + stats::rnorm(nrow(x_va), sd = 0.25)
+
+  fit_r <- evo_evaluators$glm_lgb$train_func(
+    x_tr, y_tr_r, x_val = x_va, y_val = y_va_r,
+    task = "regression", nrounds = 30L, threads = 1L, compute_importances = TRUE
+  )
+  expect_true(isTRUE(fit_r$model$glm$active))
+  expect_false(is.null(fit_r$model$glm$ohe_state))
+  expect_gte(length(fit_r$model$glm$ohe_state$cat_cols), 1L)
+  expect_false(is.null(fit_r$importances))
+  expect_true("cat" %in% names(fit_r$importances))
+  expect_gt(fit_r$importances[["cat"]], 0.20)
+  p_r <- evo_evaluators$glm_lgb$predict_func(fit_r$model, x_te, task = "regression", threads = 1L)
+  expect_length(p_r, nrow(x_te))
+  expect_true(all(is.finite(p_r)))
+
+  y_tr_b <- as.integer((eff[as.character(x_tr$cat)] + 0.5 * x_tr$x1) > 0)
+  y_va_b <- as.integer((eff[as.character(x_va$cat)] + 0.5 * x_va$x1) > 0)
+  fit_b <- evo_evaluators$glm_lgb$train_func(
+    x_tr, y_tr_b, x_val = x_va, y_val = y_va_b,
+    task = "classification", nrounds = 30L, threads = 1L, compute_importances = FALSE
+  )
+  expect_true(isTRUE(fit_b$model$glm$active))
+  expect_gte(length(fit_b$model$glm$ohe_state$cat_cols), 1L)
+  p_b <- evo_evaluators$glm_lgb$predict_func(fit_b$model, x_te, task = "classification", threads = 1L)
+  expect_length(p_b, nrow(x_te))
+  expect_true(all(is.finite(p_b) & p_b >= 0 & p_b <= 1))
+  # Known-level holdout accuracy should be very high thanks to exact OHE linear offset
+  known_idx <- x_te$cat != "L_UNSEEN"
+  y_te_b_known <- as.integer((eff[as.character(x_te$cat[known_idx])] + 0.5 * x_te$x1[known_idx]) > 0)
+  expect_gt(mean((p_b[known_idx] > 0.5) == (y_te_b_known == 1L)), 0.85)
+})

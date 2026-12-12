@@ -3772,7 +3772,7 @@ test_that("Batch 3B: Stage 3 view parsimony, option preservation, OOF adversaria
     )
     expect_equal(getOption("evoFE.redundancy_cor_threshold"), 0.87)
     expect_equal(getOption("evoFE.importance_threshold"), 0.011)
-    expect_true(all(res_p$stage3_view_types %in% c("own", "mega", "mega_pruned")))
+    expect_true(all(res_p$stage3_view_types %in% c("raw", "own", "mega", "mega_pruned")))
   })
 
   # 2. Disjoint train vs test categories with identical marginal frequency detected by OOF test-rate encoding

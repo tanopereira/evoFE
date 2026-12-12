@@ -513,75 +513,178 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         }
 
         eval_entry <- get_evaluator(evaluator)
-        for (i in seq_along(valid_fold_data)) {
-          fd <- valid_fold_data[[i]]
-          orig_fi <- fd$fold_idx
-          res_m <- res_model$fold_res[[i]]
-          preds_trans <- res_m$predictions
-          preds <- preds_trans
-          tt_st <- if (!is.null(res_m$tt_state)) res_m$tt_state else fd$tt_state
-          if (use_tt && !is.null(tt_st)) {
-            if (length(fd$val_idx) == length(preds_trans)) {
-              oof_preds_trans[fd$val_idx] <- preds_trans
-            }
-            if (isTRUE(use_smear) && is.null(res_m$tt_state)) {
-              tt_st <- .estimate_model_train_smearing(
-                tt_st, evaluator, res_m$model, fd$x_train,
-                fd$y_train_raw, task = task, threads = threads
-              )
-            }
-            preds <- .invert_target_transform(preds_trans, tt_st, use_smearing = use_smear)
-          }
-          val_idx <- fd$val_idx
-
-          if (!is.null(res_m$importances)) {
-            fold_importances[[orig_fi]] <- res_m$importances
-          }
-
-          iter_val <- extract_best_iteration(res_m)
-          if (!is.null(iter_val)) {
-            fold_best_iters <- c(fold_best_iters, iter_val)
-          }
-
-          y_val_encoded <- if (task == "multiclass") {
-            as.integer(factor(fd$y_val_raw, levels = classes)) - 1
-          } else if (task == "classification") {
-            fd$y_val
+        assemble_fold_res <- function(fold_res_list, collect_imp = TRUE) {
+          m_vec <- rep(NA_real_, k_folds)
+          f_imp <- list()
+          f_bi <- integer(0)
+          ret_m <- if (keep_fold_models) vector("list", k_folds) else NULL
+          op <- if (task == "multiclass") {
+            matrix(NA_real_, nrow = n_total, ncol = num_class)
           } else {
-            fd$y_val_raw
+            rep(NA_real_, n_total)
           }
-          metrics[orig_fi] <- if (!use_tt && !is.null(res_m$score) && is.finite(res_m$score)) {
-            res_m$score
+          oy <- if (task == "multiclass") {
+            integer(n_total)
           } else {
-            compute_metric(y_val_encoded, preds, task, metric, num_class, threads = threads)
+            vector(mode = typeof(dt[[target_col]]), length = n_total)
           }
-          if (task == "multiclass") {
-            if (length(val_idx) == length(y_val_encoded)) {
-              if (is.matrix(preds)) {
-                oof_preds[val_idx, ] <- preds
-              } else {
-                oof_preds[val_idx, ] <- matrix(preds, ncol = num_class, byrow = FALSE)
+          op_tr <- if (use_tt) rep(NA_real_, n_total) else NULL
+
+          for (i in seq_along(valid_fold_data)) {
+            fd <- valid_fold_data[[i]]
+            orig_fi <- fd$fold_idx
+            res_m <- fold_res_list[[i]]
+            if (is.null(res_m) || is.null(res_m$predictions)) next
+            preds_trans <- res_m$predictions
+            preds <- preds_trans
+            tt_st <- if (!is.null(res_m$tt_state)) res_m$tt_state else fd$tt_state
+            if (use_tt && !is.null(tt_st)) {
+              if (length(fd$val_idx) == length(preds_trans)) {
+                op_tr[fd$val_idx] <- preds_trans
               }
-              oof_y[val_idx] <- y_val_encoded
+              if (isTRUE(use_smear) && is.null(res_m$tt_state)) {
+                tt_st <- .estimate_model_train_smearing(
+                  tt_st, evaluator, res_m$model, fd$x_train,
+                  fd$y_train_raw, task = task, threads = threads
+                )
+              }
+              preds <- .invert_target_transform(preds_trans, tt_st, use_smearing = use_smear)
             }
-          } else if (length(val_idx) == length(preds)) {
-            oof_preds[val_idx] <- preds
-            oof_y[val_idx] <- y_val_encoded
+            val_idx <- fd$val_idx
+            if (isTRUE(collect_imp) && !is.null(res_m$importances)) {
+              f_imp[[orig_fi]] <- res_m$importances
+            }
+            iter_val <- extract_best_iteration(res_m)
+            if (!is.null(iter_val)) {
+              f_bi <- c(f_bi, iter_val)
+            }
+            y_val_encoded <- if (task == "multiclass") {
+              as.integer(factor(fd$y_val_raw, levels = classes)) - 1
+            } else if (task == "classification") {
+              fd$y_val
+            } else {
+              fd$y_val_raw
+            }
+            m_vec[orig_fi] <- if (!use_tt && !is.null(res_m$score) && is.finite(res_m$score)) {
+              res_m$score
+            } else {
+              compute_metric(y_val_encoded, preds, task, metric, num_class, threads = threads)
+            }
+            if (task == "multiclass") {
+              if (length(val_idx) == length(y_val_encoded)) {
+                if (is.matrix(preds)) {
+                  op[val_idx, ] <- preds
+                } else {
+                  op[val_idx, ] <- matrix(preds, ncol = num_class, byrow = FALSE)
+                }
+                oy[val_idx] <- y_val_encoded
+              }
+            } else if (length(val_idx) == length(preds)) {
+              op[val_idx] <- preds
+              oy[val_idx] <- y_val_encoded
+            }
+            if (keep_fold_models && !is.null(res_m$model) && !is.null(fd$ind_f)) {
+              ret_m[[orig_fi]] <- list(
+                ind = fd$ind_f,
+                model = res_m$model,
+                evaluator = unwrap_evaluator(evaluator),
+                best_iteration = iter_val,
+                cat_schema = fd$cat_schema,
+                target_transform_state = tt_st,
+                use_smearing = use_smear
+              )
+            } else if (!is.null(eval_entry$cleanup_func) && !is.null(res_m$model)) {
+              eval_entry$cleanup_func(res_m$model)
+            }
           }
+          fin_m <- m_vec[!is.na(m_vec)]
+          list(
+            metrics = m_vec,
+            raw_score = if (length(fin_m) == 0L) -Inf else mean(fin_m),
+            oof_preds = op,
+            oof_preds_trans = op_tr,
+            oof_y = oy,
+            fold_importances = f_imp,
+            fold_best_iters = f_bi,
+            retained_models = ret_m
+          )
+        }
 
-          if (keep_fold_models && !is.null(res_m$model) && !is.null(fd$ind_f)) {
-            retained_models[[orig_fi]] <- list(
-              ind = fd$ind_f,
-              model = res_m$model,
-              evaluator = unwrap_evaluator(evaluator),
-              best_iteration = iter_val,
-              cat_schema = fd$cat_schema,
-              target_transform_state = tt_st,
-              use_smearing = use_smear
-            )
-          } else if (!is.null(eval_entry$cleanup_func) && !is.null(res_m$model)) {
-            eval_entry$cleanup_func(res_m$model)
+        primary_asm <- assemble_fold_res(res_model$fold_res, collect_imp = TRUE)
+        metrics <- primary_asm$metrics
+        oof_preds <- primary_asm$oof_preds
+        oof_preds_trans <- primary_asm$oof_preds_trans
+        oof_y <- primary_asm$oof_y
+        fold_importances <- primary_asm$fold_importances
+        fold_best_iters <- primary_asm$fold_best_iters
+        retained_models <- primary_asm$retained_models
+
+        portfolio_inds <- NULL
+        if (!is.null(res_model$top_k_configs) && length(res_model$top_k_configs) >= 2L) {
+          accepted_oofs <- list(as.numeric(oof_preds))
+          extra_list <- list()
+          for (rk in seq.int(2L, length(res_model$top_k_configs))) {
+            cfg_r <- res_model$top_k_configs[[rk]]
+            fr_r <- cfg_r$fold_res
+            cleanup_fr <- function(fl) {
+              if (!is.null(fl) && !is.null(eval_entry$cleanup_func)) {
+                for (item in fl) {
+                  if (!is.null(item$model)) tryCatch(eval_entry$cleanup_func(item$model), error = function(e) NULL)
+                }
+              }
+            }
+            if (is.null(fr_r) || length(fr_r) != length(valid_fold_data) ||
+                any(vapply(fr_r, is.null, logical(1L)))) {
+              cleanup_fr(fr_r)
+              next
+            }
+            asm_r <- assemble_fold_res(fr_r, collect_imp = FALSE)
+            corr_ok <- is.finite(asm_r$raw_score) && all(is.finite(asm_r$oof_preds))
+            if (corr_ok) {
+              v_new <- as.numeric(asm_r$oof_preds)
+              if (length(v_new) < 3L || stats::sd(v_new) <= 1e-12) {
+                corr_ok <- FALSE
+              } else {
+                for (v_prev in accepted_oofs) {
+                  c_val <- suppressWarnings(stats::cor(v_new, v_prev))
+                  if (!is.finite(c_val) || c_val >= 0.999) {
+                    corr_ok <- FALSE
+                    break
+                  }
+                }
+              }
+            }
+            if (!corr_ok) {
+              if (keep_fold_models && !is.null(asm_r$retained_models)) {
+                cleanup_fr(asm_r$retained_models)
+              }
+              next
+            }
+            p_ind <- ind
+            p_ind$best_params <- cfg_r$params
+            if (!is.null(cfg_r$best_lambda) && is.numeric(cfg_r$best_lambda) &&
+                length(cfg_r$best_lambda) == 1L && is.finite(cfg_r$best_lambda) && cfg_r$best_lambda > 0) {
+              if (is.null(p_ind$best_params)) p_ind$best_params <- list()
+              if (is.null(p_ind$best_params$lambda)) p_ind$best_params$lambda <- as.numeric(cfg_r$best_lambda)
+            }
+            p_ind$evaluator <- evaluator
+            p_ind$fold_metrics <- asm_r$metrics
+            p_ind$raw_fitness <- asm_r$raw_score
+            p_ind$fitness <- asm_r$raw_score
+            p_ind$penalty <- 0.0
+            p_ind$val_preds <- asm_r$oof_preds
+            p_ind$val_preds_trans <- asm_r$oof_preds_trans
+            p_ind$y_val <- asm_r$oof_y
+            p_ind$best_iteration <- if (length(asm_r$fold_best_iters) > 0L) as.integer(round(mean(asm_r$fold_best_iters))) else NULL
+            if (keep_fold_models) {
+              p_ind$fold_models <- asm_r$retained_models[!vapply(asm_r$retained_models, is.null, logical(1L))]
+            }
+            p_ind$portfolio_inds <- NULL
+            p_ind$holdout_fitness <- NULL
+            accepted_oofs[[length(accepted_oofs) + 1L]] <- as.numeric(asm_r$oof_preds)
+            extra_list[[length(extra_list) + 1L]] <- p_ind
           }
+          if (length(extra_list) > 0L) portfolio_inds <- extra_list
         }
       }
     }
@@ -658,6 +761,14 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 
     if (keep_fold_models) {
       ind$fold_models <- retained_models[!vapply(retained_models, is.null, logical(1))]
+    }
+    if (exists("portfolio_inds", inherits = FALSE) && !is.null(portfolio_inds) && length(portfolio_inds) > 0L) {
+      for (pi_idx in seq_along(portfolio_inds)) {
+        portfolio_inds[[pi_idx]]$genes <- ind$genes
+        portfolio_inds[[pi_idx]]$cat_schema <- ind$cat_schema
+        portfolio_inds[[pi_idx]]$train_size <- ind$train_size
+      }
+      ind$portfolio_inds <- portfolio_inds
     }
     ind$holdout_fitness <- NULL
   }

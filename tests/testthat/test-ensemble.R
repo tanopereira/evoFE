@@ -908,6 +908,168 @@ test_that("LAPS pair lookahead, D1 correlation penalty scaling, and as_oof_recip
   expect_true(all(is.finite(p_ext)))
 })
 
+test_that("analytical simplex stacker produces valid weights across regression, binary, and multiclass", {
+  withr::local_seed(921)
+  n <- 150L
+  folds <- rep(1:3, length.out = n)
+
+  # 1. Regression (including a collinear duplicate model)
+  x <- matrix(stats::rnorm(n * 3L), ncol = 3L)
+  y_reg <- 2.0 * x[, 1] - 1.5 * x[, 2] + stats::rnorm(n, sd = 0.25)
+  p1 <- 2.0 * x[, 1] + stats::rnorm(n, sd = 0.6)
+  p2 <- 2.0 * x[, 1] - 1.5 * x[, 2] + stats::rnorm(n, sd = 0.15)
+  p3 <- p2 + stats::rnorm(n, sd = 1e-4)
+
+  w_reg <- evoFE:::.fit_simplex_loss_weights(
+    y_clean = y_reg,
+    raw_clean = list(m1 = p1, m2 = p2, m3 = p3),
+    work_clean = list(m1 = p1, m2 = p2, m3 = p3),
+    task = "regression",
+    foldid = folds,
+    seed = 1L
+  )
+  expect_length(w_reg, 3L)
+  expect_true(all(is.finite(w_reg) & w_reg >= -1e-12))
+  expect_equal(sum(w_reg), 1.0, tolerance = 1e-6)
+  expect_lt(w_reg[1L], 0.25)
+
+  # 2. Binary classification (prob and logit)
+  eta <- 1.6 * x[, 1] - 1.2 * x[, 2]
+  y_bin <- stats::rbinom(n, 1L, stats::plogis(eta))
+  pb1 <- stats::plogis(0.4 * eta)
+  pb2 <- stats::plogis(0.95 * eta + stats::rnorm(n, sd = 0.2))
+  eps <- 1e-6
+  lb1 <- stats::qlogis(pmin(pmax(pb1, eps), 1 - eps))
+  lb2 <- stats::qlogis(pmin(pmax(pb2, eps), 1 - eps))
+
+  w_bin_prob <- evoFE:::.fit_simplex_loss_weights(
+    y_clean = y_bin, raw_clean = list(a = pb1, b = pb2), work_clean = list(a = pb1, b = pb2),
+    task = "classification", use_logit = FALSE, foldid = folds, seed = 2L
+  )
+  w_bin_logit <- evoFE:::.fit_simplex_loss_weights(
+    y_clean = y_bin, raw_clean = list(a = pb1, b = pb2), work_clean = list(a = lb1, b = lb2),
+    task = "classification", use_logit = TRUE, foldid = folds, seed = 2L
+  )
+  expect_equal(sum(w_bin_prob), 1.0, tolerance = 1e-6)
+  expect_equal(sum(w_bin_logit), 1.0, tolerance = 1e-6)
+  expect_true(all(w_bin_prob >= -1e-12) && all(w_bin_logit >= -1e-12))
+  expect_gt(w_bin_logit[2L], w_bin_logit[1L])
+
+  # 3. Multiclass classification (prob and logit)
+  Z <- cbind(x[, 1], x[, 2], -x[, 1] - 0.5 * x[, 2])
+  softmax <- function(M) {
+    Ms <- M - apply(M, 1L, max)
+    E <- exp(Ms)
+    E / rowSums(E)
+  }
+  P_true <- softmax(1.5 * Z)
+  y_mc <- apply(P_true, 1L, function(pr) sample.int(3L, 1L, prob = pr)) - 1L
+  Pm1 <- softmax(0.2 * Z)
+  Pm2 <- softmax(1.3 * Z)
+  Lm1 <- log(pmax(Pm1, eps)); Lm2 <- log(pmax(Pm2, eps))
+
+  w_mc_prob <- evoFE:::.fit_simplex_loss_weights(
+    y_clean = y_mc, raw_clean = list(a = Pm1, b = Pm2), work_clean = list(a = Pm1, b = Pm2),
+    task = "multiclass", num_class = 3L, use_logit = FALSE, foldid = folds, seed = 3L
+  )
+  w_mc_logit <- evoFE:::.fit_simplex_loss_weights(
+    y_clean = y_mc, raw_clean = list(a = Pm1, b = Pm2), work_clean = list(a = Lm1, b = Lm2),
+    task = "multiclass", num_class = 3L, use_logit = TRUE, foldid = folds, seed = 3L
+  )
+  expect_equal(sum(w_mc_prob), 1.0, tolerance = 1e-6)
+  expect_equal(sum(w_mc_logit), 1.0, tolerance = 1e-6)
+  expect_gt(w_mc_logit[2L], w_mc_logit[1L])
+})
+
+test_that("nested-CV-gated logloss calibrator helps overconfident predictions and skips calibrated ones", {
+  withr::local_seed(922)
+  n <- 300L
+  folds <- rep(1:5, length.out = n)
+  eta <- stats::rnorm(n, sd = 1.2)
+  p_true <- stats::plogis(eta)
+  y_bin <- stats::rbinom(n, 1L, p_true)
+
+  # Overconfident predictions (true beta ~= 0.25-0.4) -> should fit calibrator with beta < 1
+  p_over <- stats::plogis(3.2 * eta)
+  cal_over <- evoFE:::.fit_nested_gated_calibrator(
+    y_true = y_bin, oof_preds = p_over, task = "classification",
+    metric = "logloss", fold_partition = folds
+  )
+  expect_false(is.null(cal_over))
+  expect_lt(cal_over$beta, 0.7)
+  expect_gt(cal_over$nested_improvement, 1e-4)
+
+  # Well-calibrated predictions -> nested OOF gain <= 1e-5 so returns NULL
+  cal_ok <- evoFE:::.fit_nested_gated_calibrator(
+    y_true = y_bin, oof_preds = p_true, task = "classification",
+    metric = "logloss", fold_partition = folds
+  )
+  expect_null(cal_ok)
+
+  # Multiclass overconfident check
+  Z <- cbind(stats::rnorm(n), stats::rnorm(n), stats::rnorm(n))
+  softmax <- function(M) { Ms <- M - apply(M, 1L, max); E <- exp(Ms); E / rowSums(E) }
+  P_true <- softmax(1.0 * Z)
+  y_mc <- apply(P_true, 1L, function(pr) sample.int(3L, 1L, prob = pr)) - 1L
+  P_over <- softmax(3.0 * Z)
+  cal_mc <- evoFE:::.fit_nested_gated_calibrator(
+    y_true = y_mc, oof_preds = P_over, task = "multiclass",
+    metric = "logloss", num_class = 3L, fold_partition = folds
+  )
+  expect_false(is.null(cal_mc))
+  expect_lt(cal_mc$beta, 0.7)
+})
+
+test_that("same-gene different-best_params portfolio members keep isolated pre-trained fold_models", {
+  skip_if_not_installed("glmnet")
+  withr::local_seed(923)
+  n <- 60L
+  df <- data.table::data.table(x1 = stats::rnorm(n), x2 = stats::rnorm(n))
+  df[, y := 2.0 * x1 - x2 + stats::rnorm(n, sd = 0.2)]
+  folds <- rep(1:2, length.out = n)
+
+  ind_best <- create_individual(genes = list(), numeric_cols = c("x1", "x2"), all_numeric_cols = c("x1", "x2"))
+  ind_best$evaluator <- "lm"
+  ind_best$best_params <- list(alpha = 0.1)
+  ind_best$y_val <- df$y
+  fm_best <- evoFE:::.fit_fold_models_bag(
+    ind = ind_best, data_dt = df, fold_ids = folds, target_col = "y",
+    task = "regression", evaluator = "lm", best_params = ind_best$best_params, threads = 1L, verbose = FALSE
+  )
+  ind_best$fold_models <- fm_best
+  ind_best$val_preds <- df$y + stats::rnorm(n, sd = 0.2)
+
+  ind_port <- ind_best
+  ind_port$best_params <- list(alpha = 0.9)
+  fm_port <- evoFE:::.fit_fold_models_bag(
+    ind = ind_port, data_dt = df, fold_ids = folds, target_col = "y",
+    task = "regression", evaluator = "lm", best_params = ind_port$best_params, threads = 1L, verbose = FALSE
+  )
+  ind_port$fold_models <- fm_port
+  ind_port$val_preds <- df$y + stats::rnorm(n, sd = 0.25)
+
+  rec <- structure(
+    list(
+      best_individual = ind_best,
+      island_bests = list(ind_best, ind_port),
+      evaluator = "lm",
+      task = "regression",
+      target_col = "y",
+      metric = "rmse",
+      fold_ids = folds,
+      fold_models = fm_best,
+      bag_folds = TRUE,
+      threads = 1L
+    ),
+    class = "evo_recipe"
+  )
+
+  ens <- ensemble_islands(rec, df, method = "equal", bag_folds = TRUE, verbose = FALSE)
+  expect_length(ens$active_fold_models, 2L)
+  expect_identical(ens$active_recipes[[1L]]$best_params, list(alpha = 0.1))
+  expect_identical(ens$active_recipes[[2L]]$best_params, list(alpha = 0.9))
+})
+
 
 
 

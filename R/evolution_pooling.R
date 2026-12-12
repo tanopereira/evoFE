@@ -585,14 +585,19 @@ confirm_top_k_candidates <- function(confirm_top_k, best_ind, pop = NULL,
                                 threads, metric, complexity_penalty,
                                 complexity_mode, complexity_floor,
                                 complexity_target, base_fit, running_best,
-                                extra_args) {
+                                extra_args, retain_fold_models = FALSE) {
+  keep_folds_eff <- isTRUE(retain_fold_models) && identical(eval_strat, "cv")
   cache_key <- paste0(target_ev, "::", individual_to_cache_key(ind))
   if (!is.null(tune_cache[[cache_key]])) {
-    return(tune_cache[[cache_key]])
+    cached_t <- tune_cache[[cache_key]]
+    if (!keep_folds_eff || (!is.null(cached_t$fold_models) && length(cached_t$fold_models) > 0L)) {
+      return(cached_t)
+    }
   }
 
   has_params <- !is.null(ind$best_params) && length(ind$best_params) > 0L
-  if (identical(target_ev, curr_ev) && has_params) {
+  if (identical(target_ev, curr_ev) && has_params &&
+      (!keep_folds_eff || (!is.null(ind$fold_models) && length(ind$fold_models) > 0L))) {
     ind$evaluator <- target_ev
     tune_cache[[cache_key]] <- ind
     return(ind)
@@ -606,6 +611,8 @@ confirm_top_k_candidates <- function(confirm_top_k, best_ind, pop = NULL,
   ind_clean$val_preds <- NULL
   ind_clean$val_preds_trans <- NULL
   ind_clean$y_val <- NULL
+  ind_clean$fold_models <- NULL
+  ind_clean$portfolio_inds <- NULL
 
   ind_tuned <- do.call(evaluate_fitness, .merge_call_args(
     list(
@@ -627,7 +634,8 @@ confirm_top_k_candidates <- function(confirm_top_k, best_ind, pop = NULL,
       complexity_target = complexity_target,
       baseline_fitness = base_fit,
       running_best_fitness = running_best,
-      n_samples = nrow(data)
+      n_samples = nrow(data),
+      retain_fold_models = keep_folds_eff
     ),
     extra_args
   ))
@@ -658,6 +666,7 @@ tune_final_island_winners <- function(tune_final, best_ind, island_best_individu
                                       complexity_floor = 0.20, complexity_target = "all_features",
                                       baseline_fitness = NULL, island_baseline_inds = NULL,
                                       best_ind_source = "Island 1", oof_preds = NULL,
+                                      retain_fold_models = FALSE,
                                       seed = NULL, ...) {
   if (identical(tune_final, "none")) {
     return(list(
@@ -708,7 +717,8 @@ tune_final_island_winners <- function(tune_final, best_ind, island_best_individu
         state_cache = state_cache, threads = threads, metric = metric,
         complexity_penalty = complexity_penalty, complexity_mode = complexity_mode,
         complexity_floor = complexity_floor, complexity_target = complexity_target,
-        base_fit = base_j, running_best = ind_j$fitness, extra_args = extra_args
+        base_fit = base_j, running_best = ind_j$fitness, extra_args = extra_args,
+        retain_fold_models = retain_fold_models
       )
       tuned_islands[[j]] <- ind_j_tuned
       tuned_fits[j] <- if (!is.null(ind_j_tuned$fitness) && is.finite(ind_j_tuned$fitness)) ind_j_tuned$fitness else -Inf
@@ -731,7 +741,8 @@ tune_final_island_winners <- function(tune_final, best_ind, island_best_individu
       state_cache = state_cache, threads = threads, metric = metric,
       complexity_penalty = complexity_penalty, complexity_mode = complexity_mode,
       complexity_floor = complexity_floor, complexity_target = complexity_target,
-      base_fit = baseline_fitness, running_best = best_ind$fitness, extra_args = extra_args
+      base_fit = baseline_fitness, running_best = best_ind$fitness, extra_args = extra_args,
+      retain_fold_models = retain_fold_models
     )
 
     win_isl_idx <- which.max(tuned_fits)
@@ -755,7 +766,8 @@ tune_final_island_winners <- function(tune_final, best_ind, island_best_individu
       state_cache = state_cache, threads = threads, metric = metric,
       complexity_penalty = complexity_penalty, complexity_mode = complexity_mode,
       complexity_floor = complexity_floor, complexity_target = complexity_target,
-      base_fit = baseline_fitness, running_best = best_ind$fitness, extra_args = extra_args
+      base_fit = baseline_fitness, running_best = best_ind$fitness, extra_args = extra_args,
+      retain_fold_models = retain_fold_models
     )
     if (!is.null(island_best_individual) && length(island_best_individual) == 1L) {
       island_best_individual[[1L]] <- tuned_best

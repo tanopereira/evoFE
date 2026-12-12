@@ -794,7 +794,7 @@ test_that("run_competition_pipeline preserves _mbo in Stage 2, selects Stage 3 v
   expect_true(is.list(res$stage3_views))
   expect_equal(names(res$stage3_views), c("lm_mbo", "realmlp"))
   expect_equal(names(res$stage3_view_types), c("lm_mbo", "realmlp"))
-  expect_true(all(res$stage3_view_types %in% c("own", "mega", "mega_pruned")))
+  expect_true(all(res$stage3_view_types %in% c("raw", "own", "mega", "mega_pruned")))
   for (ev in c("lm_mbo", "realmlp")) {
     s4_feats <- extract_individual_features(res$stage4_recipes[[ev]]$best_individual, target_col = "y", unique = TRUE)
     expect_true(all(s4_feats %in% res$stage3_views[[ev]]$cols))
@@ -1134,8 +1134,26 @@ test_that("train_final_model = FALSE and train_models = FALSE skip throwaway Sta
   expect_null(pipe$stage2_recipes[["lightgbm"]]$fold_models)
   expect_s3_class(pipe$scout_ensemble, "evo_ensemble")
   expect_length(pipe$scout_ensemble$active_models, 0L)
-  expect_false(is.null(pipe$stage4_recipes[["lm"]]$best_model))
-  expect_false(is.null(pipe$stage4_recipes[["lightgbm"]]$best_model))
+  expect_null(pipe$stage4_recipes[["lm"]]$best_model)
+  expect_length(pipe$stage4_recipes[["lm"]]$fold_models, 2L)
+  expect_null(pipe$stage4_recipes[["lightgbm"]]$best_model)
+  expect_length(pipe$stage4_recipes[["lightgbm"]]$fold_models, 2L)
+  pipe_full <- run_competition_pipeline(
+    train = train_dt,
+    test = test_dt,
+    target_col = "y",
+    task = "classification",
+    evaluators = "lm",
+    islands_per_evaluator = 1L,
+    preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 2L),
+    cv_folds = 2L,
+    bag_folds = FALSE,
+    threads = 1L,
+    seed = 717L,
+    verbose = FALSE
+  )
+  expect_false(is.null(pipe_full$stage4_recipes[["lm"]]$best_model))
   expect_length(pipe$predictions, n_te)
   expect_true(all(is.finite(pipe$predictions)))
 })
@@ -1628,6 +1646,192 @@ test_that("glm_lgb forwards best_iteration when early stopping triggers", {
   )
   expect_true(!is.null(fit$best_iteration))
   expect_true(is.integer(fit$best_iteration) && fit$best_iteration >= 1L && fit$best_iteration <= 200L)
+})
+
+test_that(".required_tuner_packages gates only required packages per strategy", {
+  expect_identical(evoFE:::.required_tuner_packages("bhbo"), "paradox")
+  expect_identical(evoFE:::.required_tuner_packages("mbo"), c("mlr3mbo", "paradox", "bbotk"))
+})
+
+test_that("Stage 3 unsupervised refit populates state and responds to transductive unlabeled data", {
+  withr::local_seed(911)
+  n_tr <- 60L
+  n_te <- 30L
+  dt_tr <- data.table::data.table(
+    x1 = stats::rnorm(n_tr),
+    x2 = stats::rnorm(n_tr)
+  )
+  dt_te_base <- data.table::data.table(
+    x1 = stats::rnorm(n_te),
+    x2 = stats::rnorm(n_te)
+  )
+  dt_te_shift <- data.table::data.table(
+    x1 = dt_te_base$x1 + 40.0,
+    x2 = dt_te_base$x2 - 25.0
+  )
+
+  g_pca <- create_gene("pca", c("x1", "x2"))
+  ind_raw <- create_individual(
+    genes = list(g_pca),
+    numeric_cols = c("x1", "x2"),
+    all_numeric_cols = c("x1", "x2")
+  )
+  pool_base <- data.table::rbindlist(list(dt_tr, dt_te_base))
+  pool_shift <- data.table::rbindlist(list(dt_tr, dt_te_shift))
+
+  res_base <- apply_individual(
+    evoFE:::strip_individual_state(ind_raw, keep_unsupervised = FALSE),
+    data.table::copy(pool_base),
+    target_col = NULL,
+    full_data = data.table::copy(pool_base),
+    global_unsupervised = TRUE,
+    validate_genes = FALSE
+  )
+  res_shift <- apply_individual(
+    evoFE:::strip_individual_state(ind_raw, keep_unsupervised = FALSE),
+    data.table::copy(pool_shift),
+    target_col = NULL,
+    full_data = data.table::copy(pool_shift),
+    global_unsupervised = TRUE,
+    validate_genes = FALSE
+  )
+
+  st_base <- res_base$ind$genes[[1L]]$state
+  st_shift <- res_shift$ind$genes[[1L]]$state
+  expect_false(is.null(st_base))
+  expect_false(is.null(st_shift))
+  expect_gt(abs(st_shift$mu[["x1"]] - st_base$mu[["x1"]]), 5.0)
+  expect_gt(stats::sd(res_base$train[[g_pca$output_col]]), 0.05)
+
+  # End-to-end pipeline Stage 3 scout recipes never leave NULL state on stateful unsupervised genes
+  tr_e2e <- data.table::copy(dt_tr)[, y := as.integer(x1 + 0.5 * x2 + stats::rnorm(n_tr, sd = 0.2) > 0)]
+  pipe_trans <- run_competition_pipeline(
+    train = tr_e2e, test = dt_te_shift, target_col = "y", task = "classification",
+    evaluators = "lm", islands_per_evaluator = 1L, preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 3L), cv_folds = 2L,
+    transductive = "all", threads = 1L, seed = 911L, verbose = FALSE
+  )
+  pipe_induc <- run_competition_pipeline(
+    train = tr_e2e, test = dt_te_shift, target_col = "y", task = "classification",
+    evaluators = "lm", islands_per_evaluator = 1L, preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 3L), cv_folds = 2L,
+    transductive = "none", threads = 1L, seed = 911L, verbose = FALSE
+  )
+  expect_identical(pipe_trans$transductive, TRUE)
+  expect_identical(pipe_induc$transductive, FALSE)
+  expect_true(all(is.finite(pipe_trans$predictions)))
+  expect_true(all(is.finite(pipe_induc$predictions)))
+})
+
+test_that("Stage 3 view tournament includes raw baseline and avoids overfitting noise mega views", {
+  skip_if_not_installed("glmnet")
+  withr::local_seed(912)
+  n <- 120L
+  train_mega <- data.table::data.table(
+    x1 = stats::rnorm(n),
+    x2 = stats::rnorm(n)
+  )
+  for (j in 1:8) {
+    data.table::set(train_mega, j = paste0("eng_", j), value = stats::rnorm(n))
+  }
+  data.table::set(train_mega, j = "y", value = 3.0 * train_mega$x1 - 2.0 * train_mega$x2 + stats::rnorm(n, sd = 0.1))
+
+  dummy_ind <- create_individual(
+    genes = list(),
+    numeric_cols = c("x1", "x2", paste0("eng_", 1:8)),
+    all_numeric_cols = c("x1", "x2", paste0("eng_", 1:8))
+  )
+  dummy_rec <- structure(
+    list(best_individual = dummy_ind, evaluator = "lm", task = "regression"),
+    class = "evo_recipe"
+  )
+  cfg <- evoFE:::.competition_preset_config("fast")
+  sel <- evoFE:::.select_stage3_views(
+    train_mega = train_mega,
+    stage2_recipes = list(lm = dummy_rec),
+    scout_ens = structure(list(active_recipes = list()), class = "evo_ensemble"),
+    active_evaluators = "lm",
+    target_col = "y",
+    task = "regression",
+    metric = "rmse",
+    cv_folds = 3L,
+    cv_strategy = "random",
+    group_col = NULL,
+    time_col = NULL,
+    max_search_rows = 1000L,
+    adv_weights = NULL,
+    target_transform = "none",
+    cfg = cfg,
+    evaluator_args = list(),
+    threads = 1L,
+    seed = 912L,
+    verbose = FALSE,
+    raw_cols = c("x1", "x2")
+  )
+  expect_equal(sel$view_types[["lm"]], "raw")
+  expect_setequal(sel$views[["lm"]]$cols, c("x1", "x2"))
+})
+
+test_that("run_competition_pipeline honors canonical fold_ids, stage5_method = 'auto', and BHBO stage4_portfolio_k", {
+  skip_if_not_installed("paradox")
+  skip_if_not_installed("glmnet")
+  skip_if_not_installed("lightgbm")
+  withr::local_seed(913)
+
+  n_tr <- 80L
+  n_te <- 20L
+  tr_dt <- data.table::data.table(
+    x1 = stats::rnorm(n_tr),
+    x2 = stats::rnorm(n_tr),
+    x3 = stats::rnorm(n_tr)
+  )
+  tr_dt[, y := as.integer(1.4 * x1 - 1.1 * x2 + 0.6 * x1 * x3 + stats::rnorm(n_tr, sd = 0.3) > 0)]
+  te_dt <- data.table::data.table(
+    x1 = stats::rnorm(n_te),
+    x2 = stats::rnorm(n_te),
+    x3 = stats::rnorm(n_te)
+  )
+
+  # Balanced explicit 2-fold assignment
+  custom_folds <- integer(n_tr)
+  idx0 <- which(tr_dt$y == 0L)
+  idx1 <- which(tr_dt$y == 1L)
+  custom_folds[idx0] <- rep(1:2, length.out = length(idx0))
+  custom_folds[idx1] <- rep(2:1, length.out = length(idx1))
+
+  res <- run_competition_pipeline(
+    train = tr_dt,
+    test = te_dt,
+    target_col = "y",
+    task = "classification",
+    metric = "logloss",
+    evaluators = c("lm", "lightgbm"),
+    islands_per_evaluator = 1L,
+    tune_stage4 = "mbo",
+    stage5_method = "auto",
+    stage4_portfolio_k = 2L,
+    preset = "fast",
+    preset_overrides = list(
+      s2_gen = 1L, s2_pop = 2L,
+      mbo_iters = 2L, mbo_init_design = 3L,
+      s4_lgb_nrounds = 25L
+    ),
+    cv_folds = 2L,
+    fold_ids = custom_folds,
+    threads = 1L,
+    seed = 913L,
+    verbose = FALSE
+  )
+
+  expect_s3_class(res, "evo_competition_run")
+  expect_identical(res$fold_ids, custom_folds)
+  expect_identical(res$stage4_recipes[["lm"]]$fold_ids, custom_folds)
+  expect_identical(res$stage4_recipes[["lightgbm"]]$fold_ids, custom_folds)
+  expect_true(is.data.frame(res$stage5_selection_table))
+  expect_gte(nrow(res$stage5_selection_table), 2L)
+  expect_s3_class(res$final_model, "evo_ensemble")
+  expect_length(res$predictions, n_te)
+  expect_true(all(is.finite(res$predictions) & res$predictions >= 0 & res$predictions <= 1))
 })
 
 

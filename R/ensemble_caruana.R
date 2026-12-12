@@ -19,6 +19,7 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
   use_logit <- identical(stack_space, "logit") && task %in% c("classification", "multiclass") && !isTRUE(rank_average)
   eff_space <- if (use_logit) "logit" else "prob"
   work_preds_list <- if (use_logit) lapply(val_preds_list, .prob_to_logit) else val_preds_list
+  cm_fast <- if (!is.function(metric)) canonical_metric_name(metric, task) else NULL
 
   eval_fitness <- function(y, p) {
     if (is.null(p) || length(p) == 0L) return(-Inf)
@@ -67,13 +68,56 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
       })
     }
 
-    eval_fn <- function(y, p) {
-      p_eval <- if (use_logit) .logit_to_prob(p) else p
-      res <- tryCatch(
-        compute_metric(y, p_eval, task = task, metric = metric, num_class = num_class),
-        error = function(e) -Inf
-      )
-      if (length(res) != 1L || !is.finite(res)) -Inf else res
+    eval_fn <- if (identical(task, "regression") && identical(cm_fast, "rmse")) {
+      y_num <- as.numeric(y_eval)
+      function(y, p) {
+        pv <- as.numeric(p)
+        if (any(!is.finite(pv))) return(-Inf)
+        -sqrt(mean((pv - y_num)^2))
+      }
+    } else if (identical(task, "classification") && identical(cm_fast, "logloss")) {
+      y_bin <- encode_binary_target(y_eval)
+      if (use_logit) {
+        function(y, p) {
+          pv <- as.numeric(p)
+          if (any(!is.finite(pv))) return(-Inf)
+          pc <- pmin(pmax(pv, -34.538776), 34.538776)
+          exp(-mean(log1p(exp(-abs(pc))) + pmax(pc, 0.0) - y_bin * pc))
+        }
+      } else {
+        function(y, p) {
+          pv <- as.numeric(p)
+          if (any(!is.finite(pv))) return(-Inf)
+          pc <- pmax(pmin(pv, 1.0 - 1e-15), 1e-15)
+          exp(mean(y_bin * log(pc) + (1.0 - y_bin) * log(1.0 - pc)))
+        }
+      }
+    } else if (identical(task, "multiclass") && identical(cm_fast, "logloss") && !is.null(num_class)) {
+      y_col <- .encode_multiclass_zero_index(y_eval, num_class) + 1L
+      idx_mc <- cbind(seq_len(length(y_col)), y_col)
+      n_mc <- length(y_col)
+      if (use_logit) {
+        function(y, p) {
+          if (any(!is.finite(p))) return(-Inf)
+          rmax <- p[cbind(seq_len(n_mc), max.col(p, ties.method = "first"))]
+          exp(-mean(rmax + log(rowSums(exp(p - rmax))) - p[idx_mc]))
+        }
+      } else {
+        function(y, p) {
+          pr <- p[idx_mc]
+          if (any(!is.finite(pr))) return(-Inf)
+          exp(mean(log(pmax(pmin(pr, 1.0 - 1e-15), 1e-15))))
+        }
+      }
+    } else {
+      function(y, p) {
+        p_eval <- if (use_logit) .logit_to_prob(p) else p
+        res <- tryCatch(
+          compute_metric(y, p_eval, task = task, metric = metric, num_class = num_class),
+          error = function(e) -Inf
+        )
+        if (length(res) != 1L || !is.finite(res)) -Inf else res
+      }
     }
 
     init_scores <- vapply(candidate_names, function(nm) eval_fn(y_eval, preds_eval[[nm]]), double(1))
@@ -140,11 +184,15 @@ caruana_select <- function(y_true, val_preds_list, task, metric, rounds = 50,
           best_p2_blend <- NULL
           best_p1_score <- -Inf
 
+          top_pos <- stats::setNames(seq_along(top_m), top_m)
           for (nm1 in top_m) {
             b1 <- step1_blends[[nm1]]
             s1 <- step1_scores[[nm1]]
             if (is.null(b1)) next
+            p1_idx <- top_pos[[nm1]]
             for (nm2 in candidate_names) {
+              p2_idx <- top_pos[nm2]
+              if (!is.na(p2_idx) && p2_idx < p1_idx) next
               b2 <- blend_preds(b1, preds_eval[[nm2]], r)
               s2 <- eval_fn(y_eval, b2)
               if (is.finite(s2) && s2 > best_pair_score) {
