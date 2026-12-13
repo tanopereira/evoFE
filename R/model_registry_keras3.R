@@ -48,9 +48,13 @@ register_evaluator(
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
+    tr_feat_names <- colnames(x_train)
     if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
+    sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_train))
 
     sc <- matrix_impute_and_scale(x_train)
     x_train_sc <- sc$X
@@ -104,8 +108,8 @@ register_evaluator(
     }
 
     # Train
-    history <- keras3::fit(
-      model,
+    fit_args <- list(
+      object = model,
       x = x_train_sc,
       y = y_train,
       epochs = nrounds,
@@ -113,6 +117,8 @@ register_evaluator(
       callbacks = callbacks,
       verbose = 0
     )
+    if (!is.null(sw)) fit_args$sample_weight <- sw
+    history <- do.call(keras3::fit, fit_args)
 
     best_it <- NULL
     vl <- tryCatch(history$metrics$val_loss, error = function(e) NULL)
@@ -129,14 +135,15 @@ register_evaluator(
       if (task == "regression" || task == "classification") {
         preds <- as.numeric(stats::predict(model, x_val_sc, verbose = 0))
       } else if (task == "multiclass") {
-        # Return probability matrix
-        preds <- as.matrix(stats::predict(model, x_val_sc, verbose = 0))
+        preds <- .normalize_multiclass_probs(stats::predict(model, x_val_sc, verbose = 0), n_rows = nrow(x_val_sc), num_class = num_class)
       }
     }
 
     wrapped <- list(
       keras_model = model,
       cat_schema = cs,
+      feature_names = tr_feat_names,
+      num_class = if (task == "multiclass") as.integer(num_class) else NULL,
       scale_stats = sc$stats,
       mu = sc$mu,
       sigma = sc$sigma,
@@ -151,17 +158,19 @@ register_evaluator(
     if (is.list(model) && isTRUE(model$is_keras3_wrapped)) {
       extra_args <- list(...)
       th <- max(1L, .resolve_eval_threads(extra_args, default_threads()))
-      x_san <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = model$cat_schema)
+      x_san <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = model$cat_schema, feature_names = model$feature_names)
       x_mat <- matrix_impute_and_scale(x_san, stats = model$scale_stats)$X
       keras_mod <- model$keras_model
+      nc_mod <- model$num_class
     } else {
       x_mat <- as.matrix(x_new)
       keras_mod <- model
+      nc_mod <- NULL
     }
     if (task == "regression" || task == "classification") {
       as.numeric(stats::predict(keras_mod, x_mat, verbose = 0))
     } else if (task == "multiclass") {
-      as.matrix(stats::predict(keras_mod, x_mat, verbose = 0))
+      .normalize_multiclass_probs(stats::predict(keras_mod, x_mat, verbose = 0), n_rows = nrow(x_mat), num_class = nc_mod)
     }
   },
   cleanup_func = NULL,

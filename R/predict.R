@@ -202,11 +202,20 @@ predict_model.evo_recipe <- function(object, newdata, bag_folds = NULL, ...) {
     return(preds)
   }
 
-  # Step 1: Evolve features for newdata
-  features_dt <- stats::predict(object, newdata)
-  
+  # Step 1: Evolve features for newdata (zero-copy shallow column selection)
+  env_st <- .resolve_predict_threads_env(object, list(threads = th))
+  if (!is.null(env_st)) on.exit(restore_core_env(env_st), add = TRUE)
+  ind <- object$best_individual
+  dt_input <- shallow_copy_dt(data.table::as.data.table(newdata))
+  res <- apply_individual(ind, dt_input, val_data = NULL, target_col = NULL, allow_prune = TRUE)
+  applied_ind <- res$ind
+  features <- extract_individual_features(applied_ind, target_col = object$target_col, unique = TRUE)
+  cs <- if (!is.null(object$cat_schema)) object$cat_schema else applied_ind$cat_schema
+  res$train <- .fill_missing_features(res$train, features, cat_schema = cs)
+  features_dt <- .shallow_select_dt(res$train, features)
+
   # Step 2: Convert to clean numeric matrix
-  x_new <- .sanitize_feature_matrix(features_dt, threads = th, cat_schema = object$cat_schema)
+  x_new <- .sanitize_feature_matrix(features_dt, threads = th, cat_schema = cs)
   
   # Step 3: Run prediction
   evaluator_entry <- get_evaluator(object$evaluator)
@@ -314,7 +323,7 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
         NULL
       }
       res_i$train <- .fill_missing_features(res_i$train, features, cat_schema = cs_i)
-      feat_dt <- res_i$train[, features, with = FALSE]
+      feat_dt <- .shallow_select_dt(res_i$train, features)
       x_new <- .sanitize_feature_matrix(feat_dt, threads = th, cat_schema = cs_i)
 
       preds_i <- do.call(evaluator_entry$predict_func, c(
@@ -329,6 +338,10 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
           use_smearing = !identical(tt_entry$use_smearing, FALSE)
         )
       }
+    }
+
+    if (!is.null(object$classes)) {
+      preds_i <- format_multiclass_predictions(preds_i, object$classes)
     }
 
     if (isTRUE(object$rank_average)) {
@@ -352,10 +365,9 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
       } else {
         preds_i <- rank_transform_predictions(preds_i)
       }
-    }
-
-    if (!is.null(object$classes)) {
-      preds_i <- format_multiclass_predictions(preds_i, object$classes)
+      if (!is.null(object$classes)) {
+        preds_i <- format_multiclass_predictions(preds_i, object$classes)
+      }
     }
 
     preds_list[[name]] <- preds_i

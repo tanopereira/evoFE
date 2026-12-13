@@ -498,6 +498,435 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   invisible(NULL)
 }
 
+.SAMPLE_WEIGHT_KEYS <- c("weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights")
+
+# Resolve and validate per-row training sample weights across supported aliases
+.resolve_sample_weights <- function(extra_params, n_train = NULL) {
+  if (is.null(extra_params) || length(extra_params) == 0L) return(NULL)
+  raw_w <- NULL
+  matched_k <- NULL
+  for (k in .SAMPLE_WEIGHT_KEYS) {
+    if (!is.null(extra_params[[k]])) {
+      raw_w <- extra_params[[k]]
+      matched_k <- k
+      break
+    }
+  }
+  if (is.null(raw_w)) return(NULL)
+  w <- as.numeric(raw_w)
+  if (!is.null(n_train) && length(w) != as.integer(n_train)) {
+    stop(sprintf(
+      "Sample weight '%s' length (%d) must match training row count (%d).",
+      matched_k, length(w), as.integer(n_train)
+    ), call. = FALSE)
+  }
+  if (length(w) == 0L) return(NULL)
+  if (any(!is.finite(w)) || any(w < 0)) {
+    stop(sprintf("Sample weight '%s' must contain finite, non-negative values.", matched_k), call. = FALSE)
+  }
+  if (sum(w) <= 0) {
+    stop(sprintf("Sample weight '%s' must have a strictly positive sum.", matched_k), call. = FALSE)
+  }
+  w
+}
+
+# Slice full-dataset offsets AND sample weights across train/val fold indices
+.slice_weights_and_offsets_extra_args <- function(extra_args, tr_idx, va_idx, n_total) {
+  if (is.null(extra_args) || length(extra_args) == 0L || is.null(n_total)) return(extra_args)
+  out <- .slice_offset_extra_args(extra_args, tr_idx, va_idx, n_total)
+  if (!is.null(tr_idx)) {
+    n_tot <- as.integer(n_total)
+    for (k in .SAMPLE_WEIGHT_KEYS) {
+      val <- out[[k]]
+      if (!is.null(val) && length(val) == n_tot) {
+        out[[k]] <- as.numeric(val)[tr_idx]
+      }
+    }
+  }
+  out
+}
+
+# Normalize multiclass prediction output into a valid N x K simplex probability matrix
+.normalize_multiclass_probs <- function(probs, n_rows, num_class = NULL, col_names = NULL, byrow_if_vec = FALSE) {
+  if (is.null(probs)) return(NULL)
+  n_rows <- as.integer(n_rows)
+  k <- if (!is.null(num_class) && is.finite(num_class) && num_class > 0L) {
+    as.integer(num_class)
+  } else if (!is.null(col_names) && length(col_names) > 0L) {
+    length(col_names)
+  } else if (is.matrix(probs)) {
+    ncol(probs)
+  } else if (n_rows > 0L && length(probs) >= n_rows) {
+    as.integer(length(probs) %/% n_rows)
+  } else {
+    1L
+  }
+  mat <- if (is.matrix(probs)) {
+    if (storage.mode(probs) != "double") storage.mode(probs) <- "double"
+    probs
+  } else {
+    matrix(as.numeric(probs), nrow = n_rows, ncol = k, byrow = isTRUE(byrow_if_vec))
+  }
+  if (n_rows == 0L || ncol(mat) == 0L) {
+    if (!is.null(col_names) && length(col_names) == ncol(mat)) colnames(mat) <- as.character(col_names)
+    return(mat)
+  }
+
+  has_bad <- any(!is.finite(mat)) || min(mat) < 0.0
+  if (has_bad) {
+    mat[!is.finite(mat) | mat < 0.0] <- 0.0
+  }
+  rs <- rowSums(mat)
+  needs_norm <- any(!is.finite(rs) | abs(rs - 1.0) > 1e-6)
+  if (needs_norm) {
+    pos <- is.finite(rs) & rs > 0.0
+    if (any(pos)) {
+      mat[pos, ] <- mat[pos, , drop = FALSE] / rs[pos]
+    }
+    if (!all(pos)) {
+      mat[!pos, ] <- 1.0 / ncol(mat)
+    }
+  }
+  if (!is.null(col_names) && length(col_names) == ncol(mat)) {
+    colnames(mat) <- as.character(col_names)
+  }
+  mat
+}
+
+# Zero-copy column selection on data.table / data.frame containers
+.shallow_select_dt <- function(dt, cols) {
+  if (is.null(dt)) return(NULL)
+  if (!is.data.frame(dt)) return(dt[, cols, drop = FALSE])
+  dt_nms <- names(dt)
+  if (!is.null(dt_nms) && identical(dt_nms, cols)) {
+    return(dt)
+  }
+  if (data.table::is.data.table(dt)) {
+    if (!is.null(dt_nms) && length(cols) > 0L && anyDuplicated(dt_nms) == 0L && all(cols %in% dt_nms)) {
+      row_id <- attr(dt, ".row_id", exact = TRUE)
+      oof_folds <- attr(dt, ".oof_folds", exact = TRUE)
+      gcache <- attr(dt, ".global_state_cache", exact = TRUE)
+      sub_list <- unclass(dt)[match(cols, dt_nms)]
+      names(sub_list) <- cols
+      out <- data.table::setDT(sub_list)
+      if (!is.null(row_id)) data.table::setattr(out, ".row_id", row_id)
+      if (!is.null(oof_folds)) data.table::setattr(out, ".oof_folds", oof_folds)
+      if (!is.null(gcache)) data.table::setattr(out, ".global_state_cache", gcache)
+      return(out)
+    }
+    return(dt[, cols, with = FALSE])
+  }
+  dt[, cols, drop = FALSE]
+}
+
+# Reconcile a cat_schema against a numeric matrix's column names or dimensions
+.resolve_matrix_cat_schema <- function(mat, cat_schema) {
+  if (is.null(mat) || is.null(cat_schema)) return(NULL)
+  p <- ncol(mat)
+  if (is.null(p) || p == 0L) return(NULL)
+  cn <- colnames(mat)
+  cs_names <- cat_schema$names
+  cs_levels <- cat_schema$levels
+  cs_cards <- cat_schema$cardinalities
+  if (!is.null(cn) && !is.null(cs_names) && length(cs_names) > 0L) {
+    m_idx <- match(cs_names, cn)
+    keep <- which(!is.na(m_idx))
+    if (length(keep) == 0L) return(NULL)
+    kept_names <- as.character(cs_names[keep])
+    kept_lvls <- if (!is.null(cs_levels)) {
+      if (!is.null(names(cs_levels)) && all(kept_names %in% names(cs_levels))) {
+        cs_levels[kept_names]
+      } else if (max(keep) <= length(cs_levels)) {
+        stats::setNames(cs_levels[keep], kept_names)
+      } else {
+        NULL
+      }
+    } else {
+      NULL
+    }
+    kept_cards <- if (!is.null(cs_cards) && length(cs_cards) == length(cs_names)) {
+      as.integer(cs_cards[keep])
+    } else if (!is.null(kept_lvls)) {
+      as.integer(lengths(kept_lvls))
+    } else {
+      NULL
+    }
+    return(list(
+      cols = as.integer(m_idx[keep]),
+      names = kept_names,
+      levels = kept_lvls,
+      cardinalities = kept_cards
+    ))
+  }
+  cs_cols <- cat_schema$cols
+  if (!is.null(cs_cols) && length(cs_cols) > 0L && is.null(cn)) {
+    cs_cols <- as.integer(cs_cols)
+    keep <- which(is.finite(cs_cols) & cs_cols >= 1L & cs_cols <= p)
+    if (length(keep) == 0L) return(NULL)
+    return(list(
+      cols = cs_cols[keep],
+      names = if (!is.null(cs_names) && length(cs_names) == length(cs_cols)) as.character(cs_names[keep]) else NULL,
+      levels = if (!is.null(cs_levels) && length(cs_levels) == length(cs_cols)) cs_levels[keep] else cs_levels,
+      cardinalities = if (!is.null(cs_cards) && length(cs_cards) == length(cs_cols)) as.integer(cs_cards[keep]) else NULL
+    ))
+  }
+  NULL
+}
+
+# Reorder/subset/pad validation or prediction inputs to match frozen training column order
+.align_feature_columns <- function(x, feature_names) {
+  if (is.null(x) || is.null(feature_names) || length(feature_names) == 0L || anyDuplicated(feature_names) > 0L) {
+    return(x)
+  }
+  cn <- if (is.data.frame(x)) names(x) else colnames(x)
+  if (is.null(cn) || identical(cn, feature_names) || anyDuplicated(cn) > 0L || !any(feature_names %in% cn)) {
+    return(x)
+  }
+  if (is.data.frame(x)) {
+    if (all(feature_names %in% cn)) {
+      return(.shallow_select_dt(x, feature_names))
+    }
+    n_r <- nrow(x)
+    raw_list <- unclass(x)
+    m_idx <- match(feature_names, cn)
+    out_list <- vector("list", length(feature_names))
+    na_vec <- rep(NA_real_, n_r)
+    for (j in seq_along(feature_names)) {
+      mj <- m_idx[j]
+      out_list[[j]] <- if (is.na(mj)) na_vec else raw_list[[mj]]
+    }
+    names(out_list) <- feature_names
+    return(data.table::setDT(out_list))
+  }
+  if (is.matrix(x)) {
+    san <- attr(x, "sanitized", exact = TRUE)
+    cs <- attr(x, "cat_schema", exact = TRUE)
+    if (all(feature_names %in% cn)) {
+      sub <- x[, feature_names, drop = FALSE]
+    } else {
+      sub <- matrix(NA_real_, nrow = nrow(x), ncol = length(feature_names),
+                    dimnames = list(rownames(x), feature_names))
+      m_idx <- match(feature_names, cn)
+      ok <- which(!is.na(m_idx))
+      sub[, ok] <- x[, m_idx[ok], drop = FALSE]
+    }
+    if (!is.null(san)) attr(sub, "sanitized") <- san
+    if (!is.null(cs)) {
+      cs_sub <- .resolve_matrix_cat_schema(sub, cs)
+      if (!is.null(cs_sub)) attr(sub, "cat_schema") <- cs_sub
+    }
+    return(sub)
+  }
+  x
+}
+
+# Fast O(K) / single-pass C match alignment of a single column to training factor levels
+.fast_align_cat_col <- function(col, lvls) {
+  has_na_lvl <- anyNA(lvls)
+  na_code <- if (has_na_lvl) match(NA_character_, lvls) else NA_integer_
+
+  if (is.factor(col)) {
+    col_lvls <- levels(col)
+    raw_codes <- unclass(col)
+    if (identical(col_lvls, lvls) && (!has_na_lvl || !anyNA(raw_codes)) && !is.ordered(col)) {
+      return(col)
+    }
+    lvl_map <- match(col_lvls, lvls)
+    new_codes <- lvl_map[raw_codes]
+    if (has_na_lvl && anyNA(raw_codes)) {
+      new_codes[is.na(raw_codes)] <- na_code
+    }
+    return(structure(new_codes, levels = lvls, class = "factor"))
+  }
+
+  if (is.character(col)) {
+    return(structure(match(col, lvls), levels = lvls, class = "factor"))
+  }
+
+  n <- length(col)
+  if (is.logical(col)) {
+    if (n == 0L || all(is.na(col))) {
+      return(structure(rep.int(na_code, n), levels = lvls, class = "factor"))
+    }
+    if (any(c("TRUE", "FALSE", "true", "false") %in% lvls)) {
+      ch <- as.character(col)
+      if (!any(c("TRUE", "FALSE") %in% lvls) && any(c("true", "false") %in% lvls)) {
+        ch <- tolower(ch)
+      }
+      return(structure(match(ch, lvls), levels = lvls, class = "factor"))
+    }
+    return(col)
+  }
+
+  if (is.integer(col) || is.numeric(col)) {
+    if (n == 0L || all(is.na(col))) {
+      return(structure(rep.int(na_code, n), levels = lvls, class = "factor"))
+    }
+    return(structure(match(as.character(col), lvls), levels = lvls, class = "factor"))
+  }
+
+  col
+}
+
+# Fast single-shallow-copy categorical schema alignment
+.fast_align_cat_schema <- function(dt, cat_schema) {
+  if (is.null(dt) || is.null(cat_schema) || is.null(cat_schema$names) || length(cat_schema$names) == 0L) {
+    return(dt)
+  }
+  if (!is.data.frame(dt)) return(dt)
+  dt_names <- names(dt)
+  schema_levels <- cat_schema$levels
+  if (is.null(dt_names) || is.null(schema_levels)) return(dt)
+
+  m_cols <- match(cat_schema$names, dt_names)
+  valid_k <- which(!is.na(m_cols))
+  if (length(valid_k) == 0L) return(dt)
+
+  is_dt <- data.table::is.data.table(dt)
+  raw_list <- unclass(dt)
+  out <- NULL
+
+  for (k in valid_k) {
+    j <- m_cols[k]
+    nm <- cat_schema$names[k]
+    lvls <- if (!is.null(names(schema_levels)) && nm %in% names(schema_levels)) {
+      schema_levels[[nm]]
+    } else if (k <= length(schema_levels)) {
+      schema_levels[[k]]
+    } else {
+      NULL
+    }
+    if (is.null(lvls)) next
+    col <- raw_list[[j]]
+    aligned <- .fast_align_cat_col(col, lvls)
+    if (!identical(aligned, col)) {
+      if (is.null(out)) out <- if (is_dt) shallow_copy_dt(dt) else dt
+      if (is_dt) data.table::set(out, j = j, value = aligned) else out[[j]] <- aligned
+    }
+  }
+  if (is.null(out)) dt else out
+}
+
+# Fast zero-copy-aware feature matrix sanitizer & categorical schema aligner
+.fast_sanitize_feature_matrix <- function(x, threads = default_threads(),
+                                          cat_schema = NULL, feature_names = NULL) {
+  if (is.null(x)) return(NULL)
+  if (inherits(x, "sparseMatrix")) return(x)
+  if (!is.null(feature_names)) {
+    x <- .align_feature_columns(x, feature_names)
+  }
+  if (isTRUE(attr(x, "sanitized", exact = TRUE))) {
+    if (!is.null(cat_schema) && is.null(attr(x, "cat_schema", exact = TRUE))) {
+      cs_eff <- .resolve_matrix_cat_schema(x, cat_schema)
+      if (!is.null(cs_eff)) attr(x, "cat_schema") <- cs_eff
+    }
+    return(x)
+  }
+  threads <- if (!is.numeric(threads) || length(threads) == 0L || is.na(threads[1L]) || threads[1L] < 1L) {
+    1L
+  } else {
+    as.integer(threads[1L])
+  }
+
+  was_df <- is.data.frame(x)
+  if (was_df) {
+    # Fast C++ direct path when cat_schema is NULL: zero R column scan on numeric/int/logical/factor DTs
+    if (is.null(cat_schema)) {
+      res <- rcpp_sanitize_feature_matrix(x, threads)
+      if (!is.null(res)) return(res)
+    }
+
+    # Single-copy alignment of cat_schema columns + conversion of any remaining character columns
+    is_dt <- data.table::is.data.table(x)
+    dt_names <- names(x)
+    raw_list <- unclass(x)
+    p <- length(raw_list)
+    out <- NULL
+
+    schema_names <- if (!is.null(cat_schema)) cat_schema$names else NULL
+    schema_levels <- if (!is.null(cat_schema)) cat_schema$levels else NULL
+    has_schema <- !is.null(schema_names) && length(schema_names) > 0L && !is.null(schema_levels) && !is.null(dt_names)
+    col_to_schema <- if (has_schema) match(dt_names, schema_names) else integer(p)
+
+    for (j in seq_len(p)) {
+      col <- raw_list[[j]]
+      sk <- if (has_schema) col_to_schema[j] else NA_integer_
+      if (!is.na(sk)) {
+        nm <- schema_names[sk]
+        lvls <- if (!is.null(names(schema_levels)) && nm %in% names(schema_levels)) {
+          schema_levels[[nm]]
+        } else if (sk <= length(schema_levels)) {
+          schema_levels[[sk]]
+        } else {
+          NULL
+        }
+        if (!is.null(lvls)) {
+          aligned <- .fast_align_cat_col(col, lvls)
+          if (!identical(aligned, col)) {
+            if (is.null(out)) out <- if (is_dt) shallow_copy_dt(x) else x
+            if (is_dt) data.table::set(out, j = j, value = aligned) else out[[j]] <- aligned
+          }
+          next
+        }
+      }
+      if (is.character(col)) {
+        if (is.null(out)) out <- if (is_dt) shallow_copy_dt(x) else x
+        u <- unique(col)
+        lvls <- sort.int(u[!is.na(u)], method = "radix")
+        fac_v <- structure(match(col, lvls), levels = lvls, class = "factor")
+        if (is_dt) data.table::set(out, j = j, value = fac_v) else out[[j]] <- fac_v
+      }
+    }
+    if (!is.null(out)) x <- out
+  }
+
+  res <- rcpp_sanitize_feature_matrix(x, threads)
+  if (is.null(res)) {
+    out_schema <- NULL
+    if (was_df) {
+      raw_list2 <- unclass(x)
+      cat_idx <- which(vapply(raw_list2, is.factor, logical(1L)))
+      if (length(cat_idx) > 0L) {
+        cat_names <- names(x)[cat_idx]
+        if (is.null(cat_names)) cat_names <- paste0("V", cat_idx)
+        cat_lvls <- lapply(cat_idx, function(idx) levels(raw_list2[[idx]]))
+        names(cat_lvls) <- cat_names
+        cat_cards <- as.integer(lengths(cat_lvls))
+        out_schema <- list(
+          cols = as.integer(cat_idx),
+          names = as.character(cat_names),
+          levels = cat_lvls,
+          cardinalities = cat_cards
+        )
+      }
+    }
+    if (!is.matrix(x)) {
+      x <- if (is.data.frame(x)) data.matrix(x) else as.matrix(x)
+    }
+    if (!is.numeric(x)) {
+      storage.mode(x) <- "double"
+    }
+    res <- rcpp_sanitize_feature_matrix(x, threads)
+    if (!is.null(res) && !is.null(out_schema)) {
+      attr(res, "cat_schema") <- out_schema
+    }
+  }
+
+  if (!was_df && !is.null(res) && is.null(attr(res, "cat_schema", exact = TRUE)) && !is.null(cat_schema)) {
+    cs_eff <- .resolve_matrix_cat_schema(res, cat_schema)
+    if (!is.null(cs_eff)) attr(res, "cat_schema") <- cs_eff
+  }
+  res
+}
+
+.onLoad <- function(libname, pkgname) {
+  ns <- asNamespace(pkgname)
+  assign(".sanitize_feature_matrix", .fast_sanitize_feature_matrix, envir = ns)
+  assign("sanitize_feature_matrix", .fast_sanitize_feature_matrix, envir = ns)
+  assign(".align_cat_schema", .fast_align_cat_schema, envir = ns)
+  invisible(NULL)
+}
+
 # Combine raw margin predictions with offset and apply link inverse
 .apply_raw_margin_offset <- function(raw_preds, offset_vec, task, n_rows, num_class = NULL) {
   if (task == "regression") {
@@ -653,6 +1082,61 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
     names(imp_orig) <- in_names
   }
   imp_orig
+}
+
+# Zero-index factor/character targets for native booster backends (LightGBM & XGBoost)
+.encode_booster_labels <- function(y_train, y_val = NULL, task = "regression", num_class = NULL) {
+  if (identical(task, "classification")) {
+    tr_ok <- is.numeric(y_train) && all(y_train[!is.na(y_train)] %in% c(0, 1))
+    if (tr_ok) {
+      y_tr <- as.numeric(y_train)
+      y_va <- if (is.null(y_val)) {
+        NULL
+      } else if (is.numeric(y_val) && all(y_val[!is.na(y_val)] %in% c(0, 1))) {
+        as.numeric(y_val)
+      } else {
+        as.numeric(encode_binary_target(y_val))
+      }
+    } else if (!is.null(y_val)) {
+      bp <- .encode_binary_target_pair(y_train, y_val)
+      y_tr <- as.numeric(bp$train)
+      y_va <- as.numeric(bp$val)
+    } else {
+      y_tr <- as.numeric(encode_binary_target(y_train))
+      y_va <- NULL
+    }
+    return(list(train = y_tr, val = y_va))
+  }
+  if (identical(task, "multiclass")) {
+    if (is.factor(y_train)) {
+      tr_lvls <- levels(y_train)
+      y_tr <- as.numeric(as.integer(y_train) - 1L)
+      y_va <- if (is.null(y_val)) {
+        NULL
+      } else if (is.factor(y_val) && identical(levels(y_val), tr_lvls)) {
+        as.numeric(as.integer(y_val) - 1L)
+      } else if (is.numeric(y_val)) {
+        as.numeric(.encode_multiclass_zero_index(y_val, num_class))
+      } else {
+        as.numeric(match(as.character(y_val), tr_lvls) - 1L)
+      }
+    } else if (is.character(y_train)) {
+      tr_lvls <- sort(unique(y_train[!is.na(y_train)]))
+      y_tr <- as.numeric(match(y_train, tr_lvls) - 1L)
+      y_va <- if (is.null(y_val)) {
+        NULL
+      } else if (is.numeric(y_val)) {
+        as.numeric(.encode_multiclass_zero_index(y_val, num_class))
+      } else {
+        as.numeric(match(as.character(y_val), tr_lvls) - 1L)
+      }
+    } else {
+      y_tr <- as.numeric(.encode_multiclass_zero_index(y_train, num_class))
+      y_va <- if (is.null(y_val)) NULL else as.numeric(.encode_multiclass_zero_index(y_val, num_class))
+    }
+    return(list(train = y_tr, val = y_va))
+  }
+  list(train = as.numeric(y_train), val = if (is.null(y_val)) NULL else as.numeric(y_val))
 }
 
 # Precomputed OOF / Test Predictor Evaluator (used by as_oof_recipe() for zero-cost stacking)

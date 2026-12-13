@@ -33,14 +33,13 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
 
   if (!is.null(x_train)) {
     x_train <- .sanitize_feature_matrix(x_train, threads = threads)
-    if (isTRUE(attr(x_train, "sanitized", exact = TRUE))) {
-      dots$.pre_sanitized <- TRUE
-    }
+    dots$.pre_sanitized <- TRUE
   }
   x_val   <- .sanitize_feature_matrix(
     x_val,
     threads = threads,
-    cat_schema = if (!is.null(x_train)) attr(x_train, "cat_schema", exact = TRUE) else NULL
+    cat_schema = if (!is.null(x_train)) attr(x_train, "cat_schema", exact = TRUE) else NULL,
+    feature_names = if (!is.null(x_train)) colnames(x_train) else NULL
   )
 
   do.call(evaluator_entry$train_func, .merge_call_args(
@@ -114,9 +113,9 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
     ind_f <- strip_loo_state(res_f$ind)
     features <- extract_individual_features(ind_f, target_col = target_col)
 
-    x_tr <- .sanitize_feature_matrix(res_f$train[, features, with = FALSE], threads = threads)
+    x_tr <- .sanitize_feature_matrix(.shallow_select_dt(res_f$train, features), threads = threads)
     fold_cat_schema <- attr(x_tr, "cat_schema", exact = TRUE)
-    x_va <- .sanitize_feature_matrix(res_f$val[, features, with = FALSE], threads = threads,
+    x_va <- .sanitize_feature_matrix(.shallow_select_dt(res_f$val, features), threads = threads,
                                      cat_schema = fold_cat_schema)
     y_tr <- res_f$train[[target_col]]
     y_va <- res_f$val[[target_col]]
@@ -130,7 +129,6 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
     }
 
     tt_state_f <- NULL
-    y_va_raw <- y_va
     if (use_tt) {
       tt_fit <- .fit_target_transform(y_tr, target_transform)
       y_tr <- tt_fit$y_trans
@@ -139,7 +137,7 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
     }
 
     fold_seed <- if (!is.null(seed) && is.finite(seed)) as.integer(seed) + as.integer(idx) else NULL
-    fold_model_args <- .slice_offset_extra_args(model_args, tr_idx, va_idx, nrow(data_dt))
+    fold_model_args <- .slice_weights_and_offsets_extra_args(model_args, tr_idx, va_idx, nrow(data_dt))
     fold_model_args$compute_importances <- FALSE
     res_m <- do.call(train_model, .merge_call_args(
       list(
@@ -152,8 +150,12 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
       ),
       fold_model_args
     ))
-    if (use_tt && !is.null(tt_state_f)) {
-      tt_state_f <- .update_target_transform_smearing(tt_state_f, y_va_raw, res_m$predictions)
+    if (use_tt && isTRUE(use_smear) && !is.null(tt_state_f)) {
+      tt_state_f <- .estimate_model_train_smearing(
+        tt_state_f, final_eval, res_m$model, x_tr,
+        res_f$train[[target_col]], task = task, threads = threads,
+        seed = if (!is.null(fold_seed)) fold_seed else 42L
+      )
     }
     fold_models[[idx]] <- list(
       ind = ind_f,
@@ -197,10 +199,13 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
       if (exists(x_key, envir = x_san_cache, inherits = FALSE)) {
         x_new <- get(x_key, envir = x_san_cache, inherits = FALSE)
       } else {
-        dt_f <- shallow_copy_dt(dt_base)
-        dt_f <- .fill_missing_features(dt_f, feats, fm_cat_schema)
+        dt_f <- if (all(feats %in% names(dt_base))) {
+          dt_base
+        } else {
+          .fill_missing_features(shallow_copy_dt(dt_base), feats, fm_cat_schema)
+        }
         x_new <- .sanitize_feature_matrix(
-          dt_f[, feats, with = FALSE],
+          .shallow_select_dt(dt_f, feats),
           threads = threads,
           cat_schema = fm_cat_schema
         )
@@ -216,7 +221,7 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
       feats <- extract_individual_features(res_f$ind, target_col = target_col, unique = TRUE)
       res_f$train <- .fill_missing_features(res_f$train, feats, fm_cat_schema)
       x_new <- .sanitize_feature_matrix(
-        res_f$train[, feats, with = FALSE],
+        .shallow_select_dt(res_f$train, feats),
         threads = threads,
         cat_schema = fm_cat_schema
       )
@@ -265,7 +270,7 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
                                         oof_y = NULL, oof_preds_trans = NULL,
                                         verbose = FALSE, log_iterations = FALSE) {
   features <- extract_individual_features(ind, target_col = target_col)
-  x_full <- .sanitize_feature_matrix(train_dt[, features, with = FALSE], threads = threads)
+  x_full <- .sanitize_feature_matrix(.shallow_select_dt(train_dt, features), threads = threads)
   cat_schema <- attr(x_full, "cat_schema", exact = TRUE)
 
   y_full <- train_dt[[target_col]]
@@ -330,17 +335,18 @@ train_model <- function(x_train = NULL, y_train = NULL, x_val = NULL, y_val = NU
   if (!is.null(seed)) train_call$seed <- seed
 
   res_model <- do.call(train_model, .merge_call_args(train_call, final_args))
-  if (use_tt && !is.null(tt_state) && identical(tt_state$method, "log1p")) {
-    if (!is.null(oof_preds_trans) && !is.null(oof_y) && length(oof_preds_trans) == length(oof_y)) {
+  if (use_tt && isTRUE(use_smear) && !is.null(tt_state) && identical(tt_state$method, "log1p")) {
+    has_oof_pairs <- !is.null(oof_preds_trans) && !is.null(oof_y) &&
+      length(oof_preds_trans) == length(oof_y) &&
+      sum(is.finite(oof_preds_trans) & is.finite(oof_y)) >= 5L
+    if (has_oof_pairs) {
       tt_state <- .update_target_transform_smearing(tt_state, oof_y, oof_preds_trans)
     } else {
-      in_preds_tr <- tryCatch(
-        get_evaluator(final_evaluator)$predict_func(res_model$model, x_full, task = task, threads = threads),
-        error = function(e) NULL
+      tt_state <- .estimate_model_train_smearing(
+        tt_state, final_evaluator, res_model$model, x_full,
+        y_full_raw, task = task, threads = threads,
+        seed = if (!is.null(seed) && is.finite(seed)) as.integer(seed) else 42L
       )
-      if (!is.null(in_preds_tr)) {
-        tt_state <- .update_target_transform_smearing(tt_state, y_full_raw, in_preds_tr)
-      }
     }
   }
 

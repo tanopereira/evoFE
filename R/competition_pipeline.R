@@ -838,8 +838,8 @@
   view_state_cache <- new.env(hash = TRUE, parent = emptyenv())
 
   available_cols <- setdiff(names(view_dt), target_col)
-  all_dt_cols <- available_cols[vapply(view_dt[, available_cols, with = FALSE], .is_datetime_col, logical(1L))]
-  all_num_cols <- setdiff(available_cols[vapply(view_dt[, available_cols, with = FALSE], is.numeric, logical(1L))], all_dt_cols)
+  all_dt_cols <- available_cols[vapply(available_cols, function(cn) .is_datetime_col(view_dt[[cn]]), logical(1L))]
+  all_num_cols <- setdiff(available_cols[vapply(available_cols, function(cn) is.numeric(view_dt[[cn]]), logical(1L))], all_dt_cols)
   all_cat_cols <- setdiff(available_cols, c(all_num_cols, all_dt_cols))
 
   .eval_view_cols <- function(cols, base_ev, ev_fast_evolve_args, seed_genes_ev = NULL, need_imp = FALSE) {
@@ -1096,43 +1096,61 @@
 #' @keywords internal
 #' @noRd
 .harmonize_train_test_types <- function(train_dt, test_dt, shared_features) {
+  parse_bool_col <- function(v) {
+    if (is.factor(v)) {
+      lv <- trimws(tolower(levels(v)))
+      map <- ifelse(lv %in% c("true", "t", "1"), TRUE,
+             ifelse(lv %in% c("false", "f", "0"), FALSE, NA))
+      map[as.integer(v)]
+    } else {
+      s <- trimws(tolower(as.character(v)))
+      ifelse(s %in% c("true", "t", "1"), TRUE,
+      ifelse(s %in% c("false", "f", "0"), FALSE, NA))
+    }
+  }
+  parse_num_col <- function(v) {
+    if (is.factor(v)) {
+      lv_num <- suppressWarnings(as.numeric(levels(v)))
+      lv_num[as.integer(v)]
+    } else {
+      suppressWarnings(as.numeric(as.character(v)))
+    }
+  }
+
   for (col in shared_features) {
     tr_col <- train_dt[[col]]
     te_col <- test_dt[[col]]
 
     # 1. Logical vs Character / Factor (e.g. fread vs read.csv boolean parsing differences)
     if (is.logical(tr_col) && (is.character(te_col) || is.factor(te_col))) {
-      te_str <- trimws(tolower(as.character(te_col)))
-      te_log <- ifelse(te_str %in% c("true", "t", "1"), TRUE,
-                ifelse(te_str %in% c("false", "f", "0"), FALSE, NA))
+      te_log <- parse_bool_col(te_col)
       if (sum(is.na(te_log)) == sum(is.na(te_col))) {
         test_dt[, (col) := te_log]
       }
     } else if (is.logical(te_col) && (is.character(tr_col) || is.factor(tr_col))) {
-      tr_str <- trimws(tolower(as.character(tr_col)))
-      tr_log <- ifelse(tr_str %in% c("true", "t", "1"), TRUE,
-                ifelse(tr_str %in% c("false", "f", "0"), FALSE, NA))
+      tr_log <- parse_bool_col(tr_col)
       if (sum(is.na(tr_log)) == sum(is.na(tr_col))) {
         train_dt[, (col) := tr_log]
       }
     } else if (is.numeric(tr_col) && (is.character(te_col) || is.factor(te_col))) {
-      num_conv <- suppressWarnings(as.numeric(as.character(te_col)))
+      num_conv <- parse_num_col(te_col)
       if (sum(is.na(num_conv)) == sum(is.na(te_col))) {
         test_dt[, (col) := num_conv]
       }
     } else if (is.numeric(te_col) && (is.character(tr_col) || is.factor(tr_col))) {
-      num_conv <- suppressWarnings(as.numeric(as.character(tr_col)))
+      num_conv <- parse_num_col(tr_col)
       if (sum(is.na(num_conv)) == sum(is.na(tr_col))) {
         train_dt[, (col) := num_conv]
       }
     } else if (is.factor(tr_col) && !is.factor(te_col)) {
-      test_dt[, (col) := factor(as.character(te_col), levels = levels(tr_col))]
+      test_dt[, (col) := .fast_align_cat_col(te_col, levels(tr_col))]
     } else if (is.factor(te_col) && !is.factor(tr_col)) {
-      tr_lvls <- sort(unique(as.character(tr_col)[!is.na(tr_col)]), method = "radix")
-      train_dt[, (col) := factor(as.character(tr_col), levels = tr_lvls)]
-      test_dt[, (col) := factor(as.character(te_col), levels = tr_lvls)]
+      tr_ch <- as.character(tr_col)
+      tr_lvls <- sort(unique(tr_ch[!is.na(tr_ch)]), method = "radix")
+      train_dt[, (col) := factor(tr_ch, levels = tr_lvls)]
+      test_dt[, (col) := .fast_align_cat_col(te_col, tr_lvls)]
     } else if (is.factor(tr_col) && is.factor(te_col) && !identical(levels(tr_col), levels(te_col))) {
-      test_dt[, (col) := factor(as.character(te_col), levels = levels(tr_col))]
+      test_dt[, (col) := .fast_align_cat_col(te_col, levels(tr_col))]
     } else if (is.integer(tr_col) && is.double(te_col)) {
       train_dt[, (col) := as.numeric(tr_col)]
     } else if (is.double(tr_col) && is.integer(te_col)) {
@@ -1458,8 +1476,52 @@ run_competition_pipeline <- function(
     stop("No shared feature columns found between 'train' and 'test'.")
   }
 
-  train_dt <- shallow_copy_dt(data.table::as.data.table(train)[, c(shared_features, target_col), with = FALSE])
-  test_dt <- shallow_copy_dt(data.table::as.data.table(test)[, shared_features, with = FALSE])
+  # Fail-fast validation of external_oof dimensions & structure before Stage 2 discovery runs
+  if (!is.null(external_oof)) {
+    if (!is.list(external_oof)) {
+      stop("'external_oof' must be NULL or a named list of evo_recipe objects / list(oof = ..., test = ...) entries.")
+    }
+    ext_nms_chk <- names(external_oof)
+    if (is.null(ext_nms_chk)) ext_nms_chk <- paste0("ext_", seq_along(external_oof))
+    n_tr_chk <- nrow(train)
+    n_te_chk <- nrow(test)
+    for (ei_chk in seq_along(external_oof)) {
+      enm_chk <- if (nzchar(ext_nms_chk[ei_chk])) ext_nms_chk[ei_chk] else paste0("ext_", ei_chk)
+      ent_chk <- external_oof[[ei_chk]]
+      if (inherits(ent_chk, "evo_recipe")) {
+        vp_chk <- ent_chk$best_individual$val_preds
+        if (is.null(vp_chk) || NROW(vp_chk) != n_tr_chk) {
+          stop(sprintf("external_oof[['%s']] OOF predictions have %d rows, expected nrow(train) = %d.",
+                       enm_chk, if (is.null(vp_chk)) 0L else NROW(vp_chk), n_tr_chk))
+        }
+        tp_chk <- if (!is.null(ent_chk$best_individual$precomputed_model)) {
+          ent_chk$best_individual$precomputed_model$test_preds
+        } else if (is.list(ent_chk$best_model)) {
+          ent_chk$best_model$test_preds
+        } else {
+          NULL
+        }
+        if (!is.null(tp_chk) && NROW(tp_chk) != n_te_chk) {
+          stop(sprintf("external_oof[['%s']] test predictions have %d rows, expected nrow(test) = %d.",
+                       enm_chk, NROW(tp_chk), n_te_chk))
+        }
+      } else if (is.list(ent_chk) && !is.null(ent_chk$oof)) {
+        if (NROW(ent_chk$oof) != n_tr_chk) {
+          stop(sprintf("external_oof[['%s']]$oof has %d rows, expected nrow(train) = %d.",
+                       enm_chk, NROW(ent_chk$oof), n_tr_chk))
+        }
+        if (!is.null(ent_chk$test) && NROW(ent_chk$test) != n_te_chk) {
+          stop(sprintf("external_oof[['%s']]$test has %d rows, expected nrow(test) = %d.",
+                       enm_chk, NROW(ent_chk$test), n_te_chk))
+        }
+      } else {
+        stop(sprintf("external_oof[['%s']] must be an evo_recipe or list(oof = ..., test = ...).", enm_chk))
+      }
+    }
+  }
+
+  train_dt <- shallow_copy_dt(.shallow_select_dt(data.table::as.data.table(train), c(shared_features, target_col)))
+  test_dt <- shallow_copy_dt(.shallow_select_dt(data.table::as.data.table(test), shared_features))
   .harmonize_train_test_types(train_dt, test_dt, shared_features)
 
   # Stage 0: Adversarial covariate-shift check
@@ -1798,11 +1860,12 @@ run_competition_pipeline <- function(
   n_tr_rows <- nrow(train_dt)
   n_te_rows <- nrow(test_dt)
   if (isTRUE(use_transductive)) {
-    x_tr_nolabel <- shallow_copy_dt(train_dt[, tr_feat_cols, with = FALSE])
-    x_te_nolabel <- shallow_copy_dt(test_dt[, intersect(tr_feat_cols, names(test_dt)), with = FALSE])
+    x_tr_nolabel <- .shallow_select_dt(train_dt, tr_feat_cols)
+    x_te_nolabel <- .shallow_select_dt(test_dt, intersect(tr_feat_cols, names(test_dt)))
     pool_unlabeled_dt <- data.table::rbindlist(list(x_tr_nolabel, x_te_nolabel), use.names = TRUE, fill = TRUE)
+    rm(x_tr_nolabel, x_te_nolabel)
   } else if (isTRUE(attr(search_dt, "subsampled"))) {
-    pool_unlabeled_dt <- shallow_copy_dt(train_dt[, tr_feat_cols, with = FALSE])
+    pool_unlabeled_dt <- shallow_copy_dt(.shallow_select_dt(train_dt, tr_feat_cols))
   }
   if (!is.null(pool_unlabeled_dt)) {
     s3_refit_cache <- new.env(hash = TRUE, parent = emptyenv())
@@ -1891,7 +1954,9 @@ run_competition_pipeline <- function(
       test_mega <- stats::predict(stage2_recipes[[1L]], newdata = test_dt)
     }
   }
-  rm(pool_unlabeled_dt, s3_refit_cache, s3_preds_cache)
+  pool_filled <- NULL
+  stage2_unified_recipe <- NULL
+  rm(pool_unlabeled_dt, pool_filled, stage2_unified_recipe, s3_refit_cache, s3_preds_cache)
 
   # Preserve group_col / time_col if Stage 2 active masks pruned them
   if (!data.table::is.data.table(train_mega)) train_mega <- data.table::as.data.table(train_mega)
@@ -1910,15 +1975,18 @@ run_competition_pipeline <- function(
   mega_feat_cols <- setdiff(names(train_mega), target_col)
   missing_in_test <- setdiff(mega_feat_cols, names(test_mega))
   if (length(missing_in_test) > 0L) {
+    n_te_mega <- nrow(test_mega)
     for (mfc in missing_in_test) {
       train_v <- train_mega[[mfc]]
       def_val <- if (is.numeric(train_v)) {
         m_val <- stats::median(train_v, na.rm = TRUE)
         if (is.na(m_val) || !is.finite(m_val)) 0.0 else m_val
       } else if (is.factor(train_v)) {
-        levels(train_v)[1L]
+        factor(rep(NA_character_, n_te_mega), levels = levels(train_v), ordered = is.ordered(train_v))
+      } else if (is.logical(train_v)) {
+        rep(NA, n_te_mega)
       } else {
-        "__missing__"
+        rep(NA_character_, n_te_mega)
       }
       test_mega[, (mfc) := def_val]
     }
@@ -1980,6 +2048,16 @@ run_competition_pipeline <- function(
   s4_seed <- base_seed + 1000L
 
   user_fold_ids <- fold_ids
+  if (is.null(user_fold_ids) && !is.null(external_oof) && is.list(external_oof)) {
+    for (ent_f in external_oof) {
+      ext_fid <- if (inherits(ent_f, "evo_recipe")) ent_f$fold_ids else if (is.list(ent_f)) ent_f$fold_ids else NULL
+      if (!is.null(ext_fid) && is.atomic(ext_fid) && length(ext_fid) == nrow(train_dt) &&
+          !anyNA(ext_fid) && length(unique(ext_fid)) >= 2L) {
+        user_fold_ids <- ext_fid
+        break
+      }
+    }
+  }
   canonical_fold_ids <- if (!is.null(user_fold_ids)) {
     if (!is.atomic(user_fold_ids) || length(user_fold_ids) != nrow(train_dt) ||
         anyNA(user_fold_ids) || length(unique(user_fold_ids)) < 2L) {
@@ -2008,7 +2086,7 @@ run_competition_pipeline <- function(
       intersect(c(group_col, time_col), names(train_mega)),
       target_col
     ))
-    train_mega_ev <- train_mega[, s4_cols_ev, with = FALSE]
+    train_mega_ev <- shallow_copy_dt(.shallow_select_dt(train_mega, s4_cols_ev))
     s4_seed_genes <- if (length(sup_seed_genes[[ev]]) > 0L) {
       normalize_seed_genes(sup_seed_genes[[ev]], setdiff(names(train_mega_ev), target_col))
     } else {
@@ -2087,6 +2165,32 @@ run_competition_pipeline <- function(
       if (!nzchar(enm)) enm <- paste0("ext_", ei)
       entry <- external_oof[[ei]]
       if (inherits(entry, "evo_recipe")) {
+        if (identical(resolved_task, "multiclass") && !is.null(canonical_classes)) {
+          realign_mc_mat <- function(m) {
+            if (!is.matrix(m)) return(m)
+            if (!is.null(colnames(m)) && all(canonical_classes %in% colnames(m))) {
+              m <- m[, canonical_classes, drop = FALSE]
+            }
+            .normalize_multiclass_probs(m, n_rows = nrow(m), num_class = length(canonical_classes), col_names = canonical_classes)
+          }
+          if (!is.null(entry$best_individual$val_preds)) {
+            entry$best_individual$val_preds <- realign_mc_mat(entry$best_individual$val_preds)
+          }
+          if (!is.null(entry$island_bests) && is.list(entry$island_bests)) {
+            for (ki in seq_along(entry$island_bests)) {
+              if (!is.null(entry$island_bests[[ki]]$val_preds)) {
+                entry$island_bests[[ki]]$val_preds <- realign_mc_mat(entry$island_bests[[ki]]$val_preds)
+              }
+            }
+          }
+          if (!is.null(entry$best_individual$precomputed_model$test_preds)) {
+            entry$best_individual$precomputed_model$test_preds <- realign_mc_mat(entry$best_individual$precomputed_model$test_preds)
+          }
+          if (is.list(entry$best_model) && !is.null(entry$best_model$test_preds)) {
+            entry$best_model$test_preds <- realign_mc_mat(entry$best_model$test_preds)
+          }
+          entry$classes <- canonical_classes
+        }
         ext_recipes[[enm]] <- entry
       } else if (is.list(entry) && !is.null(entry$oof)) {
         ext_recipes[[enm]] <- as_oof_recipe(

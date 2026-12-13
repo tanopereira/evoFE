@@ -75,8 +75,11 @@ register_evaluator(
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
+    tr_feat_names <- colnames(x_train)
     if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
 
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
@@ -130,9 +133,7 @@ register_evaluator(
         fn_predict(fit_res$model_state, x_val, threads = threads)
       }
       if (task == "multiclass") {
-        probs <- as.matrix(raw_preds)
-        colnames(probs) <- as.character(target$levels_target)
-        preds <- probs
+        preds <- .normalize_multiclass_probs(raw_preds, n_rows = nrow(x_val), num_class = target$num_classes_int, col_names = target$levels_target)
       } else {
         preds <- as.numeric(raw_preds)
       }
@@ -149,6 +150,8 @@ register_evaluator(
       as.integer(fit_res$best_epoch)
     } else if (!is.null(fit_res$best_iteration) && fit_res$best_iteration > 0) {
       as.integer(fit_res$best_iteration)
+    } else if (stop_epoch_val > 0L) {
+      as.integer(stop_epoch_val)
     } else {
       NULL
     }
@@ -156,6 +159,7 @@ register_evaluator(
     wrapped <- list(
       model_state = fit_res$model_state,
       cat_schema = cs,
+      feature_names = tr_feat_names,
       levels_target = target$levels_target,
       best_iteration = best_it,
       best_epoch = best_it,
@@ -179,15 +183,13 @@ register_evaluator(
       default_threads()
     }
     x_san <- if (isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
-      x_new
+      .align_feature_columns(x_new, model$feature_names)
     } else {
-      .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
+      .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema, feature_names = model$feature_names)
     }
     raw_preds <- fn_predict(model$model_state, x_san, threads = n_threads)
     if (identical(task, "multiclass")) {
-      probs <- as.matrix(raw_preds)
-      if (!is.null(model$levels_target)) colnames(probs) <- as.character(model$levels_target)
-      probs
+      .normalize_multiclass_probs(raw_preds, n_rows = nrow(x_san), col_names = model$levels_target)
     } else {
       as.numeric(raw_preds)
     }

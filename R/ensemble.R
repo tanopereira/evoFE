@@ -6,13 +6,21 @@
 #' @keywords internal
 #' @noRd
 .make_smooth_rank_mapper <- function(vp, max_knots = 2048L) {
-  v <- sort(as.numeric(vp[is.finite(vp)]))
-  n <- length(v)
+  vp_fin <- as.numeric(vp)
+  vp_fin <- vp_fin[is.finite(vp_fin)]
+  n <- length(vp_fin)
   if (n == 0L) {
     return(function(x) rep(0.5, length(x)))
   }
-  if (n == 1L) {
+  v <- if (n >= 1024L) {
+    sort.int(vp_fin, method = "radix")
+  } else {
+    sort.int(vp_fin, method = "shell")
+  }
+  if (n == 1L || v[1L] == v[n]) {
     v0 <- v[1L]
+    rm(vp_fin, v)
+    force(v0)
     return(function(x) {
       d <- as.numeric(x) - v0
       out <- 0.5 + 0.49 * tanh(d)
@@ -20,19 +28,12 @@
       out
     })
   }
-  probs_all <- (seq_len(n) - 0.5) / n
-  u_x <- unique(v)
-  if (length(u_x) == 1L) {
-    v0 <- u_x[1L]
-    return(function(x) {
-      d <- as.numeric(x) - v0
-      out <- 0.5 + 0.49 * tanh(d)
-      out[!is.finite(out)] <- 0.5
-      out
-    })
-  }
-  m_u <- match(v, u_x)
-  u_p <- as.numeric(tapply(probs_all, m_u, mean))
+  # O(N) exact run-length midranks on sorted v (replaces O(N) factor tapply)
+  is_new <- c(TRUE, v[-1L] != v[-n])
+  starts <- which(is_new)
+  ends <- c(starts[-1L] - 1L, n)
+  u_x <- v[starts]
+  u_p <- (0.5 * (as.numeric(starts) + as.numeric(ends)) - 0.5) / n
   if (length(u_x) > max_knots) {
     keep <- unique(as.integer(round(seq.int(1L, length(u_x), length.out = max_knots))))
     u_x <- u_x[keep]
@@ -42,8 +43,14 @@
   x_max <- u_x[length(u_x)]
   y_min <- u_p[1L]
   y_max <- u_p[length(u_p)]
-  iqr_s <- max(1e-8, stats::IQR(v, na.rm = TRUE), (x_max - x_min) * 0.1)
-  rm(v, probs_all, m_u)
+  # O(1) type-7 IQR directly on sorted v without re-sorting 500k floats
+  idx_q <- 1.0 + (n - 1.0) * c(0.25, 0.75)
+  lo_q <- as.integer(floor(idx_q))
+  hi_q <- as.integer(ceiling(idx_q))
+  h_q <- idx_q - lo_q
+  q_vals <- (1.0 - h_q) * v[lo_q] + h_q * v[hi_q]
+  iqr_s <- max(1e-8, q_vals[2L] - q_vals[1L], (x_max - x_min) * 0.1)
+  rm(vp_fin, v, is_new, starts, ends, idx_q, lo_q, hi_q, h_q, q_vals)
   force(u_x); force(u_p); force(x_min); force(x_max); force(y_min); force(y_max); force(iqr_s)
   function(new_p) {
     xp <- as.numeric(new_p)
@@ -519,8 +526,11 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     yv_m <- m$ind$y_val
     if (is.numeric(yv_m)) as.numeric(yv_m) else yv_m
   }))) <= 1L
-  fold_ids_list <- Filter(Negate(is.null), lapply(recipe_list, function(r) r$fold_ids))
-  folds_aligned <- length(unique(fold_ids_list)) <= 1L
+  fold_ids_list <- Filter(Negate(is.null), lapply(seq_along(recipe_list), function(idx_r) {
+    r <- recipe_list[[idx_r]]
+    if (idx_r == 1L || !identical(r$evaluator, "precomputed_oof")) r$fold_ids else NULL
+  }))
+  folds_aligned <- length(unique(lapply(fold_ids_list, as.integer))) <= 1L
   skip_harm_equal <- identical(method, "equal") && !isTRUE(train_models)
 
   for (nm_chk in names(cand_metadata)) {
@@ -594,6 +604,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       ind_re <- cand_metadata[[nm]]$ind
       rec_re <- cand_metadata[[nm]]$recipe
       ind_re$fitness <- NA_real_
+      ind_re$fold_models <- NULL
       cand_eval <- cand_metadata[[nm]]$evaluator
 
       cand_extra <- if (!is.null(ind_re$extra_args) && length(ind_re$extra_args) > 0) {
@@ -876,8 +887,8 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     ind_i <- meta$ind
     rec_i <- meta$recipe
     eval_i <- meta$evaluator
-    ind_str <- individual_to_recipe_string(ind_i)
-    best_ind_str <- individual_to_recipe_string(rec_i$best_individual)
+    ind_str <- individual_to_cache_key(ind_i)
+    best_ind_str <- individual_to_cache_key(rec_i$best_individual)
 
     active_evaluators[[name]] <- eval_i
 
@@ -1011,8 +1022,10 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       } else {
         nrow(res_full$train)
       }
-      oof_y_i <- if (!is.null(ind_i$y_val)) ind_i$y_val else rec_i$best_individual$y_val
-      oof_pt_i <- if (!is.null(ind_i$val_preds_trans)) ind_i$val_preds_trans else rec_i$best_individual$val_preds_trans
+      has_own_oof_trans <- !is.null(ind_i$y_val) && !is.null(ind_i$val_preds_trans) &&
+        length(ind_i$y_val) == NROW(ind_i$val_preds_trans)
+      oof_y_i <- if (has_own_oof_trans) ind_i$y_val else NULL
+      oof_pt_i <- if (has_own_oof_trans) ind_i$val_preds_trans else NULL
 
       fit_res_i <- .fit_final_individual_model(
         ind = applied_ind, train_dt = res_full$train, target_col = target_col,
@@ -1238,11 +1251,42 @@ as_oof_recipe <- function(oof_preds, y_true, test_preds = NULL,
     stop("Both 'oof_preds' and 'y_true' are required in as_oof_recipe().", call. = FALSE)
   }
   if (identical(task, "auto")) {
-    task <- if (is.matrix(oof_preds) && ncol(oof_preds) > 1L) {
+    task <- if (is.matrix(oof_preds) && ncol(oof_preds) > 2L) {
+      "multiclass"
+    } else if (is.matrix(oof_preds) && ncol(oof_preds) == 2L &&
+               (!is.null(classes) && length(classes) == 2L && length(unique(y_true[!is.na(y_true)])) > 2L)) {
       "multiclass"
     } else {
       .infer_task_type(y_true, "auto")
     }
+  }
+
+  extract_binary_prob_vec <- function(p, arg_label) {
+    if (is.matrix(p) || is.data.frame(p)) {
+      pm <- as.matrix(p)
+      storage.mode(pm) <- "double"
+      if (ncol(pm) == 1L) {
+        return(as.numeric(pm[, 1L]))
+      }
+      if (ncol(pm) == 2L) {
+        pos_col <- 2L
+        cn <- colnames(pm)
+        if (!is.null(cn) && all(nzchar(cn))) {
+          y_lvls <- if (is.factor(y_true)) levels(y_true) else sort(unique(as.character(y_true[!is.na(y_true)])))
+          if (length(y_lvls) == 2L && y_lvls[2L] %in% cn) {
+            pos_col <- match(y_lvls[2L], cn)
+          } else if ("1" %in% cn) {
+            pos_col <- match("1", cn)
+          } else if ("TRUE" %in% cn) {
+            pos_col <- match("TRUE", cn)
+          }
+        }
+        return(as.numeric(pm[, pos_col]))
+      }
+      stop(sprintf("Binary classification '%s' has %d columns; expected a numeric vector or 1/2-column probability matrix.",
+                   arg_label, ncol(pm)), call. = FALSE)
+    }
+    as.numeric(p)
   }
 
   if (task == "multiclass") {
@@ -1252,13 +1296,17 @@ as_oof_recipe <- function(oof_preds, y_true, test_preds = NULL,
       classes <- if (!is.null(colnames(oof_mat)) && all(nzchar(colnames(oof_mat)))) {
         colnames(oof_mat)
       } else {
-        sort(unique(as.character(y_true)))
+        sort(unique(as.character(y_true[!is.na(y_true)])))
       }
     }
+    classes <- as.character(classes)
     if (ncol(oof_mat) != length(classes)) {
       stop(sprintf("Multiclass oof_preds has %d columns, expected %d classes.", ncol(oof_mat), length(classes)), call. = FALSE)
     }
-    colnames(oof_mat) <- classes
+    if (!is.null(colnames(oof_mat)) && all(nzchar(colnames(oof_mat))) && all(classes %in% colnames(oof_mat))) {
+      oof_mat <- oof_mat[, classes, drop = FALSE]
+    }
+    oof_mat <- .normalize_multiclass_probs(oof_mat, n_rows = nrow(oof_mat), num_class = length(classes), col_names = classes)
     y_val <- if (is.numeric(y_true) && all(y_true %in% (seq_along(classes) - 1L))) {
       as.integer(y_true)
     } else {
@@ -1268,20 +1316,31 @@ as_oof_recipe <- function(oof_preds, y_true, test_preds = NULL,
     test_clean <- if (!is.null(test_preds)) {
       tm <- as.matrix(test_preds)
       storage.mode(tm) <- "double"
-      colnames(tm) <- classes
-      tm
+      if (ncol(tm) != length(classes)) {
+        stop(sprintf("Multiclass test_preds has %d columns, expected %d classes.", ncol(tm), length(classes)), call. = FALSE)
+      }
+      if (!is.null(colnames(tm)) && all(nzchar(colnames(tm))) && all(classes %in% colnames(tm))) {
+        tm <- tm[, classes, drop = FALSE]
+      }
+      .normalize_multiclass_probs(tm, n_rows = nrow(tm), num_class = length(classes), col_names = classes)
     } else {
       NULL
     }
     n_oof <- nrow(oof_clean)
   } else if (task == "classification") {
     y_val <- encode_binary_target(y_true)
-    oof_clean <- as.numeric(oof_preds)
-    test_clean <- if (!is.null(test_preds)) as.numeric(test_preds) else NULL
+    oof_clean <- extract_binary_prob_vec(oof_preds, "oof_preds")
+    test_clean <- if (!is.null(test_preds)) extract_binary_prob_vec(test_preds, "test_preds") else NULL
     classes <- NULL
     n_oof <- length(oof_clean)
   } else {
     y_val <- as.numeric(y_true)
+    if (is.matrix(oof_preds) && ncol(oof_preds) > 1L) {
+      stop(sprintf("Regression 'oof_preds' must be a 1D vector (got %d-column matrix).", ncol(oof_preds)), call. = FALSE)
+    }
+    if (!is.null(test_preds) && is.matrix(test_preds) && ncol(test_preds) > 1L) {
+      stop(sprintf("Regression 'test_preds' must be a 1D vector (got %d-column matrix).", ncol(test_preds)), call. = FALSE)
+    }
     oof_clean <- as.numeric(oof_preds)
     test_clean <- if (!is.null(test_preds)) as.numeric(test_preds) else NULL
     classes <- NULL
