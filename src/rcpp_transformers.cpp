@@ -258,13 +258,23 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
         }
         if (all_clean) {
           SEXP sym_sanitized = Rf_install("sanitized");
-          SEXP out_clean = ALTREP(x) ? PROTECT(Rf_shallow_duplicate(x)) : x;
-          if (Rf_isNull(Rf_getAttrib(out_clean, sym_sanitized))) {
-            SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
-            Rf_setAttrib(out_clean, sym_sanitized, lgl_true);
-            UNPROTECT(1);
+          if (!Rf_isNull(Rf_getAttrib(x, sym_sanitized))) {
+            return x;
           }
-          if (out_clean != x) UNPROTECT(1);
+          int n_prot = 0;
+          SEXP out_clean = x;
+          if (MAYBE_REFERENCED(x) || ALTREP(x)) {
+            out_clean = PROTECT(R_tryWrap(x));
+            n_prot++;
+            if (out_clean == x) {
+              out_clean = PROTECT(Rf_duplicate(x));
+              n_prot++;
+            }
+          }
+          SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
+          n_prot++;
+          Rf_setAttrib(out_clean, sym_sanitized, lgl_true);
+          UNPROTECT(n_prot);
           return out_clean;
         }
         copy_prefix = first_bad;

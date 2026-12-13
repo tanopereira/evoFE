@@ -322,8 +322,18 @@ test_that("rcpp_sanitize_feature_matrix stamps sanitized attribute on clean matr
   colnames(m_clean) <- paste0("f", 1:4)
   s1 <- evoFE:::.sanitize_feature_matrix(m_clean, threads = 1L)
   expect_true(isTRUE(attr(s1, "sanitized", exact = TRUE)))
+  expect_null(attr(m_clean, "sanitized", exact = TRUE)) # Caller matrix must never be mutated in-place
   expect_equal(dim(s1), c(5L, 4L))
   expect_equal(colnames(s1), paste0("f", 1:4))
+
+  # In-place edit on caller matrix after invisible(sanitize_feature_matrix(m)) must still sanitize Inf
+  m_mut <- matrix(c(1.0, 2.0, 3.0, 4.0), nrow = 2L, ncol = 2L)
+  invisible(evoFE:::.sanitize_feature_matrix(m_mut, threads = 1L))
+  expect_null(attr(m_mut, "sanitized", exact = TRUE))
+  m_mut[1L, 1L] <- Inf
+  s_mut <- evoFE:::.sanitize_feature_matrix(m_mut, threads = 1L)
+  expect_true(is.na(s_mut[1L, 1L]))
+  expect_equal(s_mut[2L, 1L], 2.0)
 
   # ALTREP compact integer sequence column inside data.table
   dt_alt <- data.table::data.table(a = 1:50, b = seq_len(50L) * 1.5, c = factor(rep(c("x", "y"), 25L)))
