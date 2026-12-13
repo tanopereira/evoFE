@@ -83,10 +83,9 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
     if (length(importances) == 0L) return(sample(cols, size, replace = replace))
 
     is_active_vec <- !(cols %in% all_raw_cols) | (cols %in% active_raw_cols)
-    vals <- vapply(cols, function(c) {
-      v <- if (c %in% names(importances)) importances[[c]] else baseline
-      if (is.na(v) || !is.finite(v)) baseline else v
-    }, numeric(1))
+    vals <- unname(importances[cols])
+    bad_v <- is.na(vals) | !is.finite(vals)
+    if (any(bad_v)) vals[bad_v] <- baseline
 
     eff_temp <- max(1e-6, temperature / max(1.0, length(cols)))
     max_v <- if (any(is_active_vec)) max(vals[is_active_vec]) else max(vals)
@@ -131,10 +130,8 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       gene_imps <- vapply(ind$genes, function(g) {
         deps <- .gene_dependents(g$output_col, ind$genes)
         rel_cols <- c(g$output_col, deps)
-        vals <- vapply(rel_cols, function(col_nm) {
-          if (col_nm %in% names(importances)) importances[[col_nm]] else 0.0
-        }, numeric(1))
-        vals[!is.finite(vals)] <- 0.0
+        vals <- unname(importances[rel_cols])
+        vals[is.na(vals) | !is.finite(vals)] <- 0.0
         max(vals)
       }, numeric(1))
       # Invert: low importance -> high removal probability
@@ -159,14 +156,18 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
     is_multi <- t_def$type %in% c("multivariate", "supervised_multivariate")
     old_formula <- gene_to_formula(gene_to_mod)
 
-    blocked_self <- unique(c(gene_to_mod$output_col, .gene_dependents(gene_to_mod$output_col, ind$genes)))
+    blocked_deps <- .gene_dependents(gene_to_mod$output_col, ind$genes)
+    blocked_self <- unique(c(gene_to_mod$output_col, blocked_deps))
     gene_num_ex <- setdiff(gene_num, blocked_self)
     gene_cat_ex <- setdiff(gene_cat, blocked_self)
     gene_date_ex <- setdiff(gene_date, blocked_self)
     avail_num <- c(ind$all_numeric_cols, gene_num_ex)
     avail_cat <- c(ind$all_categorical_cols, gene_cat_ex)
     avail_date <- c(ind$all_datetime_cols, gene_date_ex)
-    if (.requires_unsupervised_inputs(t_name) && length(tainted_cols) > 0L) {
+    dep_requires_unsup <- length(blocked_deps) > 0L && any(vapply(ind$genes, function(g) {
+      (g$output_col %in% blocked_deps) && .requires_unsupervised_inputs(g$transformer_name)
+    }, logical(1)))
+    if ((.requires_unsupervised_inputs(t_name) || dep_requires_unsup) && length(tainted_cols) > 0L) {
       avail_num <- setdiff(avail_num, tainted_cols)
       avail_cat <- setdiff(avail_cat, tainted_cols)
       avail_date <- setdiff(avail_date, tainted_cols)
@@ -239,9 +240,8 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       } else if (sub_op == "remove_col") {
         # Remove one column from a multivariate gene (importance-guided)
         cand_indices <- if (is_bgpca) seq.int(2L, length(gene_to_mod$input_cols)) else seq_along(gene_to_mod$input_cols)
-        col_imps <- sapply(gene_to_mod$input_cols[cand_indices], function(c) {
-          if (c %in% names(importances)) importances[[c]] else 0
-        })
+        col_imps <- if (length(importances) > 0L) unname(importances[gene_to_mod$input_cols[cand_indices]]) else numeric(length(cand_indices))
+        col_imps[is.na(col_imps) | !is.finite(col_imps)] <- 0.0
         removal_weights <- 1 / (col_imps + 1e-8)
         removal_weights[!is.finite(removal_weights)] <- 1
         drop_idx <- cand_indices[sample.int(length(cand_indices), 1L, prob = removal_weights)]
@@ -346,6 +346,9 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       }
 
       # Cascade renamed output columns through downstream non-sibling dependents (in topological order)
+      no_rep_binary <- c("subtract", "divide", "date_diff", "groupby_nunique",
+                         "cat_interaction_target_encode", "pair_target_encode", "pair_freq_encode")
+      cascade_invalid <- FALSE
       if (length(rename_map) > 0L) {
         non_sib_idx <- setdiff(seq_along(cand_genes), sib_idx)
         for (d_i in non_sib_idx) {
@@ -354,8 +357,19 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
           if (any(hit)) {
             old_d_out <- gd$output_col
             gd$input_cols[hit] <- unname(rename_map[gd$input_cols[hit]])
-            gd$state <- NULL
             td_def <- evo_transformers[[gd$transformer_name]]
+            allow_rep_d <- if (gd$transformer_name %in% no_rep_binary) {
+              FALSE
+            } else if (!is.null(td_def) && td_def$type %in% c("multivariate", "supervised_multivariate")) {
+              isTRUE(td_def$allow_replace)
+            } else {
+              TRUE
+            }
+            if (!allow_rep_d && anyDuplicated(gd$input_cols) > 0L) {
+              cascade_invalid <- TRUE
+              break
+            }
+            gd$state <- NULL
             if (!is.null(td_def) && !is.null(td_def$name_generator)) {
               gd$output_col <- td_def$name_generator(gd)
             }
@@ -378,7 +392,7 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
 
       kept_mask <- rep(TRUE, length(cand_genes))
       seen_sib_outs <- character(0)
-      conflict_found <- FALSE
+      conflict_found <- cascade_invalid
       for (k in changed_set) {
         ok_out <- cand_genes[[k]]$output_col
         if (ok_out %in% untouched_outs) {
@@ -464,10 +478,10 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
     
     if (!injected) {
       # Add a random gene
-      if (is.null(allowed_transformers) || identical(allowed_transformers, "all")) {
-        allowed_t <- names(evo_transformers)
+      allowed_t <- if (isTRUE(attr(allowed_transformers, "resolved", exact = TRUE))) {
+        allowed_transformers
       } else {
-        allowed_t <- allowed_transformers
+        .resolve_allowed_transformers(allowed_transformers)
       }
       allowed_t <- filter_transformers_for_task(allowed_t, task)
       if (length(allowed_t) == 0L) return(ind)
@@ -599,14 +613,15 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
         }
         
         # Avoid exact duplicates and add genes
-        existing_out <- sapply(ind$genes, function(g) g$output_col)
+        existing_out <- if (length(ind$genes) > 0L) vapply(ind$genes, function(gx) gx$output_col, character(1)) else character(0)
         added_any <- FALSE
         for (g in new_genes_to_add) {
           if (!(g$output_col %in% existing_out)) {
             ind$genes <- c(ind$genes, list(g))
+            existing_out <- c(existing_out, g$output_col)
             added_any <- TRUE
             if (verbose) {
-              message(sprintf("    [Mutation] Added gene: %s (%s)", 
+              message(sprintf("    [Mutation] Added gene: %s (%s)",
                               g$output_col, gene_to_formula(g)))
             }
           } else {
@@ -622,6 +637,12 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       }
     }
   }
-  ind$genes <- topological_sort_genes(ind$genes, c(ind$all_numeric_cols, ind$all_categorical_cols, ind$all_datetime_cols))
+  orig_all_cols <- c(ind$all_numeric_cols, ind$all_categorical_cols, ind$all_datetime_cols)
+  ind$genes <- topological_sort_genes(ind$genes, orig_all_cols)
+  ind$genes <- .prune_tainted_unsupervised_genes(ind$genes, orig_all_cols)
+  ind <- .ensure_min_active_mask(ind)
+  if (is.na(ind$fitness)) {
+    ind <- strip_loo_state(.clear_eval_artifacts(ind))
+  }
   ind
 }

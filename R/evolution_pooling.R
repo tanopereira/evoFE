@@ -40,8 +40,11 @@
   adopted <- FALSE
 
   if (length(deduped_genes) > 0L) {
+    orig_pool_cols <- c(best_ind$all_numeric_cols, best_ind$all_categorical_cols, best_ind$all_datetime_cols)
+    sorted_pool_genes <- topological_sort_genes(deduped_genes, orig_pool_cols)
+    sorted_pool_genes <- .prune_tainted_unsupervised_genes(sorted_pool_genes, orig_pool_cols)
     super_ind <- create_individual(
-      genes = deduped_genes,
+      genes = sorted_pool_genes,
       numeric_cols = best_ind$numeric_cols,
       categorical_cols = best_ind$categorical_cols,
       datetime_cols = best_ind$datetime_cols,
@@ -67,7 +70,7 @@
         !is.null(island_idx) && !is.null(island_shared_splits) &&
         island_idx <= length(island_shared_splits)
 
-      if (is_final && identical(evaluation_strategy, "metacv") && !identical(metacv_selection, "tournament") && is.null(island_idx)) {
+      if (identical(evaluation_strategy, "metacv") && !identical(metacv_selection, "tournament") && is.null(island_idx)) {
         if (is.null(best_ind$fold_metrics) || length(best_ind$fold_metrics) < islands) {
           best_full <- strip_individual_state(best_ind)
           best_full <- do.call(evaluate_fitness, .merge_call_args(
@@ -82,7 +85,8 @@
               complexity_penalty = complexity_penalty, complexity_mode = complexity_mode,
               complexity_floor = complexity_floor, complexity_target = complexity_target,
               baseline_fitness = baseline_fitness, running_best_fitness = best_ind$fitness,
-              n_samples = nrow(data), fitness_cache = fitness_cache
+              n_samples = if (!is.null(shared_full)) nrow(shared_full) else nrow(data),
+              fitness_cache = fitness_cache
             ),
             resolved_pool$extra_args
           ))
@@ -94,7 +98,7 @@
       }
 
       pool_cache_key <- if (!is.null(fitness_cache) && is.environment(fitness_cache) && !use_island_split) {
-        digest::digest(paste0(resolved_pool$evaluator, "::", super_key), algo = "md5", serialize = FALSE)
+        .make_fitness_cache_key(super_ind, evaluator = resolved_pool$evaluator, metric = metric, rec_key = super_key)
       } else {
         NULL
       }
@@ -529,6 +533,7 @@ confirm_top_k_candidates <- function(confirm_top_k, best_ind, pop = NULL,
 
   win_idx <- if (any(is.finite(mean_fits))) which.max(mean_fits) else 1L
   winner <- finalists[[win_idx]]
+  if (is.null(winner$evaluator)) winner$evaluator <- evaluator_main
   conf_win <- evald_finalists[[win_idx]]
 
   winner$confirm_fitness <- fit_split2[win_idx]

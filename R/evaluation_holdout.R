@@ -90,9 +90,12 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
   resolved_eval <- resolve_tuned_evaluator(evaluator, ind$best_params, list(...), always_unwrap = TRUE)
   final_evaluator <- resolved_eval$evaluator
   final_args <- resolved_eval$extra_args
-  tr_idx_off <- attr(train_fold, ".row_id", exact = TRUE)
-  va_idx_off <- attr(val_fold, ".row_id", exact = TRUE)
-  ho_idx_off <- attr(holdout_fold, ".row_id", exact = TRUE)
+  tr_orig_off <- attr(train_fold, ".orig_row_id", exact = TRUE)
+  va_orig_off <- attr(val_fold, ".orig_row_id", exact = TRUE)
+  ho_orig_off <- attr(holdout_fold, ".orig_row_id", exact = TRUE)
+  tr_idx_off <- if (!is.null(tr_orig_off)) tr_orig_off else attr(train_fold, ".row_id", exact = TRUE)
+  va_idx_off <- if (!is.null(va_orig_off)) va_orig_off else attr(val_fold, ".row_id", exact = TRUE)
+  ho_idx_off <- if (!is.null(ho_orig_off)) ho_orig_off else attr(holdout_fold, ".row_id", exact = TRUE)
   if (is.null(tr_idx_off) && !is.null(split_ids)) tr_idx_off <- which(split_ids == "train")
   if (is.null(va_idx_off) && !is.null(split_ids)) va_idx_off <- which(split_ids == "val")
   if (is.null(ho_idx_off) && !is.null(split_ids)) ho_idx_off <- which(split_ids == "holdout")
@@ -145,8 +148,10 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
                                           threads = threads, cat_schema = ho_cat_schema)
     ho_pred_args <- list(model = res_model$model, x_new = x_holdout, task = task, threads = threads)
     if (!is.null(ho_idx_off)) {
-      ho_offs <- .slice_offset_extra_args(raw_extra, ho_idx_off, NULL, n_total_off)
-      if (!is.null(ho_offs$offset)) ho_pred_args$offset <- ho_offs$offset
+      ho_pair <- .extract_sliced_offset_pair(raw_extra, ho_idx_off, NULL, n_total_off)
+      if (!is.null(ho_pair) && !is.null(ho_pair$train)) {
+        ho_pred_args$offset <- ho_pair$train
+      }
     }
     preds_holdout <- do.call(evaluator_entry$predict_func, ho_pred_args)
     if (use_tt && !is.null(tt_state_ho)) {
@@ -158,7 +163,7 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
       preds_holdout <- format_multiclass_predictions(preds_holdout, classes)
       ind$holdout_fitness <- compute_metric(y_holdout_encoded, preds_holdout, task, metric, num_class, threads = threads)
     } else if (task == "classification") {
-      y_holdout_encoded <- encode_binary_target(holdout_fold[[target_col]])
+      y_holdout_encoded <- .encode_binary_target_pair(train_fold_feat[[target_col]], holdout_fold[[target_col]])$val
       ind$holdout_fitness <- compute_metric(y_holdout_encoded, preds_holdout, task, metric, threads = threads)
     } else {
       ind$holdout_fitness <- compute_metric(holdout_fold[[target_col]], preds_holdout, task, metric, threads = threads)
@@ -171,7 +176,10 @@ evaluate_holdout_fitness <- function(ind, data, split_ids, shared_splits,
     tryCatch(evaluator_entry$cleanup_func(res_model$model), error = function(e) NULL)
   }
 
-  # Propagate updated genes
+  # Propagate updated genes & restored raw masks, stripping LOO training vectors
   ind$genes <- res$ind$genes
-  ind
+  ind$numeric_cols <- res$ind$numeric_cols
+  ind$categorical_cols <- res$ind$categorical_cols
+  ind$datetime_cols <- res$ind$datetime_cols
+  strip_loo_state(ind)
 }

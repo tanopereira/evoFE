@@ -1,3 +1,13 @@
+# Safely release native LightGBM Booster or Dataset handle
+.lightgbm_finalize_handle <- function(obj) {
+  if (is.null(obj)) return(invisible(NULL))
+  env <- tryCatch(obj$.__enclos_env__, error = function(e) NULL)
+  if (is.environment(env) && is.environment(env$private) && is.function(env$private$finalize)) {
+    tryCatch(env$private$finalize(), error = function(e) NULL)
+  }
+  invisible(NULL)
+}
+
 # Shared LightGBM Training Core (used by lightgbm and lightgbm_rf)
 .lightgbm_fit_core <- function(x_train, y_train, x_val = NULL, task = "classification",
                                threads = default_threads(), num_class = NULL, nrounds = 50,
@@ -26,11 +36,16 @@
     x_train <- .sanitize_feature_matrix(x_train, threads = threads)
   }
   cs <- attr(x_train, "cat_schema", exact = TRUE)
+  tr_feat_names <- colnames(x_train)
   if (!isTRUE(extra_params$.pre_sanitized)) {
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+  } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+    x_val <- .align_feature_columns(x_val, tr_feat_names)
   }
   cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
   cat_cols <- cat_info$cols
+
+  sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_train))
 
   offs <- .resolve_offset_args(
     extra_params,
@@ -40,16 +55,20 @@
     num_class = num_class
   )
 
+  y_val <- extra_params$y_val
+  enc_y <- .encode_booster_labels(y_train, y_val, task = task, num_class = num_class)
+  y_train <- enc_y$train
+  y_val <- enc_y$val
+
   dtrain <- if (length(cat_cols) > 0L) {
-    lightgbm::lgb.Dataset(data = x_train, label = y_train, categorical_feature = cat_cols)
+    lightgbm::lgb.Dataset(data = x_train, label = y_train, weight = sw, categorical_feature = cat_cols)
   } else {
-    lightgbm::lgb.Dataset(data = x_train, label = y_train)
+    lightgbm::lgb.Dataset(data = x_train, label = y_train, weight = sw)
   }
   if (!is.null(offs$train)) {
     lightgbm::set_field(dtrain, "init_score", as.numeric(offs$train))
   }
 
-  y_val <- extra_params$y_val
   metric_arg <- extra_params$metric
   early_stopping_rounds <- extra_params$early_stopping_rounds
 
@@ -210,11 +229,19 @@
   }
 
   attr(model, "evofe_cat_schema") <- cs
+  attr(model, "evofe_feature_names") <- tr_feat_names
   attr(model, "evofe_num_class") <- if (task == "multiclass") as.integer(num_class) else NULL
 
-  best_it <- if (!is.null(model$best_iter) && model$best_iter > 0) model$best_iter else NULL
+  best_it <- if (!is.null(model$best_iter) && is.finite(model$best_iter) && model$best_iter > 0) {
+    as.integer(model$best_iter)
+  } else if (!is.null(esr) && is.finite(esr) && esr > 0) {
+    ci <- tryCatch(model$current_iter(), error = function(e) NULL)
+    if (!is.null(ci) && is.finite(ci) && ci > 0) as.integer(ci) else NULL
+  } else {
+    NULL
+  }
   preds <- if (!is.null(x_val)) {
-    if (!is.null(offs$val)) {
+    p_val <- if (!is.null(offs$val)) {
       # predict.lgb.Booster does not add test init_score automatically; combine in raw margin space
       raw_p <- if (!is.null(best_it)) {
         stats::predict(model, x_val, num_iteration = best_it, type = "raw", params = list(num_threads = threads))
@@ -226,6 +253,11 @@
       stats::predict(model, x_val, num_iteration = best_it, params = list(num_threads = threads))
     } else {
       stats::predict(model, x_val, params = list(num_threads = threads))
+    }
+    if (identical(task, "multiclass")) {
+      .normalize_multiclass_probs(p_val, n_rows = nrow(x_val), num_class = num_class, byrow_if_vec = TRUE)
+    } else {
+      p_val
     }
   } else {
     NULL
@@ -259,7 +291,11 @@
     NULL
   }
 
-  rm(dtrain)
+  if (length(valids) > 0L && !is.null(valids$val)) {
+    .lightgbm_finalize_handle(valids$val)
+  }
+  .lightgbm_finalize_handle(dtrain)
+  rm(dtrain, valids)
   list(model = model, predictions = preds, importances = importances, best_iteration = best_it)
 }
 
@@ -273,7 +309,8 @@
     th <- if (!is.null(model$params$num_threads)) as.integer(model$params$num_threads) else default_threads()
   }
   cs <- attr(model, "evofe_cat_schema", exact = TRUE)
-  x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs)
+  fnms <- attr(model, "evofe_feature_names", exact = TRUE)
+  x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs, feature_names = fnms)
   nc <- attr(model, "evofe_num_class", exact = TRUE)
   if (is.null(nc) && identical(task, "multiclass")) nc <- model$params$num_class
   off_new <- .resolve_offset_args(extra_args, n_new = nrow(x_new), task = task, num_class = nc)$new
@@ -286,19 +323,23 @@
     NULL
   }
 
-  if (!is.null(off_new)) {
+  preds <- if (!is.null(off_new)) {
     raw_p <- if (!is.null(num_iter) && num_iter > 0) {
       stats::predict(model, x_new, num_iteration = num_iter, type = "raw", params = list(num_threads = th))
     } else {
       stats::predict(model, x_new, type = "raw", params = list(num_threads = th))
     }
-    return(.apply_raw_margin_offset(raw_p, off_new, task = task, n_rows = nrow(x_new), num_class = nc))
-  }
-
-  if (!is.null(num_iter) && num_iter > 0) {
+    .apply_raw_margin_offset(raw_p, off_new, task = task, n_rows = nrow(x_new), num_class = nc)
+  } else if (!is.null(num_iter) && num_iter > 0) {
     stats::predict(model, x_new, num_iteration = num_iter, params = list(num_threads = th))
   } else {
     stats::predict(model, x_new, params = list(num_threads = th))
+  }
+
+  if (identical(task, "multiclass")) {
+    .normalize_multiclass_probs(preds, n_rows = nrow(x_new), num_class = nc, byrow_if_vec = TRUE)
+  } else {
+    preds
   }
 }
 
@@ -317,6 +358,7 @@ register_evaluator(
   predict_func = function(model, x_new, task, ...) {
     .lightgbm_predict_core(model = model, x_new = x_new, task = task, ...)
   },
+  cleanup_func = .lightgbm_finalize_handle,
   traits = list(is_tree = TRUE, iteration_param = "nrounds", scale_iterations_with_data = TRUE)
 )
 
@@ -344,5 +386,6 @@ register_evaluator(
   predict_func = function(model, x_new, task, ...) {
     .lightgbm_predict_core(model = model, x_new = x_new, task = task, ...)
   },
+  cleanup_func = .lightgbm_finalize_handle,
   traits = list(is_tree = TRUE, iteration_param = "nrounds", scale_iterations_with_data = FALSE)
 )

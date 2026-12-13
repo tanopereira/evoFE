@@ -1,31 +1,42 @@
 # Binning & rank transformers: quantile/log binning, ECDF ranks.
 # Split out of transformers.R; loaded after it (alphabetical file order).
 
+.fit_quantile_boundaries <- function(raw_x, Q) {
+  x_num <- suppressWarnings(as.numeric(raw_x))
+  x_fin <- x_num[is.finite(x_num)]
+  if (length(x_fin) == 0L) return(numeric(0))
+  boundaries <- tryCatch({
+    stats::quantile(x_fin, probs = seq(0, 1, length.out = Q + 1), na.rm = TRUE, names = FALSE)
+  }, error = function(e) {
+    numeric(0)
+  })
+  unique(boundaries[is.finite(boundaries)])
+}
+
+.apply_quantile_boundaries <- function(raw_x, boundaries) {
+  n <- length(raw_x)
+  if (n == 0L) return(integer(0))
+  if (length(boundaries) <= 1L) return(rep.int(1L, n))
+  x_num <- if (is.numeric(raw_x)) as.numeric(raw_x) else suppressWarnings(as.numeric(raw_x))
+  res <- integer(n)
+  fin <- is.finite(x_num)
+  if (any(fin)) {
+    res[fin] <- findInterval(x_num[fin], boundaries, all.inside = TRUE)
+  }
+  as.integer(res)
+}
+
 evo_transformers$quantile_binning <- create_transformer(
   name = "quantile_binning",
   type = "unary",
   input_type = "numeric",
   fit_func = function(data, gene, target_col = NULL) {
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
     Q <- if (!is.null(gene$params$Q)) gene$params$Q else 5
-    boundaries <- tryCatch({
-      stats::quantile(x, probs = seq(0, 1, length.out = Q + 1), na.rm = TRUE, names = FALSE)
-    }, error = function(e) {
-      c(-Inf, rep(0, Q - 1), Inf)
-    })
-    boundaries <- unique(boundaries)
-    list(boundaries = boundaries)
+    list(boundaries = .fit_quantile_boundaries(data[[gene$input_cols[1]]], Q))
   },
   apply_func = function(data, gene, state = NULL) {
-    if (is.null(state) || is.null(state$boundaries)) return(rep(0, nrow(data)))
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
-    boundaries <- state$boundaries
-    if (length(boundaries) <= 1) return(rep(1L, length(x)))
-    res <- findInterval(x, boundaries, all.inside = TRUE)
-    res[is.na(res)] <- 0
-    as.integer(res)
+    if (is.null(state) || is.null(state$boundaries)) return(rep(0L, nrow(data)))
+    .apply_quantile_boundaries(data[[gene$input_cols[1]]], state$boundaries)
   },
   name_generator = function(gene) .gene_col_name(gene, "qb")
 )
@@ -36,10 +47,9 @@ evo_transformers$log_binning <- create_transformer(
   type = "unary",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
+    x <- as.numeric(data[[gene$input_cols[1]]])
     base <- if (!is.null(gene$params$base)) gene$params$base else 2
-    res <- floor(log(abs(x) + 1, base = base))
+    res <- floor(log1p(abs(x)) / log(base))
     res[!is.finite(res)] <- 0
     as.integer(res)
   },
@@ -53,26 +63,12 @@ evo_transformers$quantile_binning_cat <- create_transformer(
   input_type = "numeric",
   output_type = "categorical",
   fit_func = function(data, gene, target_col = NULL) {
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
     Q <- if (!is.null(gene$params$Q)) gene$params$Q else 5
-    boundaries <- tryCatch({
-      stats::quantile(x, probs = seq(0, 1, length.out = Q + 1), na.rm = TRUE, names = FALSE)
-    }, error = function(e) {
-      c(-Inf, rep(0, Q - 1), Inf)
-    })
-    boundaries <- unique(boundaries)
-    list(boundaries = boundaries)
+    list(boundaries = .fit_quantile_boundaries(data[[gene$input_cols[1]]], Q))
   },
   apply_func = function(data, gene, state = NULL) {
-    if (is.null(state) || is.null(state$boundaries)) return(factor(rep("bin_1", nrow(data))))
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
-    boundaries <- state$boundaries
-    if (length(boundaries) <= 1) return(rep(1L, length(x)))
-    res <- findInterval(x, boundaries, all.inside = TRUE)
-    res[is.na(res)] <- 0
-    as.integer(res)
+    if (is.null(state) || is.null(state$boundaries)) return(rep(1L, nrow(data)))
+    .apply_quantile_boundaries(data[[gene$input_cols[1]]], state$boundaries)
   },
   name_generator = function(gene) .gene_col_name(gene, "qbc")
 )
@@ -84,10 +80,9 @@ evo_transformers$log_binning_cat <- create_transformer(
   input_type = "numeric",
   output_type = "categorical",
   apply_func = function(data, gene, state = NULL) {
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
+    x <- as.numeric(data[[gene$input_cols[1]]])
     base <- if (!is.null(gene$params$base)) gene$params$base else 2
-    res <- floor(log(abs(x) + 1, base = base))
+    res <- floor(log1p(abs(x)) / log(base))
     res[!is.finite(res)] <- 0
     as.integer(res)
   },

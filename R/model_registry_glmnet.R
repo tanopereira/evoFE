@@ -93,6 +93,39 @@
   fit
 }
 
+# Pad observed-class glmnet probability matrices or 3D arrays back to full class schema
+.pad_glmnet_multiclass_probs <- function(p_obj, obs_levels, full_levels, n_rows) {
+  if (is.null(full_levels) || length(full_levels) == 0L) {
+    if (length(dim(p_obj)) == 3L) return(p_obj)
+    return(.normalize_multiclass_probs(p_obj, n_rows = n_rows))
+  }
+  k_full <- length(full_levels)
+  pos <- match(as.character(obs_levels), as.character(full_levels))
+  if (length(dim(p_obj)) == 3L) {
+    if (dim(p_obj)[2L] == k_full && !anyNA(pos) && identical(pos, seq_len(k_full))) {
+      dimnames(p_obj)[[2L]] <- as.character(full_levels)
+      return(p_obj)
+    }
+    n_lam <- dim(p_obj)[3L]
+    out_3d <- array(0.0, dim = c(n_rows, k_full, n_lam), dimnames = list(NULL, as.character(full_levels), NULL))
+    ok <- which(!is.na(pos) & pos >= 1L & pos <= k_full)
+    if (length(ok) > 0L) {
+      out_3d[, pos[ok], ] <- p_obj[, ok, , drop = FALSE]
+    }
+    return(out_3d)
+  }
+  p_mat <- if (is.matrix(p_obj)) p_obj else matrix(as.numeric(p_obj), nrow = n_rows)
+  if (ncol(p_mat) == k_full && !anyNA(pos) && identical(pos, seq_len(k_full))) {
+    return(.normalize_multiclass_probs(p_mat, n_rows = n_rows, num_class = k_full, col_names = full_levels))
+  }
+  out <- matrix(0.0, nrow = n_rows, ncol = k_full)
+  ok <- which(!is.na(pos) & pos >= 1L & pos <= k_full & seq_along(pos) <= ncol(p_mat))
+  if (length(ok) > 0L) {
+    out[, pos[ok]] <- p_mat[, ok, drop = FALSE]
+  }
+  .normalize_multiclass_probs(out, n_rows = n_rows, num_class = k_full, col_names = full_levels)
+}
+
 # Shared Penalized Linear (glmnet) Core (used by lm and spline_lm)
 .glmnet_fit_core <- function(x_train, y_train, x_val = NULL, task = "regression",
                              threads = default_threads(), num_class = NULL, nrounds = 50, ...) {
@@ -131,8 +164,11 @@
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
+    tr_feat_names <- colnames(x_train)
     if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
     imp_tr <- .impute_and_col_stats(x_train, compute_sd = compute_imp, threads = threads)
     x_mat <- imp_tr$mat
@@ -194,10 +230,46 @@
     "default"
   }
 
-  y_fit <- if (task == "regression") as.numeric(y_train) else as.factor(y_train)
+  sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_mat))
+
+  full_levels <- if (task == "regression") {
+    NULL
+  } else if (task == "classification") {
+    levels(as.factor(y_train))
+  } else if (is.factor(y_train)) {
+    lv_f <- levels(y_train)
+    if (!is.null(num_class) && length(lv_f) < as.integer(num_class)) {
+      c(lv_f, paste0(".__missing_cls_", seq_len(as.integer(num_class) - length(lv_f))))
+    } else {
+      lv_f
+    }
+  } else if (!is.null(num_class) && is.numeric(y_train)) {
+    nc_i <- as.integer(num_class)
+    u_num <- sort(unique(stats::na.omit(y_train)))
+    if (length(u_num) > 0L && all(u_num %in% seq(0L, nc_i - 1L))) {
+      as.character(seq(0L, nc_i - 1L))
+    } else if (length(u_num) > 0L && all(u_num %in% seq_len(nc_i))) {
+      as.character(seq_len(nc_i))
+    } else {
+      as.character(seq(0L, nc_i - 1L))
+    }
+  } else {
+    lv_c <- levels(as.factor(y_train))
+    if (!is.null(num_class) && length(lv_c) < as.integer(num_class)) {
+      c(lv_c, paste0(".__missing_cls_", seq_len(as.integer(num_class) - length(lv_c))))
+    } else {
+      lv_c
+    }
+  }
+
+  y_fit <- if (task == "regression") {
+    as.numeric(y_train)
+  } else {
+    droplevels(factor(as.character(y_train), levels = full_levels))
+  }
   y_levels <- if (task == "regression") NULL else levels(y_fit)
   eff_nc <- if (task == "multiclass") {
-    max(length(y_levels), if (!is.null(num_class)) as.integer(num_class) else 0L)
+    max(length(full_levels), if (!is.null(num_class)) as.integer(num_class) else 0L)
   } else {
     NULL
   }
@@ -208,14 +280,21 @@
     n_val = if (!is.null(val_mat)) nrow(val_mat) else NULL,
     task = task,
     num_class = eff_nc,
-    target_levels = y_levels
+    target_levels = full_levels
   )
   off_tr <- offs$train
   off_va <- offs$val
   uses_offset <- !is.null(off_tr)
   if (uses_offset && task == "multiclass") {
+    if (ncol(off_tr) == length(full_levels) && length(y_levels) < length(full_levels)) {
+      obs_pos <- match(y_levels, full_levels)
+      off_tr <- off_tr[, obs_pos, drop = FALSE]
+      if (!is.null(off_va) && ncol(off_va) == length(full_levels)) {
+        off_va <- off_va[, obs_pos, drop = FALSE]
+      }
+    }
     if (ncol(off_tr) != length(y_levels)) {
-      stop(sprintf("Multiclass offset columns (%d) must match observed classes (%d).", ncol(off_tr), length(y_levels)))
+      stop(sprintf("Multiclass offset columns (%d) must match observed/full classes (%d).", ncol(off_tr), length(full_levels)))
     }
     colnames(off_tr) <- y_levels
     if (!is.null(off_va)) colnames(off_va) <- y_levels
@@ -233,7 +312,7 @@
   # Degeneracy checks: single-class targets, constant regression targets, or 0 features
   u_train <- unique(y_train[!is.na(y_train)])
   is_const_reg <- (task == "regression") && (length(unique(y_train[is.finite(y_train)])) < 2L)
-  is_single_cls <- (task %in% c("classification", "multiclass")) && (length(u_train) < 2L)
+  is_single_cls <- (task %in% c("classification", "multiclass")) && (length(y_levels) < 2L)
   if (is_single_cls || is_const_reg || ncol(x_mat) == 0L) {
     single_class <- if (length(u_train) >= 1L) u_train[1] else 0
     reg_const <- if (any(is.finite(y_train))) mean(y_train[is.finite(y_train)]) else 0.0
@@ -243,10 +322,12 @@
       degenerate_reg = reg_const,
       task = task,
       col_means = col_means,
+      feature_names = all_feats,
       s = s_choice,
       num_class = eff_nc,
       uses_offset = uses_offset,
       offset_levels = y_levels,
+      full_levels = full_levels,
       cat_schema = cs,
       is_sparse = is_sparse,
       call = call("glmnet", alpha = alpha)
@@ -262,7 +343,8 @@
       } else {
         k <- if (!is.null(eff_nc) && eff_nc > 0L) eff_nc else 2L
         preds <- matrix(0.0, nrow = nrow(val_mat), ncol = k)
-        cls_pos <- if (!is.null(y_levels)) match(as.character(single_class), as.character(y_levels)) else NA_integer_
+        if (!is.null(full_levels) && length(full_levels) == k) colnames(preds) <- full_levels
+        cls_pos <- if (!is.null(full_levels)) match(as.character(single_class), as.character(full_levels)) else NA_integer_
         if (!is.na(cls_pos) && cls_pos >= 1L && cls_pos <= k) {
           col_idx <- cls_pos
         } else {
@@ -286,6 +368,32 @@
   fit_mat <- if (is_single_col) cbind(x_mat, .__dummy__ = 0.0) else x_mat
   if (is_single_col && !is.null(val_mat)) val_mat <- cbind(val_mat, .__dummy__ = 0.0)
 
+  # Protect glmnet binomial/multinomial from singleton classes (count == 1) via half-weight duplication
+  fit_mat_eff <- fit_mat
+  y_fit_eff <- y_fit
+  off_tr_eff <- off_tr
+  sw_eff <- sw
+  if (task %in% c("classification", "multiclass")) {
+    cls_cnt <- tabulate(y_fit, nbins = length(y_levels))
+    if (any(cls_cnt == 1L)) {
+      dup_rows <- which(as.integer(y_fit) %in% which(cls_cnt == 1L))
+      if (length(dup_rows) > 0L) {
+        fit_mat_eff <- rbind(fit_mat, fit_mat[dup_rows, , drop = FALSE])
+        y_fit_eff <- factor(c(as.character(y_fit), as.character(y_fit[dup_rows])), levels = y_levels)
+        if (!is.null(off_tr)) {
+          off_tr_eff <- if (is.matrix(off_tr)) {
+            rbind(off_tr, off_tr[dup_rows, , drop = FALSE])
+          } else {
+            c(off_tr, off_tr[dup_rows])
+          }
+        }
+        base_w <- if (is.null(sw)) rep(1.0, nrow(fit_mat)) else as.numeric(sw)
+        base_w[dup_rows] <- 0.5 * base_w[dup_rows]
+        sw_eff <- c(base_w, base_w[dup_rows])
+      }
+    }
+  }
+
   family_str <- switch(task,
     regression = "gaussian",
     classification = "binomial",
@@ -296,18 +404,30 @@
   preds <- NULL
   best_lambda <- NULL
   s_extract <- s_choice
+  muffle_small_class_warn <- function(expr) {
+    withCallingHandlers(
+      expr,
+      warning = function(w) {
+        if (grepl("fewer than 8", conditionMessage(w), fixed = TRUE)) {
+          invokeRestart("muffleWarning")
+        }
+      }
+    )
+  }
 
   if (!is.null(lambda_val) && !isTRUE(relax)) {
     # Case A: scalar lambda supplied (e.g. MBO trial) -> single glmnet fit, zero CV
-    model <- glmnet::glmnet(
-      x = fit_mat,
-      y = y_fit,
+    glm_args <- list(
+      x = fit_mat_eff,
+      y = y_fit_eff,
       family = family_str,
       alpha = alpha,
       lambda = lambda_val,
-      offset = off_tr,
+      offset = off_tr_eff,
       standardize = standardize
     )
+    if (!is.null(sw_eff)) glm_args$weights <- sw_eff
+    model <- muffle_small_class_warn(do.call(glmnet::glmnet, glm_args))
     model$call <- call("glmnet", alpha = alpha)
     best_lambda <- lambda_val
     s_extract <- best_lambda
@@ -318,26 +438,33 @@
         preds <- as.numeric(stats::predict(model, newx = val_mat, s = best_lambda, type = "response", newoffset = off_va))
       } else {
         p_array <- stats::predict(model, newx = val_mat, s = best_lambda, type = "response", newoffset = off_va)
-        preds <- matrix(p_array[, , 1L], nrow = nrow(val_mat), ncol = dim(p_array)[2L])
-        if (!is.null(dimnames(p_array)[[2L]])) colnames(preds) <- dimnames(p_array)[[2L]]
+        p_raw <- matrix(p_array[, , 1L], nrow = nrow(val_mat), ncol = dim(p_array)[2L])
+        obs_lv <- if (!is.null(dimnames(p_array)[[2L]])) dimnames(p_array)[[2L]] else y_levels
+        preds <- .pad_glmnet_multiclass_probs(p_raw, obs_lv, full_levels, nrow(val_mat))
       }
     }
   } else if (is.null(lambda_val) && !is.null(val_mat) && !is.null(y_val) && !use_cv && !isTRUE(relax)) {
     # Case B: validation set provided -> single glmnet path, score once on val_mat, keep winning lambda
-    fit <- glmnet::glmnet(
-      x = fit_mat,
-      y = y_fit,
+    glm_args <- list(
+      x = fit_mat_eff,
+      y = y_fit_eff,
       family = family_str,
       alpha = alpha,
-      offset = off_tr,
+      offset = off_tr_eff,
       standardize = standardize
     )
+    if (!is.null(sw_eff)) glm_args$weights <- sw_eff
+    fit <- muffle_small_class_warn(do.call(glmnet::glmnet, glm_args))
     p_all <- stats::predict(fit, newx = val_mat, type = "response", newoffset = off_va)
+    if (task == "multiclass") {
+      obs_lv <- if (!is.null(dimnames(p_all)[[2L]])) dimnames(p_all)[[2L]] else y_levels
+      p_all <- .pad_glmnet_multiclass_probs(p_all, obs_lv, full_levels, nrow(val_mat))
+    }
     best_idx <- .select_glmnet_val_lambda(
       p_all = p_all,
       lambdas = fit$lambda,
       y_val = y_val,
-      y_levels = y_levels,
+      y_levels = if (task == "multiclass") full_levels else y_levels,
       task = task,
       metric_arg = metric_arg,
       cm_arg = cm_arg,
@@ -348,57 +475,56 @@
     best_lambda <- fit$lambda[best_idx]
     s_extract <- best_lambda
     if (task == "multiclass") {
-      preds <- matrix(p_all[, , best_idx], nrow = nrow(val_mat), ncol = dim(p_all)[2L])
-      if (!is.null(dimnames(p_all)[[2L]])) colnames(preds) <- dimnames(p_all)[[2L]]
+      p_raw <- matrix(p_all[, , best_idx], nrow = nrow(val_mat), ncol = dim(p_all)[2L])
+      preds <- .normalize_multiclass_probs(p_raw, n_rows = nrow(val_mat), num_class = eff_nc, col_names = full_levels)
     } else {
       preds <- as.numeric(p_all[, best_idx])
     }
     model <- .trim_glmnet_model(fit, best_idx, alpha)
   } else {
     # Case C: no validation set (or use_cv / relax requested) -> cv.glmnet fallback
-    nfolds <- min(5L, nrow(fit_mat))
+    nfolds <- min(5L, nrow(fit_mat_eff))
     if (!is.null(extra_params[["nfolds"]])) {
-      nfolds <- min(as.integer(extra_params[["nfolds"]]), nrow(fit_mat))
+      nfolds <- min(as.integer(extra_params[["nfolds"]]), nrow(fit_mat_eff))
+    }
+    if (task %in% c("classification", "multiclass")) {
+      min_cls <- min(tabulate(y_fit_eff, nbins = length(y_levels)))
+      if (is.finite(min_cls) && min_cls >= 2L) {
+        nfolds <- min(nfolds, as.integer(min_cls))
+      } else {
+        nfolds <- 0L
+      }
     }
     if (nfolds < 3L) {
       fallback_lam <- if (!is.null(lambda_val)) lambda_val else 0.01
-      model <- glmnet::glmnet(
-        x = fit_mat,
-        y = y_fit,
+      glm_args <- list(
+        x = fit_mat_eff,
+        y = y_fit_eff,
         family = family_str,
         alpha = alpha,
         lambda = fallback_lam,
-        offset = off_tr,
+        offset = off_tr_eff,
         standardize = standardize
       )
+      if (!is.null(sw_eff)) glm_args$weights <- sw_eff
+      model <- muffle_small_class_warn(do.call(glmnet::glmnet, glm_args))
       model$call <- call("glmnet", alpha = alpha)
       best_lambda <- fallback_lam
       s_extract <- best_lambda
     } else {
-      model <- if (isTRUE(relax)) {
-        glmnet::cv.glmnet(
-          x = fit_mat,
-          y = y_fit,
-          family = family_str,
-          alpha = alpha,
-          nfolds = nfolds,
-          type.measure = type_measure,
-          offset = off_tr,
-          standardize = standardize,
-          relax = TRUE
-        )
-      } else {
-        glmnet::cv.glmnet(
-          x = fit_mat,
-          y = y_fit,
-          family = family_str,
-          alpha = alpha,
-          nfolds = nfolds,
-          type.measure = type_measure,
-          offset = off_tr,
-          standardize = standardize
-        )
-      }
+      cv_args <- list(
+        x = fit_mat_eff,
+        y = y_fit_eff,
+        family = family_str,
+        alpha = alpha,
+        nfolds = nfolds,
+        type.measure = type_measure,
+        offset = off_tr_eff,
+        standardize = standardize
+      )
+      if (!is.null(sw_eff)) cv_args$weights <- sw_eff
+      if (isTRUE(relax)) cv_args$relax <- TRUE
+      model <- muffle_small_class_warn(do.call(glmnet::cv.glmnet, cv_args))
       model$fit.preval <- NULL
       model$call <- call("cv.glmnet", alpha = alpha)
       if (!is.null(model$glmnet.fit)) model$glmnet.fit$call <- call("glmnet", alpha = alpha)
@@ -419,8 +545,9 @@
         preds <- as.numeric(stats::predict(model, newx = val_mat, s = s_extract, type = "response", newoffset = off_va))
       } else {
         p_array <- stats::predict(model, newx = val_mat, s = s_extract, type = "response", newoffset = off_va)
-        preds <- matrix(p_array[, , 1L], nrow = nrow(val_mat), ncol = dim(p_array)[2L])
-        if (!is.null(dimnames(p_array)[[2L]])) colnames(preds) <- dimnames(p_array)[[2L]]
+        p_raw <- matrix(p_array[, , 1L], nrow = nrow(val_mat), ncol = dim(p_array)[2L])
+        obs_lv <- if (!is.null(dimnames(p_array)[[2L]])) dimnames(p_array)[[2L]] else y_levels
+        preds <- .pad_glmnet_multiclass_probs(p_raw, obs_lv, full_levels, nrow(val_mat))
       }
     }
   }
@@ -453,10 +580,12 @@
   }
 
   model$col_means <- col_means
+  model$feature_names <- all_feats
   model$s <- s_choice
   model$best_lambda <- best_lambda
   model$uses_offset <- uses_offset
   model$offset_levels <- y_levels
+  model$full_levels <- full_levels
   model$num_class <- eff_nc
   model$cat_schema <- cs
   model$is_sparse <- is_sparse
@@ -472,12 +601,14 @@
     x_mat <- x_new
     if (nrow(x_mat) == 0L || ncol(x_mat) == 0L) return(numeric(0L))
   } else {
-    x_mat <- .sanitize_feature_matrix(x_new, cat_schema = model$cat_schema)
+    x_mat <- .sanitize_feature_matrix(x_new, cat_schema = model$cat_schema, feature_names = model$feature_names)
     if (is.null(x_mat) || length(x_mat) == 0L) return(numeric(0L))
   }
 
   extra_args <- list(...)
   n_new <- nrow(x_mat)
+  full_lvls <- if (!is.null(model$full_levels)) model$full_levels else model$offset_levels
+  obs_lvls <- if (!is.null(model$offset_levels)) model$offset_levels else full_lvls
 
   off_new <- NULL
   if (isTRUE(model$uses_offset)) {
@@ -486,18 +617,21 @@
       n_new = n_new,
       task = task,
       num_class = model$num_class,
-      target_levels = model$offset_levels
+      target_levels = full_lvls
     )$new
     if (is.null(off_new)) {
       off_new <- if (identical(task, "multiclass")) {
-        k <- if (!is.null(model$offset_levels)) length(model$offset_levels) else if (!is.null(model$num_class)) as.integer(model$num_class) else 2L
+        k <- if (!is.null(obs_lvls)) length(obs_lvls) else if (!is.null(model$num_class)) as.integer(model$num_class) else 2L
         matrix(0.0, nrow = n_new, ncol = k)
       } else {
         numeric(n_new)
       }
+    } else if (identical(task, "multiclass") && !is.null(full_lvls) && !is.null(obs_lvls) &&
+               ncol(off_new) == length(full_lvls) && length(obs_lvls) < length(full_lvls)) {
+      off_new <- off_new[, match(obs_lvls, full_lvls), drop = FALSE]
     }
-    if (identical(task, "multiclass") && !is.null(model$offset_levels)) {
-      colnames(off_new) <- model$offset_levels
+    if (identical(task, "multiclass") && !is.null(obs_lvls) && ncol(off_new) == length(obs_lvls)) {
+      colnames(off_new) <- obs_lvls
     }
   }
 
@@ -512,8 +646,8 @@
     } else if (task == "multiclass") {
       k <- if (!is.null(model$num_class)) as.integer(model$num_class) else 2L
       out_mat <- matrix(0.0, nrow = n_new, ncol = k)
-      y_lvls_m <- model$offset_levels
-      cls_pos <- if (!is.null(y_lvls_m)) match(as.character(model$degenerate_class), as.character(y_lvls_m)) else NA_integer_
+      if (!is.null(full_lvls) && length(full_lvls) == k) colnames(out_mat) <- full_lvls
+      cls_pos <- if (!is.null(full_lvls)) match(as.character(model$degenerate_class), as.character(full_lvls)) else NA_integer_
       if (!is.na(cls_pos) && cls_pos >= 1L && cls_pos <= k) {
         col_idx <- cls_pos
       } else {
@@ -572,11 +706,9 @@
     } else {
       stats::predict(model, newx = pred_mat, s = s_eval, type = "response")
     }
-    preds <- matrix(p_array[, , 1L], nrow = n_new, ncol = dim(p_array)[2L])
-    if (!is.null(dimnames(p_array)[[2L]])) {
-      colnames(preds) <- dimnames(p_array)[[2L]]
-    }
-    preds
+    p_raw <- matrix(p_array[, , 1L], nrow = n_new, ncol = dim(p_array)[2L])
+    obs_lv <- if (!is.null(dimnames(p_array)[[2L]])) dimnames(p_array)[[2L]] else obs_lvls
+    .pad_glmnet_multiclass_probs(p_raw, obs_lv, full_lvls, n_new)
   }
 }
 
@@ -719,8 +851,11 @@ register_evaluator(
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
+    tr_feat_names <- colnames(x_train)
     if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
 
     max_cat_levels <- as.integer(.pick_first_param(extra_params, "max_cat_levels", 64L))
@@ -763,6 +898,7 @@ register_evaluator(
       glmnet_model = fit_res$model,
       lm_ohe_state = ohe_tr$state,
       cat_schema = cs,
+      feature_names = tr_feat_names,
       is_lm_ohe = TRUE,
       best_lambda = fit_res$best_lambda
     )
@@ -778,7 +914,7 @@ register_evaluator(
     if (is.list(model) && isTRUE(model$is_lm_ohe)) {
       extra_args <- list(...)
       th <- max(1L, .resolve_eval_threads(extra_args, default_threads()))
-      x_san <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = model$cat_schema)
+      x_san <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = model$cat_schema, feature_names = model$feature_names)
       x_ohe <- .build_lm_ohe_design(x_san, state = model$lm_ohe_state, threads = th)
       return(.glmnet_predict_core(model = model$glmnet_model, x_new = x_ohe, task = task, ...))
     }
@@ -799,8 +935,11 @@ register_evaluator(
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
+    tr_feat_names <- colnames(x_train)
     if (!isTRUE(extra_params$.pre_sanitized)) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
 
     n_knots <- as.integer(.pick_first_param(extra_params, "n_knots", 5L))
@@ -847,7 +986,8 @@ register_evaluator(
     wrapped <- list(
       glmnet_model = fit_res$model,
       spline_state = sp_tr$state,
-      cat_schema = cs
+      cat_schema = cs,
+      feature_names = tr_feat_names
     )
     list(
       model = wrapped,
@@ -857,7 +997,7 @@ register_evaluator(
     )
   },
   predict_func = function(model, x_new, task, ...) {
-    x_san <- .sanitize_feature_matrix(x_new, cat_schema = model$cat_schema)
+    x_san <- .sanitize_feature_matrix(x_new, cat_schema = model$cat_schema, feature_names = model$feature_names)
     x_sp <- .build_sparse_spline_design(x_san, state = model$spline_state)
     .glmnet_predict_core(model = model$glmnet_model, x_new = x_sp, task = task, ...)
   },
@@ -900,14 +1040,14 @@ register_evaluator(
   p_raw <- stats::predict(glm_state$fit, newx = x_std, s = glm_state$lambda, type = "link")
   n <- nrow(x_mat)
   if (task == "multiclass") {
-    k <- length(glm_state$target_levels)
+    k_obs <- length(glm_state$target_levels)
     if (length(dim(p_raw)) == 3L) {
-      mat <- matrix(as.numeric(p_raw[, , 1L]), nrow = n, ncol = k)
+      mat <- matrix(as.numeric(p_raw[, , 1L]), nrow = n, ncol = k_obs)
     } else {
-      mat <- matrix(as.numeric(p_raw), nrow = n, ncol = k)
+      mat <- matrix(as.numeric(p_raw), nrow = n, ncol = k_obs)
     }
     cn <- glm_state$classnames
-    if (!is.null(cn) && length(cn) == k) {
+    if (!is.null(cn) && length(cn) == k_obs) {
       colnames(mat) <- as.character(cn)
       if (!is.null(glm_state$target_levels) && all(glm_state$target_levels %in% colnames(mat))) {
         mat <- mat[, glm_state$target_levels, drop = FALSE]
@@ -916,7 +1056,16 @@ register_evaluator(
       colnames(mat) <- glm_state$target_levels
     }
     mat[!is.finite(mat)] <- 0.0
-    return(pmin(pmax(mat, -12.0), 12.0))
+    mat <- pmin(pmax(mat, -12.0), 12.0)
+    full_lv <- glm_state$full_levels
+    if (!is.null(full_lv) && length(full_lv) > ncol(mat)) {
+      pad_mat <- matrix(-12.0, nrow = n, ncol = length(full_lv), dimnames = list(NULL, full_lv))
+      pos <- match(colnames(mat), full_lv)
+      ok <- which(!is.na(pos))
+      if (length(ok) > 0L) pad_mat[, pos[ok]] <- mat[, ok, drop = FALSE]
+      mat <- pad_mat
+    }
+    return(mat)
   }
   vec <- as.numeric(p_raw[, 1L])
   if (task == "classification") {
@@ -937,8 +1086,11 @@ register_evaluator(
     x_train <- .sanitize_feature_matrix(x_train, threads = threads)
   }
   cs <- attr(x_train, "cat_schema", exact = TRUE)
+  tr_feat_names <- colnames(x_train)
   if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized)) {
-    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+    x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+  } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+    x_val <- .align_feature_columns(x_val, tr_feat_names)
   }
 
   glm_alpha <- suppressWarnings(as.numeric(.pick_first_param(extra_params, c("glm_alpha"), 0.5)))
@@ -946,24 +1098,44 @@ register_evaluator(
   glm_alpha <- min(max(glm_alpha, 0.0), 1.0)
   glm_s <- .pick_first_param(extra_params, c("glm_s"), "lambda.min")
 
-  sw_raw <- .pick_first_param(
-    extra_params,
-    c("weights", "sample_weight", "sample_weights", "adv_weights", "obs_weights"),
-    NULL
-  )
-  sw <- if (!is.null(sw_raw) && length(sw_raw) == nrow(x_train)) {
-    sw_num <- suppressWarnings(as.numeric(sw_raw))
-    if (all(is.finite(sw_num) & sw_num >= 0) && sum(sw_num) > 0) sw_num else NULL
-  } else {
-    NULL
-  }
+  sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_train))
 
   eff_task <- if (identical(task, "multiclass") || (!is.null(num_class) && as.integer(num_class) > 2L)) {
     "multiclass"
   } else {
     task
   }
-  y_levels <- if (eff_task == "multiclass") levels(as.factor(y_train)) else NULL
+  full_levels_mc <- if (eff_task == "multiclass") {
+    if (is.factor(y_train)) {
+      lv_f <- levels(y_train)
+      if (!is.null(num_class) && length(lv_f) < as.integer(num_class)) {
+        c(lv_f, paste0(".__missing_cls_", seq_len(as.integer(num_class) - length(lv_f))))
+      } else {
+        lv_f
+      }
+    } else if (!is.null(num_class) && is.numeric(y_train)) {
+      as.character(seq(0L, as.integer(num_class) - 1L))
+    } else {
+      lv_c <- levels(as.factor(y_train))
+      if (!is.null(num_class) && length(lv_c) < as.integer(num_class)) {
+        c(lv_c, paste0(".__missing_cls_", seq_len(as.integer(num_class) - length(lv_c))))
+      } else {
+        lv_c
+      }
+    }
+  } else {
+    NULL
+  }
+  y_levels <- if (eff_task == "multiclass") levels(droplevels(factor(as.character(y_train), levels = full_levels_mc))) else NULL
+
+  ext_offs <- .resolve_offset_args(
+    extra_params,
+    n_train = nrow(x_train),
+    n_val = if (!is.null(x_val)) nrow(x_val) else NULL,
+    task = eff_task,
+    num_class = if (eff_task == "multiclass") length(full_levels_mc) else num_class,
+    target_levels = full_levels_mc
+  )
 
   glm_state <- list(active = FALSE)
   oof_offset <- NULL
@@ -1061,6 +1233,13 @@ register_evaluator(
             }
             oof_raw[!is.finite(oof_raw)] <- 0.0
             oof_offset <- pmin(pmax(oof_raw, -12.0), 12.0)
+            if (!is.null(full_levels_mc) && length(full_levels_mc) > ncol(oof_offset)) {
+              pad_oof <- matrix(-12.0, nrow = nrow(x_train), ncol = length(full_levels_mc), dimnames = list(NULL, full_levels_mc))
+              pos <- match(colnames(oof_offset), full_levels_mc)
+              ok <- which(!is.na(pos))
+              if (length(ok) > 0L) pad_oof[, pos[ok]] <- oof_offset[, ok, drop = FALSE]
+              oof_offset <- pad_oof
+            }
           }
         } else if (!is.null(dim(cv_fit$fit.preval)) && idx_lam <= ncol(cv_fit$fit.preval)) {
           oof_raw <- as.numeric(cv_fit$fit.preval[, idx_lam])
@@ -1084,6 +1263,7 @@ register_evaluator(
             ohe_state = ohe_tr$state,
             classnames = fit_obj$classnames,
             target_levels = y_levels,
+            full_levels = full_levels_mc,
             fallback_mean = fallback_mean
           )
           if (!is.null(x_val)) {
@@ -1094,29 +1274,47 @@ register_evaluator(
     }
   }
 
-  lgb_res <- .lightgbm_fit_core(
-    x_train = x_train,
-    y_train = y_train,
-    x_val = x_val,
-    task = eff_task,
-    threads = threads,
-    num_class = num_class,
-    nrounds = nrounds,
-    default_params = list(
-      learning_rate = 0.04,
-      num_leaves = 7L,
-      max_depth = 3L,
-      min_data_in_leaf = 20L,
-      feature_fraction = 0.75,
-      bagging_fraction = 0.80,
-      bagging_freq = 1L,
-      lambda_l2 = 5.0
+  comb_tr_off <- if (!is.null(oof_offset) && !is.null(ext_offs$train)) {
+    oof_offset + ext_offs$train
+  } else if (!is.null(oof_offset)) {
+    oof_offset
+  } else {
+    ext_offs$train
+  }
+  comb_va_off <- if (!is.null(val_offset) && !is.null(ext_offs$val)) {
+    val_offset + ext_offs$val
+  } else if (!is.null(val_offset)) {
+    val_offset
+  } else {
+    ext_offs$val
+  }
+  lgb_forward_args <- extra_params[!names(extra_params) %in% c(.OFFSET_TRAIN_KEYS, .OFFSET_VAL_KEYS, "newoffset", "new_base_margin", ".pre_sanitized")]
+
+  lgb_res <- do.call(.lightgbm_fit_core, c(
+    list(
+      x_train = x_train,
+      y_train = y_train,
+      x_val = x_val,
+      task = eff_task,
+      threads = threads,
+      num_class = if (eff_task == "multiclass" && !is.null(full_levels_mc)) length(full_levels_mc) else num_class,
+      nrounds = nrounds,
+      default_params = list(
+        learning_rate = 0.04,
+        num_leaves = 7L,
+        max_depth = 3L,
+        min_data_in_leaf = 20L,
+        feature_fraction = 0.75,
+        bagging_fraction = 0.80,
+        bagging_freq = 1L,
+        lambda_l2 = 5.0
+      ),
+      .pre_sanitized = TRUE,
+      offset = comb_tr_off,
+      val_offset = comb_va_off
     ),
-    .pre_sanitized = TRUE,
-    offset = oof_offset,
-    val_offset = val_offset,
-    ...
-  )
+    lgb_forward_args
+  ))
 
   merged_imp <- lgb_res$importances
   if (isTRUE(glm_state$active) && !is.null(lgb_res$importances) &&
@@ -1171,7 +1369,8 @@ register_evaluator(
   wrapped_model <- list(
     glm = glm_state,
     lgb_model = lgb_res$model,
-    cat_schema = cs
+    cat_schema = cs,
+    feature_names = tr_feat_names
   )
   list(
     model = wrapped_model,
@@ -1184,19 +1383,32 @@ register_evaluator(
 .glm_lgb_predict_core <- function(model, x_new, task, ...) {
   extra_params <- list(...)
   threads <- .resolve_eval_threads(extra_params, default_threads())
-  x_san <- .sanitize_feature_matrix(x_new, threads = threads, cat_schema = model$cat_schema)
-  new_off <- if (!is.null(model$glm) && isTRUE(model$glm$active)) {
+  x_san <- .sanitize_feature_matrix(x_new, threads = threads, cat_schema = model$cat_schema, feature_names = model$feature_names)
+  glm_off <- if (!is.null(model$glm) && isTRUE(model$glm$active)) {
     .predict_glm_stage_offset(model$glm, x_san, task, threads = threads)
   } else {
     NULL
   }
-  .lightgbm_predict_core(
-    model = model$lgb_model,
-    x_new = x_san,
-    task = task,
-    newoffset = new_off,
-    ...
-  )
+  nc_lgb <- attr(model$lgb_model, "evofe_num_class", exact = TRUE)
+  if (is.null(nc_lgb) && identical(task, "multiclass")) nc_lgb <- model$lgb_model$params$num_class
+  ext_new_off <- .resolve_offset_args(extra_params, n_new = nrow(x_san), task = task, num_class = nc_lgb)$new
+  comb_new_off <- if (!is.null(glm_off) && !is.null(ext_new_off)) {
+    glm_off + ext_new_off
+  } else if (!is.null(glm_off)) {
+    glm_off
+  } else {
+    ext_new_off
+  }
+  fwd_args <- extra_params[!names(extra_params) %in% c(.OFFSET_TRAIN_KEYS, .OFFSET_VAL_KEYS, "newoffset", "new_base_margin")]
+  do.call(.lightgbm_predict_core, c(
+    list(
+      model = model$lgb_model,
+      x_new = x_san,
+      task = task,
+      newoffset = comb_new_off
+    ),
+    fwd_args
+  ))
 }
 
 # 8. GLM + Shallow Residual LightGBM Evaluator (S6E11 2nd-Place Winner Backbone)
@@ -1204,5 +1416,12 @@ register_evaluator(
   "glm_lgb",
   train_func = .glm_lgb_fit_core,
   predict_func = .glm_lgb_predict_core,
+  cleanup_func = function(model) {
+    if (is.list(model) && !is.null(model$lgb_model)) {
+      .lightgbm_finalize_handle(model$lgb_model)
+    } else {
+      .lightgbm_finalize_handle(model)
+    }
+  },
   traits = list(is_tree = TRUE, iteration_param = "nrounds", scale_iterations_with_data = FALSE)
 )

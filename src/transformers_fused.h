@@ -43,6 +43,7 @@ inline void fused_row_min_impl(
     int threads = 1) {
 
   int n_threads = clamp_omp_threads(threads);
+  const double* const* col_ptrs = ptrs.data();
 
 #if defined(_OPENMP)
 #pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
@@ -51,7 +52,7 @@ inline void fused_row_min_impl(
     double m = std::numeric_limits<double>::infinity();
     bool any_valid = false;
     for (int j = 0; j < k; ++j) {
-      double val = ptrs[j][i];
+      double val = col_ptrs[j][i];
       if (std::isfinite(val)) {
         if (val < m) m = val;
         any_valid = true;
@@ -70,6 +71,7 @@ inline void fused_row_max_impl(
     int threads = 1) {
 
   int n_threads = clamp_omp_threads(threads);
+  const double* const* col_ptrs = ptrs.data();
 
 #if defined(_OPENMP)
 #pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
@@ -78,7 +80,7 @@ inline void fused_row_max_impl(
     double m = -std::numeric_limits<double>::infinity();
     bool any_valid = false;
     for (int j = 0; j < k; ++j) {
-      double val = ptrs[j][i];
+      double val = col_ptrs[j][i];
       if (std::isfinite(val)) {
         if (val > m) m = val;
         any_valid = true;
@@ -103,6 +105,7 @@ inline void fused_row_sd_impl(
   }
 
   int n_threads = clamp_omp_threads(threads);
+  const double* const* col_ptrs = ptrs.data();
   const double inv_k = 1.0 / static_cast<double>(k);
   const double inv_km1 = 1.0 / static_cast<double>(k - 1);
 
@@ -110,12 +113,12 @@ inline void fused_row_sd_impl(
 #pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
 #endif
   for (int i = 0; i < n; ++i) {
-    double r0 = ptrs[0][i];
+    double r0 = col_ptrs[0][i];
     double ref = std::isfinite(r0) ? r0 : 0.0;
     double s1 = 0.0;
     double s2 = 0.0;
     for (int j = 1; j < k; ++j) {
-      double v = ptrs[j][i];
+      double v = col_ptrs[j][i];
       double cv = std::isfinite(v) ? v : 0.0;
       double d = cv - ref;
       s1 += d;
@@ -361,6 +364,7 @@ inline void apply_yeo_johnson_impl(
   int n_threads = clamp_omp_threads(threads);
 
   const double inv_sd = (std::isfinite(sd) && sd > 1e-12) ? (1.0 / sd) : 1.0;
+  const bool pos_is_linear = (std::abs(lambda - 1.0) <= 1e-12);
   const bool pos_is_log = (std::abs(lambda) <= 1e-6);
   const double inv_lam = pos_is_log ? 1.0 : (1.0 / lambda);
   const double two_m_lam = 2.0 - lambda;
@@ -377,10 +381,15 @@ inline void apply_yeo_johnson_impl(
       continue;
     }
     double cval = std::clamp(val, -1e15, 1e15);
-    double lxp1 = std::log1p(std::abs(cval));
-    double y = eval_yj_from_log1p(
-        cval, lxp1, lambda,
-        pos_is_log, inv_lam, two_m_lam, neg_is_log, inv_two_m_lam);
+    double y;
+    if (pos_is_linear) {
+      y = cval;
+    } else {
+      double lxp1 = std::log1p(std::abs(cval));
+      y = eval_yj_from_log1p(
+          cval, lxp1, lambda,
+          pos_is_log, inv_lam, two_m_lam, neg_is_log, inv_two_m_lam);
+    }
     out_ptr[i] = (y - mean) * inv_sd;
   }
 }

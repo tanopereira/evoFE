@@ -20,8 +20,11 @@ register_evaluator(
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
+    tr_feat_names <- colnames(x_train)
     if (!is.null(x_val) && !isTRUE(extra_params$.pre_sanitized) && !isTRUE(attr(x_val, "sanitized", exact = TRUE))) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
 
     max_cat_levels <- as.integer(.pick_first_param(extra_params, "max_cat_levels", 32L))
@@ -113,9 +116,7 @@ register_evaluator(
         )
       }
       if (task == "multiclass") {
-        probs <- as.matrix(raw_preds)
-        colnames(probs) <- as.character(target$levels_target)
-        preds <- probs
+        preds <- .normalize_multiclass_probs(raw_preds, n_rows = nrow(x_va_num), num_class = target$num_classes_int, col_names = target$levels_target)
       } else {
         preds <- as.numeric(raw_preds)
       }
@@ -136,6 +137,7 @@ register_evaluator(
       model_state = fit_res$model_state,
       ohe_state = ohe_tr$state,
       cat_schema = cs,
+      feature_names = tr_feat_names,
       levels_target = target$levels_target,
       num_class = target$num_classes_int,
       uses_offset = !is.null(offs$train),
@@ -164,9 +166,9 @@ register_evaluator(
       default_threads()
     }
     x_san <- if (isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
-      x_new
+      .align_feature_columns(x_new, model$feature_names)
     } else {
-      .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
+      .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema, feature_names = model$feature_names)
     }
     x_num <- .build_categorical_ohe_or_matrix(x_san, state = model$ohe_state, threads = n_threads)
     off_new <- .resolve_offset_args(
@@ -183,9 +185,7 @@ register_evaluator(
       threads = n_threads
     )
     if (identical(task, "multiclass")) {
-      probs <- as.matrix(raw_preds)
-      if (!is.null(model$levels_target)) colnames(probs) <- as.character(model$levels_target)
-      probs
+      .normalize_multiclass_probs(raw_preds, n_rows = nrow(x_num), num_class = model$num_class, col_names = model$levels_target)
     } else {
       as.numeric(raw_preds)
     }

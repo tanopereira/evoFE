@@ -162,135 +162,176 @@
     y_num <- as.numeric(y_clean)
     y_var <- max(1e-12, stats::var(y_num))
     P_mat <- do.call(cbind, lapply(work_clean, as.numeric))
+    R_mat <- P_mat - y_num
+    rm(P_mat)
 
-    make_reg_stats <- function(idx) {
-      Ps <- P_mat[idx, , drop = FALSE]
-      ys <- y_num[idx]
-      ns <- length(ys)
-      list(G = crossprod(Ps) / ns, c = as.numeric(crossprod(Ps, ys)) / ns,
-           syy = mean(ys * ys), n = ns)
+    prepare_rows <- function(idx) {
+      Rs <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) R_mat else R_mat[idx, , drop = FALSE]
+      ns <- nrow(Rs)
+      list(G = crossprod(Rs) / ns, n = ns)
     }
     eval_stats_mse <- function(st, w) {
-      as.numeric(st$syy - 2.0 * sum(w * st$c) + crossprod(w, as.numeric(st$G %*% w)))
+      max(0.0, as.numeric(crossprod(w, as.numeric(st$G %*% w))))
     }
-    solve_gamma <- function(st, gamma) {
+    solve_prepared <- function(st, gamma, u_init = rep(0.0, M)) {
       sp <- gamma * y_var * pen
-      fn <- function(u) {
-        ew <- exp(u - max(u))
-        w <- ew / sum(ew)
-        eval_stats_mse(st, w) + sum(sp * (w - u0)^2)
-      }
-      gr <- function(u) {
-        ew <- exp(u - max(u))
-        w <- ew / sum(ew)
-        gw <- 2.0 * (as.numeric(st$G %*% w) - st$c) + 2.0 * sp * (w - u0)
-        w * (gw - sum(w * gw))
+      last_u <- NULL
+      last_res <- NULL
+      cache_u <- function(u) {
+        if (!identical(u, last_u)) {
+          ew <- exp(u - max(u))
+          w <- ew / sum(ew)
+          Gw <- as.numeric(st$G %*% w)
+          val <- max(0.0, sum(w * Gw)) + sum(sp * (w - u0)^2)
+          gw <- 2.0 * Gw + 2.0 * sp * (w - u0)
+          last_u <<- u
+          last_res <<- list(val = val, gw = gw, w = w)
+        }
+        last_res
       }
       opt <- tryCatch(
-        stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
-                     control = list(maxit = 200L, reltol = 1e-10)),
+        stats::optim(
+          u_init,
+          fn = function(u) cache_u(u)$val,
+          gr = function(u) {
+            cr <- cache_u(u)
+            cr$w * (cr$gw - sum(cr$w * cr$gw))
+          },
+          method = "BFGS",
+          control = list(maxit = 200L, reltol = 1e-10)
+        ),
         error = function(e) NULL
       )
       if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
-        ew <- exp(opt$par - max(opt$par))
-        ew / sum(ew)
+        par_c <- opt$par - mean(opt$par)
+        ew <- exp(par_c - max(par_c))
+        list(w = ew / sum(ew), par = par_c)
       } else {
-        u0
+        list(w = u0, par = rep(0.0, M))
       }
     }
     gamma_grid <- c(0.0, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
-    full_st <- make_reg_stats(seq_len(n_clean))
+    full_prep <- prepare_rows(seq_len(n_clean))
     loss_on_rows <- function(w, idx = NULL) {
-      if (is.null(idx)) return(eval_stats_mse(full_st, w))
-      eval_stats_mse(make_reg_stats(idx), w)
+      if (is.null(idx)) return(eval_stats_mse(full_prep, w))
+      eval_stats_mse(prepare_rows(idx), w)
     }
-    fit_on_rows <- function(idx, gamma) {
-      st <- if (is.null(idx)) full_st else make_reg_stats(idx)
-      solve_gamma(st, gamma)
-    }
+    loss_on_prep <- function(w, prep) eval_stats_mse(prep, w)
   } else if (identical(task, "classification")) {
     y_num <- as.numeric(encode_binary_target(y_clean))
     if (isTRUE(use_logit)) {
       Z_mat <- do.call(cbind, lapply(work_clean, as.numeric))
-      eval_loss <- function(idx, w) {
-        eta <- as.numeric(Z_mat[idx, , drop = FALSE] %*% w)
-        mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - y_num[idx] * eta)
-      }
-      fit_on_rows <- function(idx, gamma) {
-        Zs <- Z_mat[idx, , drop = FALSE]
+      prepare_rows <- function(idx) {
+        Zs <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) Z_mat else Z_mat[idx, , drop = FALSE]
         ys <- y_num[idx]
-        ns <- length(ys)
+        list(Z = Zs, y = ys, n = length(ys))
+      }
+      loss_on_prep <- function(w, prep) {
+        eta <- as.numeric(prep$Z %*% w)
+        mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - prep$y * eta)
+      }
+      solve_prepared <- function(prep, gamma, u_init = rep(0.0, M)) {
+        Zs <- prep$Z
+        ys <- prep$y
+        ns <- prep$n
         sp <- gamma * pen
-        fn <- function(u) {
-          ew <- exp(u - max(u))
-          w <- ew / sum(ew)
-          eta <- as.numeric(Zs %*% w)
-          mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - ys * eta) + sum(sp * (w - u0)^2)
-        }
-        gr <- function(u) {
-          ew <- exp(u - max(u))
-          w <- ew / sum(ew)
-          eta <- pmin(pmax(as.numeric(Zs %*% w), -35.0), 35.0)
-          p_hat <- stats::plogis(eta)
-          gw <- as.numeric(crossprod(Zs, p_hat - ys)) / ns + 2.0 * sp * (w - u0)
-          w * (gw - sum(w * gw))
+        last_u <- NULL
+        last_res <- NULL
+        cache_u <- function(u) {
+          if (!identical(u, last_u)) {
+            ew <- exp(u - max(u))
+            w <- ew / sum(ew)
+            eta <- as.numeric(Zs %*% w)
+            val <- mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - ys * eta) + sum(sp * (w - u0)^2)
+            p_hat <- stats::plogis(pmin(pmax(eta, -35.0), 35.0))
+            gw <- as.numeric(crossprod(Zs, p_hat - ys)) / ns + 2.0 * sp * (w - u0)
+            last_u <<- u
+            last_res <<- list(val = val, gw = gw, w = w)
+          }
+          last_res
         }
         opt <- tryCatch(
-          stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
-                       control = list(maxit = 200L, reltol = 1e-10)),
+          stats::optim(
+            u_init,
+            fn = function(u) cache_u(u)$val,
+            gr = function(u) {
+              cr <- cache_u(u)
+              cr$w * (cr$gw - sum(cr$w * cr$gw))
+            },
+            method = "BFGS",
+            control = list(maxit = 200L, reltol = 1e-10)
+          ),
           error = function(e) NULL
         )
         if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
-          ew <- exp(opt$par - max(opt$par))
-          ew / sum(ew)
+          par_c <- opt$par - mean(opt$par)
+          ew <- exp(par_c - max(par_c))
+          list(w = ew / sum(ew), par = par_c)
         } else {
-          u0
+          list(w = u0, par = rep(0.0, M))
         }
       }
     } else {
       P_mat <- do.call(cbind, lapply(raw_clean, function(p) {
         pmin(pmax(as.numeric(p), 1e-7), 1.0 - 1e-7)
       }))
-      eval_loss <- function(idx, w) {
+      prepare_rows <- function(idx) {
+        Ps <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) P_mat else P_mat[idx, , drop = FALSE]
         ys <- y_num[idx]
-        ph <- pmin(pmax(as.numeric(P_mat[idx, , drop = FALSE] %*% w), 1e-7), 1.0 - 1e-7)
+        list(P = Ps, y = ys, n = length(ys))
+      }
+      loss_on_prep <- function(w, prep) {
+        ys <- prep$y
+        ph <- pmin(pmax(as.numeric(prep$P %*% w), 1e-7), 1.0 - 1e-7)
         -mean(ys * log(ph) + (1.0 - ys) * log(1.0 - ph))
       }
-      fit_on_rows <- function(idx, gamma) {
-        Ps <- P_mat[idx, , drop = FALSE]
-        ys <- y_num[idx]
-        ns <- length(ys)
+      solve_prepared <- function(prep, gamma, u_init = rep(0.0, M)) {
+        Ps <- prep$P
+        ys <- prep$y
+        ns <- prep$n
         sp <- gamma * pen
-        fn <- function(u) {
-          ew <- exp(u - max(u))
-          w <- ew / sum(ew)
-          ph <- pmin(pmax(as.numeric(Ps %*% w), 1e-7), 1.0 - 1e-7)
-          -mean(ys * log(ph) + (1.0 - ys) * log(1.0 - ph)) + sum(sp * (w - u0)^2)
-        }
-        gr <- function(u) {
-          ew <- exp(u - max(u))
-          w <- ew / sum(ew)
-          ph <- pmin(pmax(as.numeric(Ps %*% w), 1e-7), 1.0 - 1e-7)
-          r_vec <- (1.0 - ys) / (1.0 - ph) - ys / ph
-          gw <- as.numeric(crossprod(Ps, r_vec)) / ns + 2.0 * sp * (w - u0)
-          w * (gw - sum(w * gw))
+        last_u <- NULL
+        last_res <- NULL
+        cache_u <- function(u) {
+          if (!identical(u, last_u)) {
+            ew <- exp(u - max(u))
+            w <- ew / sum(ew)
+            ph <- pmin(pmax(as.numeric(Ps %*% w), 1e-7), 1.0 - 1e-7)
+            val <- -mean(ys * log(ph) + (1.0 - ys) * log(1.0 - ph)) + sum(sp * (w - u0)^2)
+            r_vec <- (1.0 - ys) / (1.0 - ph) - ys / ph
+            gw <- as.numeric(crossprod(Ps, r_vec)) / ns + 2.0 * sp * (w - u0)
+            last_u <<- u
+            last_res <<- list(val = val, gw = gw, w = w)
+          }
+          last_res
         }
         opt <- tryCatch(
-          stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
-                       control = list(maxit = 200L, reltol = 1e-10)),
+          stats::optim(
+            u_init,
+            fn = function(u) cache_u(u)$val,
+            gr = function(u) {
+              cr <- cache_u(u)
+              cr$w * (cr$gw - sum(cr$w * cr$gw))
+            },
+            method = "BFGS",
+            control = list(maxit = 200L, reltol = 1e-10)
+          ),
           error = function(e) NULL
         )
         if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
-          ew <- exp(opt$par - max(opt$par))
-          ew / sum(ew)
+          par_c <- opt$par - mean(opt$par)
+          ew <- exp(par_c - max(par_c))
+          list(w = ew / sum(ew), par = par_c)
         } else {
-          u0
+          list(w = u0, par = rep(0.0, M))
         }
       }
     }
     gamma_grid <- c(0.0, 1e-4, 1e-3, 1e-2, 1e-1)
+    full_prep <- prepare_rows(seq_len(n_clean))
     loss_on_rows <- function(w, idx = NULL) {
-      eval_loss(if (is.null(idx)) seq_len(n_clean) else idx, w)
+      if (is.null(idx)) return(loss_on_prep(w, full_prep))
+      loss_on_prep(w, prepare_rows(idx))
     }
   } else {
     y_col <- .encode_multiclass_zero_index(y_clean, C) + 1L
@@ -306,57 +347,75 @@
         if (any(!pos)) Pj[!pos, ] <- 1.0 / C
         T_mat[, j] <- pmin(pmax(Pj[row_id_all], 1e-7), 1.0)
       }
-      eval_loss <- function(idx, w) {
-        pt <- pmax(as.numeric(T_mat[idx, , drop = FALSE] %*% w), 1e-7)
+      prepare_rows <- function(idx) {
+        Ts <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) T_mat else T_mat[idx, , drop = FALSE]
+        list(T = Ts, n = nrow(Ts))
+      }
+      loss_on_prep <- function(w, prep) {
+        pt <- pmax(as.numeric(prep$T %*% w), 1e-7)
         -mean(log(pt))
       }
-      fit_on_rows <- function(idx, gamma) {
-        Ts <- T_mat[idx, , drop = FALSE]
-        ns <- nrow(Ts)
+      solve_prepared <- function(prep, gamma, u_init = rep(0.0, M)) {
+        Ts <- prep$T
+        ns <- prep$n
         sp <- gamma * pen
-        fn <- function(u) {
-          ew <- exp(u - max(u))
-          w <- ew / sum(ew)
-          pt <- pmax(as.numeric(Ts %*% w), 1e-7)
-          -mean(log(pt)) + sum(sp * (w - u0)^2)
-        }
-        gr <- function(u) {
-          ew <- exp(u - max(u))
-          w <- ew / sum(ew)
-          pt <- pmax(as.numeric(Ts %*% w), 1e-7)
-          gw <- -as.numeric(crossprod(Ts, 1.0 / pt)) / ns + 2.0 * sp * (w - u0)
-          w * (gw - sum(w * gw))
+        last_u <- NULL
+        last_res <- NULL
+        cache_u <- function(u) {
+          if (!identical(u, last_u)) {
+            ew <- exp(u - max(u))
+            w <- ew / sum(ew)
+            pt <- pmax(as.numeric(Ts %*% w), 1e-7)
+            val <- -mean(log(pt)) + sum(sp * (w - u0)^2)
+            gw <- -as.numeric(crossprod(Ts, 1.0 / pt)) / ns + 2.0 * sp * (w - u0)
+            last_u <<- u
+            last_res <<- list(val = val, gw = gw, w = w)
+          }
+          last_res
         }
         opt <- tryCatch(
-          stats::optim(rep(0.0, M), fn = fn, gr = gr, method = "BFGS",
-                       control = list(maxit = 200L, reltol = 1e-10)),
+          stats::optim(
+            u_init,
+            fn = function(u) cache_u(u)$val,
+            gr = function(u) {
+              cr <- cache_u(u)
+              cr$w * (cr$gw - sum(cr$w * cr$gw))
+            },
+            method = "BFGS",
+            control = list(maxit = 200L, reltol = 1e-10)
+          ),
           error = function(e) NULL
         )
         if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
-          ew <- exp(opt$par - max(opt$par))
-          ew / sum(ew)
+          par_c <- opt$par - mean(opt$par)
+          ew <- exp(par_c - max(par_c))
+          list(w = ew / sum(ew), par = par_c)
         } else {
-          u0
+          list(w = u0, par = rep(0.0, M))
         }
       }
     } else {
       Z_mats <- work_clean
-      eval_loss <- function(idx, w) {
+      prepare_rows <- function(idx) {
         ns <- length(idx)
-        H <- matrix(0.0, nrow = ns, ncol = C)
-        for (j in seq_len(M)) {
-          if (w[j] > 0) H <- H + w[j] * Z_mats[[j]][idx, , drop = FALSE]
-        }
+        Z_flat <- vapply(Z_mats, function(Zm) {
+          if (ns == n_clean && identical(idx, seq_len(n_clean))) as.numeric(Zm) else as.numeric(Zm[idx, , drop = FALSE])
+        }, numeric(ns * C))
+        if (!is.matrix(Z_flat)) Z_flat <- matrix(Z_flat, nrow = ns * C, ncol = M)
+        list(Z_flat = Z_flat, idx_mat = cbind(seq_len(ns), y_col[idx]), n = ns)
+      }
+      loss_on_prep <- function(w, prep) {
+        ns <- prep$n
+        H <- matrix(as.numeric(prep$Z_flat %*% w), nrow = ns, ncol = C)
         rmax <- H[cbind(seq_len(ns), max.col(H, ties.method = "first"))]
         eh <- exp(H - rmax)
         rs <- rowSums(eh)
-        idx_mat <- cbind(seq_len(ns), y_col[idx])
-        mean(rmax + log(rs) - H[idx_mat])
+        mean(rmax + log(rs) - H[prep$idx_mat])
       }
-      fit_on_rows <- function(idx, gamma) {
-        ns <- length(idx)
-        Z_flat <- vapply(Z_mats, function(Zm) as.numeric(Zm[idx, , drop = FALSE]), numeric(ns * C))
-        idx_mat <- cbind(seq_len(ns), y_col[idx])
+      solve_prepared <- function(prep, gamma, u_init = rep(0.0, M)) {
+        ns <- prep$n
+        Z_flat <- prep$Z_flat
+        idx_mat <- prep$idx_mat
         sp <- gamma * pen
         eval_nll_grad <- function(w) {
           H <- matrix(as.numeric(Z_flat %*% w), nrow = ns, ncol = C)
@@ -384,7 +443,7 @@
         }
         opt <- tryCatch(
           stats::optim(
-            rep(0.0, M),
+            u_init,
             fn = function(u) cache_u(u)$val,
             gr = function(u) {
               cr <- cache_u(u)
@@ -396,16 +455,19 @@
           error = function(e) NULL
         )
         if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
-          ew <- exp(opt$par - max(opt$par))
-          ew / sum(ew)
+          par_c <- opt$par - mean(opt$par)
+          ew <- exp(par_c - max(par_c))
+          list(w = ew / sum(ew), par = par_c)
         } else {
-          u0
+          list(w = u0, par = rep(0.0, M))
         }
       }
     }
     gamma_grid <- c(0.0, 1e-4, 1e-3, 1e-2, 1e-1)
+    full_prep <- prepare_rows(seq_len(n_clean))
     loss_on_rows <- function(w, idx = NULL) {
-      eval_loss(if (is.null(idx)) seq_len(n_clean) else idx, w)
+      if (is.null(idx)) return(loss_on_prep(w, full_prep))
+      loss_on_prep(w, prepare_rows(idx))
     }
   }
 
@@ -414,26 +476,61 @@
   use_inner_cv <- length(u_folds) >= 2L && n_clean >= 6L
 
   if (!use_inner_cv) {
-    w_best <- fit_on_rows(seq_len(n_clean), 1e-3)
+    w_best <- solve_prepared(full_prep, 1e-3)$w
   } else {
-    fold_tr_idx <- lapply(u_folds, function(fk) which(foldid != fk))
-    fold_va_idx <- lapply(u_folds, function(fk) which(foldid == fk))
-    fold_wts <- vapply(fold_va_idx, length, integer(1L)) / n_clean
+    # For M-dimensional simplex gamma selection on massive N (>40k), subsample inner-CV rows
+    # deterministically across folds/classes while keeping full-data baseline checks & final BFGS exact on 100% of rows
+    max_inner_cv_rows <- 40000L
+    if (!identical(task, "regression") && n_clean > max_inner_cv_rows) {
+      cv_pool_idx <- with_seed(if (!is.null(seed)) as.integer(seed) + 31337L else 31337L, function() {
+        per_fold <- lapply(u_folds, function(fk) {
+          f_rows <- which(foldid == fk)
+          take_k <- max(2L, as.integer(round(max_inner_cv_rows * (length(f_rows) / n_clean))))
+          if (length(f_rows) <= take_k) f_rows else sort(sample(f_rows, take_k))
+        })
+        sort(unlist(per_fold, use.names = FALSE))
+      })
+      foldid_cv <- foldid[cv_pool_idx]
+      fold_tr_idx <- lapply(u_folds, function(fk) cv_pool_idx[foldid_cv != fk])
+      fold_va_idx <- lapply(u_folds, function(fk) cv_pool_idx[foldid_cv == fk])
+      n_cv_tot <- length(cv_pool_idx)
+    } else {
+      fold_tr_idx <- lapply(u_folds, function(fk) which(foldid != fk))
+      fold_va_idx <- lapply(u_folds, function(fk) which(foldid == fk))
+      n_cv_tot <- n_clean
+    }
+    fold_wts <- vapply(fold_va_idx, length, integer(1L)) / n_cv_tot
+    fold_tr_preps <- lapply(fold_tr_idx, prepare_rows)
+    fold_va_preps <- lapply(fold_va_idx, prepare_rows)
 
-    gamma_cv <- vapply(gamma_grid, function(gam) {
-      tot <- 0.0
-      for (fi in seq_along(u_folds)) {
-        wf <- fit_on_rows(fold_tr_idx[[fi]], gam)
-        tot <- tot + fold_wts[fi] * loss_on_rows(wf, fold_va_idx[[fi]])
+    n_gam <- length(gamma_grid)
+    gamma_cv <- rep(0.0, n_gam)
+    par_by_gam <- vector("list", n_gam)
+    for (gi in seq_len(n_gam)) par_by_gam[[gi]] <- matrix(0.0, nrow = M, ncol = length(u_folds))
+
+    # Warm-start BFGS continuation from highest shrinkage (near uniform u=0) down to gamma=0
+    for (fi in seq_along(u_folds)) {
+      u_curr <- rep(0.0, M)
+      tr_p <- fold_tr_preps[[fi]]
+      va_p <- fold_va_preps[[fi]]
+      wt_f <- fold_wts[fi]
+      for (gi in rev(seq_len(n_gam))) {
+        sol <- solve_prepared(tr_p, gamma_grid[gi], u_init = u_curr)
+        u_curr <- sol$par
+        par_by_gam[[gi]][, fi] <- u_curr
+        l_va <- loss_on_prep(sol$w, va_p)
+        gamma_cv[gi] <- gamma_cv[gi] + wt_f * l_va
       }
-      if (is.finite(tot)) tot else Inf
-    }, numeric(1L))
+    }
+    gamma_cv[!is.finite(gamma_cv)] <- Inf
 
     best_g_idx <- which.min(gamma_cv)
     best_gamma <- gamma_grid[best_g_idx]
     best_gam_loss <- gamma_cv[best_g_idx]
+    u_warm <- rowMeans(par_by_gam[[best_g_idx]])
+    if (any(!is.finite(u_warm))) u_warm <- rep(0.0, M)
 
-    # Compare directly against fixed uniform & single-best corners (zero variance)
+    # Compare directly against fixed uniform & single-best corners on 100% of rows
     full_loss_u0 <- loss_on_rows(u0)
     solo_losses <- vapply(seq_len(M), function(j) {
       ej <- numeric(M); ej[j] <- 1.0
@@ -442,12 +539,27 @@
     best_solo_j <- which.min(solo_losses)
     best_solo_loss <- solo_losses[best_solo_j]
 
-    if (is.finite(full_loss_u0) && full_loss_u0 <= best_gam_loss - 1e-12 && full_loss_u0 <= best_solo_loss) {
+    # When inner CV was subsampled, evaluate best_gamma's full-data fit directly to avoid scale drift
+    w_cand_full <- NULL
+    if (n_cv_tot < n_clean) {
+      w_cand_full <- solve_prepared(full_prep, best_gamma, u_init = u_warm)$w
+      # Evaluate CV-selected shrinkage solution on the subsampled CV loss for baseline gating
+      u0_cv_loss <- sum(vapply(seq_along(u_folds), function(fi) fold_wts[fi] * loss_on_prep(u0, fold_va_preps[[fi]]), numeric(1L)))
+      ej_best <- numeric(M); ej_best[best_solo_j] <- 1.0
+      solo_cv_loss <- sum(vapply(seq_along(u_folds), function(fi) fold_wts[fi] * loss_on_prep(ej_best, fold_va_preps[[fi]]), numeric(1L)))
+      cmp_u0 <- u0_cv_loss
+      cmp_solo <- solo_cv_loss
+    } else {
+      cmp_u0 <- full_loss_u0
+      cmp_solo <- best_solo_loss
+    }
+
+    if (is.finite(cmp_u0) && cmp_u0 <= best_gam_loss - 1e-12 && cmp_u0 <= cmp_solo) {
       w_best <- u0
-    } else if (is.finite(best_solo_loss) && best_solo_loss < best_gam_loss - 1e-12 && best_solo_loss < full_loss_u0) {
+    } else if (is.finite(cmp_solo) && cmp_solo < best_gam_loss - 1e-12 && cmp_solo < cmp_u0) {
       w_best <- numeric(M); w_best[best_solo_j] <- 1.0
     } else {
-      w_best <- fit_on_rows(seq_len(n_clean), best_gamma)
+      w_best <- if (!is.null(w_cand_full)) w_cand_full else solve_prepared(full_prep, best_gamma, u_init = u_warm)$w
     }
   }
 
@@ -572,48 +684,45 @@
   }
 
   make_foldid <- function(y_sub, k) {
-    k <- max(2L, min(k, length(y_sub)))
+    n_sub <- length(y_sub)
+    k <- max(2L, min(k, n_sub))
     if (fam == "gaussian") {
-      return(seeded_sample(rep(seq_len(k), length.out = length(y_sub))))
+      return(seeded_sample(rep(seq_len(k), length.out = n_sub)))
     }
-    fid <- integer(length(y_sub))
-    for (lv in levels(droplevels(factor(y_sub)))) {
-      ids <- which(as.character(y_sub) == lv)
-      if (length(ids) == 0) next
+    fid <- integer(n_sub)
+    f_y <- if (is.factor(y_sub)) droplevels(y_sub) else factor(y_sub)
+    grp_list <- split(seq_len(n_sub), f_y)
+    for (ids in grp_list) {
+      if (length(ids) == 0L) next
       fid[ids] <- seeded_sample(rep(seq_len(min(k, length(ids))), length.out = length(ids)))
     }
-    un <- which(fid == 0)
-    if (length(un) > 0) {
+    un <- which(fid == 0L)
+    if (length(un) > 0L) {
       fid[un] <- seeded_sample(rep(seq_len(k), length.out = length(un)))
     }
-    if (length(unique(fid[fid > 0])) < min(2L, length(y_sub))) {
-      fid <- seeded_sample(rep(seq_len(k), length.out = length(y_sub)))
+    if (length(unique(fid[fid > 0L])) < min(2L, n_sub)) {
+      fid <- seeded_sample(rep(seq_len(k), length.out = n_sub))
     }
     fid
   }
 
+  valid_all <- if (is.matrix(y_true)) rowSums(is.na(y_true)) == 0L else !is.na(y_true)
+  for (pv in preds_for_fit) {
+    valid_all <- valid_all & (if (is.matrix(pv)) rowSums(!is.finite(pv)) == 0L else is.finite(pv))
+  }
+  all_rows_clean <- all(valid_all)
+
   extract_clean_subset <- function(rows) {
-    y_sub <- if (is.matrix(y_true)) y_true[rows, , drop = FALSE] else y_true[rows]
-    raw_sub <- lapply(val_preds_list, function(p) {
-      if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows]
-    })
-    work_sub <- lapply(preds_for_fit, function(p) {
-      if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows]
-    })
-    valid_sub <- !is.na(y_sub)
-    for (pv in work_sub) {
-      valid_sub <- valid_sub & (if (is.matrix(pv)) apply(is.finite(pv), 1L, all) else is.finite(pv))
+    if (all_rows_clean && length(rows) == n_obs && identical(rows, seq_len(n_obs))) {
+      return(list(y_clean = y_true, raw_clean = val_preds_list, work_clean = preds_for_fit))
     }
-    if (!any(valid_sub)) return(NULL)
-    if (!all(valid_sub)) {
-      list(
-        y_clean = if (is.matrix(y_sub)) y_sub[valid_sub, , drop = FALSE] else y_sub[valid_sub],
-        raw_clean = lapply(raw_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub]),
-        work_clean = lapply(work_sub, function(p) if (is.matrix(p)) p[valid_sub, , drop = FALSE] else p[valid_sub])
-      )
-    } else {
-      list(y_clean = y_sub, raw_clean = raw_sub, work_clean = work_sub)
-    }
+    keep_rows <- if (all_rows_clean) rows else rows[valid_all[rows]]
+    if (length(keep_rows) == 0L) return(NULL)
+    list(
+      y_clean = if (is.matrix(y_true)) y_true[keep_rows, , drop = FALSE] else y_true[keep_rows],
+      raw_clean = lapply(val_preds_list, function(p) if (is.matrix(p)) p[keep_rows, , drop = FALSE] else p[keep_rows]),
+      work_clean = lapply(preds_for_fit, function(p) if (is.matrix(p)) p[keep_rows, , drop = FALSE] else p[keep_rows])
+    )
   }
 
   cm <- if (is.character(metric) && length(metric) == 1L) canonical_metric_name(metric, task) else NULL
@@ -689,6 +798,39 @@
     }
 
     if (n_candidates >= 2L) {
+      nm_eval_fn <- eval_w
+      if (length(y_clean) > 50000L) {
+        sub_nm_idx <- with_seed(if (!is.null(seed)) as.integer(seed) + 4242L else 4242L, function() {
+          sort(sample.int(length(y_clean), 50000L))
+        })
+        y_nm <- if (is.matrix(y_clean)) y_clean[sub_nm_idx, , drop = FALSE] else y_clean[sub_nm_idx]
+        work_mat_nm <- if (!is_mat_sub) work_mat[sub_nm_idx, , drop = FALSE] else NULL
+        work_clean_nm <- if (is_mat_sub) lapply(work_clean, function(m) m[sub_nm_idx, , drop = FALSE]) else NULL
+        nm_eval_fn <- function(w) {
+          pred <- if (!is_mat_sub) {
+            z <- as.numeric(work_mat_nm %*% w)
+            if (use_logit_fit) .logit_to_prob(z) else z
+          } else {
+            out_m <- matrix(0.0, nrow = nrow(work_clean_nm[[1L]]), ncol = ncol(work_clean_nm[[1L]]))
+            for (j in seq_len(n_candidates)) {
+              if (w[j] > 0) out_m <- out_m + w[j] * work_clean_nm[[j]]
+            }
+            colnames(out_m) <- colnames(work_clean_nm[[1L]])
+            if (use_logit_fit) .logit_to_prob(out_m) else {
+              rs <- rowSums(out_m)
+              pos <- is.finite(rs) & rs > 0
+              if (any(pos)) out_m[pos, ] <- out_m[pos, , drop = FALSE] / rs[pos]
+              out_m
+            }
+          }
+          sc <- tryCatch(
+            if (is_mat_sub) compute_metric(y_nm, pred, task = task, metric = metric, num_class = num_class)
+            else compute_metric(y_nm, pred, task = task, metric = metric),
+            error = function(e) -Inf
+          )
+          if (length(sc) != 1L || !is.finite(sc)) -Inf else sc
+        }
+      }
       u0 <- log(pmax(w_best, 1e-3))
       opt <- tryCatch(
         stats::optim(
@@ -697,7 +839,7 @@
             um <- u - max(u)
             w <- exp(um)
             w <- w / sum(w)
-            sc <- eval_w(w)
+            sc <- nm_eval_fn(w)
             if (is.finite(sc)) -sc else 1e12
           },
           method = "Nelder-Mead",
@@ -828,12 +970,31 @@
 #'
 #' @keywords internal
 #' @noRd
+.strip_untainted_residual_recipes <- function(active_recipes) {
+  if (is.null(active_recipes) || length(active_recipes) == 0L) return(active_recipes)
+  out <- vector("list", length(active_recipes))
+  names(out) <- names(active_recipes)
+  for (i in seq_along(active_recipes)) {
+    ind_i <- active_recipes[[i]]
+    if (!is.null(ind_i) && !is.null(ind_i$genes) && length(ind_i$genes) > 0L) {
+      t_flags <- .classify_tainted_genes(ind_i$genes)$tainted
+      if (any(t_flags)) {
+        ind_i$genes <- ind_i$genes[!t_flags]
+      }
+    }
+    out[[i]] <- if (!is.null(ind_i)) strip_loo_state(ind_i) else ind_i
+  }
+  out
+}
+
 .build_residual_design <- function(active_recipes, data, target_col = NULL,
                                    active_cat_schemas = NULL,
                                    mode = c("lm", "spline_lm"),
                                    fit_spec = NULL) {
   mode <- match.arg(mode)
   if (is.null(active_recipes) || length(active_recipes) == 0L) return(NULL)
+
+  active_recipes <- .strip_untainted_residual_recipes(active_recipes)
 
   dt_base <- shallow_copy_dt(data.table::as.data.table(data))
   out_dt <- shallow_copy_dt(dt_base)
@@ -843,12 +1004,7 @@
 
   for (name in names(active_recipes)) {
     ind_i <- active_recipes[[name]]
-    if (is.null(fit_spec) && length(ind_i$genes) > 0L) {
-      t_flags <- .classify_tainted_genes(ind_i$genes)$tainted
-      if (any(t_flags)) {
-        ind_i$genes <- ind_i$genes[!t_flags]
-      }
-    }
+    if (is.null(ind_i)) next
     dt_i <- shallow_copy_dt(out_dt)
     res_i <- apply_individual(
       ind_i, dt_i, val_data = NULL, target_col = NULL,
@@ -873,16 +1029,9 @@
   }
   if (length(feature_names) == 0L) return(NULL)
 
-  missing_feats <- setdiff(feature_names, names(out_dt))
-  if (length(missing_feats) > 0L) {
-    for (mf in missing_feats) {
-      out_dt[, (mf) := 0.0]
-    }
-  }
-
-  feat_dt <- out_dt[, feature_names, with = FALSE]
-  cs <- NULL
-  if (!is.null(active_cat_schemas) && length(active_cat_schemas) > 0L) {
+  cs <- if (!is.null(fit_spec) && !is.null(fit_spec$cat_schema)) {
+    fit_spec$cat_schema
+  } else if (!is.null(active_cat_schemas) && length(active_cat_schemas) > 0L) {
     merged_levels <- list()
     for (item in active_cat_schemas) {
       if (!is.null(item) && !is.null(item$levels)) {
@@ -894,15 +1043,24 @@
       }
     }
     if (length(merged_levels) > 0L) {
-      cs <- list(names = names(merged_levels), levels = merged_levels)
+      list(names = names(merged_levels), levels = merged_levels)
+    } else {
+      NULL
     }
+  } else {
+    NULL
   }
-  x_mat <- .sanitize_feature_matrix(feat_dt, cat_schema = cs)
+
+  out_dt <- .fill_missing_features(out_dt, feature_names, cat_schema = cs)
+  feat_dt <- .shallow_select_dt(out_dt, feature_names)
+  x_mat <- .sanitize_feature_matrix(feat_dt, cat_schema = cs, feature_names = feature_names)
   if (is.null(x_mat) || ncol(x_mat) == 0L) return(NULL)
   cs_mat <- attr(x_mat, "cat_schema", exact = TRUE)
+  if (is.null(cs_mat)) cs_mat <- cs
 
   col_means <- NULL
   spline_state <- NULL
+  lm_ohe_state <- NULL
   if (identical(mode, "spline_lm") &&
       requireNamespace("splines", quietly = TRUE) &&
       requireNamespace("Matrix", quietly = TRUE)) {
@@ -925,6 +1083,23 @@
       )
       spline_state <- fit_spec$spline_state
     }
+  } else if (!is.null(fit_spec) && !is.null(fit_spec$lm_ohe_state)) {
+    x_mat <- .build_lm_ohe_design(
+      x_mat,
+      cat_schema = cs_mat,
+      state = fit_spec$lm_ohe_state,
+      max_cat_levels = 32L
+    )
+    lm_ohe_state <- fit_spec$lm_ohe_state
+  } else if (is.null(fit_spec) && !is.null(cs_mat) && length(cs_mat$names) > 0L) {
+    ohe <- .build_lm_ohe_design(
+      x_mat,
+      cat_schema = cs_mat,
+      state = NULL,
+      max_cat_levels = 32L
+    )
+    x_mat <- ohe$matrix
+    lm_ohe_state <- ohe$state
   } else {
     imp <- .impute_and_col_stats(
       x_mat,
@@ -942,8 +1117,10 @@
     x = x_mat,
     spec = list(
       feature_names = feature_names,
+      cat_schema = cs_mat,
       col_means = col_means,
       spline_state = spline_state,
+      lm_ohe_state = lm_ohe_state,
       mode = mode
     )
   )
@@ -970,7 +1147,7 @@
                                   seed = NULL, threads = NULL, verbose = FALSE) {
   residual_blender <- match.arg(residual_blender)
   if (identical(residual_blender, "none")) return(NULL)
-  if (isTRUE(rank_average) && task %in% c("classification", "multiclass")) return(NULL)
+  if (isTRUE(rank_average)) return(NULL)
   if (!requireNamespace("glmnet", quietly = TRUE)) {
     warning("Package 'glmnet' is required for residual_blender; skipping.")
     return(NULL)
@@ -1011,8 +1188,9 @@
     }
   }
 
+  clean_recipes <- .strip_untainted_residual_recipes(active_recipes)
   design <- .build_residual_design(
-    active_recipes = active_recipes,
+    active_recipes = clean_recipes,
     data = data,
     target_col = target_col,
     active_cat_schemas = active_cat_schemas,
@@ -1066,6 +1244,13 @@
   } else {
     .logit_to_prob(fit$fit.preval[, , idx_min])
   }
+  # Free N x nlambda prevalidation array & recorded call payloads (~400 MB on 500k rows)
+  fit$fit.preval <- NULL
+  fit$foldid <- NULL
+  fit$call <- call("cv.glmnet", alpha = 0)
+  if (!is.null(fit$glmnet.fit)) {
+    fit$glmnet.fit$call <- call("glmnet", alpha = 0)
+  }
 
   base_score <- eval_fn(y_true, base_oof)
   blend_score <- eval_fn(y_true, oof_pred)
@@ -1086,7 +1271,7 @@
     list(
       fit = fit,
       spec = design$spec,
-      active_recipes = active_recipes,
+      active_recipes = clean_recipes,
       active_cat_schemas = active_cat_schemas,
       target_col = target_col,
       task = task,

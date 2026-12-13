@@ -1,20 +1,39 @@
-# Internal helper to read the best iteration from a trained xgboost model,
-# supporting both the legacy API (attribute on the object) and xgboost >= 3.0
-# (where early stopping info lives in model$early_stop).
+# Internal helper to read the 1-based best iteration from a trained xgboost model,
+# supporting both legacy xgboost < 2.0 (model$best_iteration, 1-based) and
+# xgboost >= 2.0/3.0 (attr(model, "early_stop")$best_iteration, 1-based, while
+# C++ xgb.attr(model, "best_iteration") is 0-based).
 .xgb_best_iter <- function(model) {
-  if (!is.null(model$best_iteration)) {
-    return(model$best_iteration)
-  }
-  if (!is.null(model$early_stop) && !is.null(model$early_stop$best_iteration)) {
-    bi <- model$early_stop$best_iteration
-    if (is.numeric(bi) && is.finite(bi) && bi > 0) return(bi)
+  es <- attr(model, "early_stop", exact = TRUE)
+  if (is.null(es) && is.list(model)) es <- model$early_stop
+  if (!is.null(es) && !is.null(es$best_iteration)) {
+    bi <- suppressWarnings(as.integer(es$best_iteration))
+    if (length(bi) == 1L && !is.na(bi) && bi >= 1L) return(bi)
     return(NULL)
   }
+  if (is.list(model) && !is.null(model$best_iteration)) {
+    bi <- suppressWarnings(as.integer(model$best_iteration))
+    if (length(bi) == 1L && !is.na(bi) && bi >= 1L) return(bi)
+  }
   val <- tryCatch(xgboost::xgb.attr(model, "best_iteration"), error = function(e) NULL)
-  if (!is.null(val)) as.numeric(val) else NULL
+  if (!is.null(val)) {
+    bi0 <- suppressWarnings(as.integer(as.numeric(val)))
+    if (length(bi0) == 1L && !is.na(bi0) && bi0 >= 0L) return(bi0 + 1L)
+  }
+  NULL
 }
 
-.xgb_make_dmatrix <- function(data, label = NULL, cat_cols = integer(0L),
+# Build version-appropriate iterationrange for 1-based best_iter
+.xgb_iter_range <- function(best_iter) {
+  if (is.null(best_iter) || !is.finite(best_iter) || best_iter < 1L) return(NULL)
+  bi <- as.integer(best_iter)
+  if (utils::packageVersion("xgboost") >= "2.0.0") {
+    c(1L, bi)
+  } else {
+    c(1L, bi + 1L)
+  }
+}
+
+.xgb_make_dmatrix <- function(data, label = NULL, weight = NULL, cat_cols = integer(0L),
                              feature_types = NULL, base_margin = NULL, nthread = 1L,
                              one_based = FALSE) {
   if (!is.null(cat_cols) && length(cat_cols) > 0L) {
@@ -38,8 +57,16 @@
   }
   args <- list(data = data, missing = NA, nthread = as.integer(nthread))
   if (!is.null(label)) args$label <- label
+  if (!is.null(weight)) args$weight <- as.numeric(weight)
   if (!is.null(feature_types)) args$feature_types <- feature_types
-  if (!is.null(base_margin)) args$base_margin <- base_margin
+  if (!is.null(base_margin)) {
+    # XGBoost C++ expects multiclass base_margin in row-major [row1_c0..cK, row2_c0..cK] layout
+    args$base_margin <- if (is.matrix(base_margin) && ncol(base_margin) > 1L) {
+      as.numeric(t(base_margin))
+    } else {
+      as.numeric(base_margin)
+    }
+  }
   do.call(xgboost::xgb.DMatrix, args)
 }
 
@@ -71,8 +98,11 @@ register_evaluator(
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
+    tr_feat_names <- colnames(x_train)
     if (!isTRUE(extra_params$.pre_sanitized)) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
     cat_cols <- cat_info$cols
@@ -85,6 +115,8 @@ register_evaluator(
       NULL
     }
 
+    sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_train))
+
     offs <- .resolve_offset_args(
       extra_params,
       n_train = nrow(x_train),
@@ -93,16 +125,21 @@ register_evaluator(
       num_class = num_class
     )
 
+    y_val <- extra_params$y_val
+    enc_y <- .encode_booster_labels(y_train, y_val, task = task, num_class = num_class)
+    y_train <- enc_y$train
+    y_val <- enc_y$val
+
     dtrain <- .xgb_make_dmatrix(
       data = x_train,
       label = y_train,
+      weight = sw,
       cat_cols = cat_cols,
       feature_types = ft,
       base_margin = offs$train,
       nthread = threads,
       one_based = cat_one_based
     )
-    y_val <- extra_params$y_val
     metric_arg <- extra_params$metric
     early_stopping_rounds <- extra_params$early_stopping_rounds
 
@@ -272,13 +309,16 @@ register_evaluator(
       res
     }
 
+    attr(model, "call") <- NULL
     attr(model, "evoFE_threads") <- as.integer(params$nthread)
     attr(model, "evofe_feature_types") <- ft
     attr(model, "evofe_cat_cols") <- cat_cols
     attr(model, "evofe_cat_schema") <- cs
+    attr(model, "evofe_feature_names") <- tr_feat_names
     attr(model, "evofe_cat_one_based") <- cat_one_based
     attr(model, "evofe_num_class") <- if (task == "multiclass") as.integer(num_class) else NULL
     best_iter <- .xgb_best_iter(model)
+    best_it_range <- .xgb_iter_range(best_iter)
 
     preds <- if (!is.null(x_val)) {
       dval <- if (!is.null(dval_metric)) {
@@ -293,13 +333,13 @@ register_evaluator(
           one_based = cat_one_based
         )
       }
-      p <- if (!is.null(best_iter) && best_iter >= 1) {
-        stats::predict(model, dval, iterationrange = c(1, best_iter + 1))
+      p <- if (!is.null(best_it_range)) {
+        stats::predict(model, dval, iterationrange = best_it_range)
       } else {
         stats::predict(model, dval)
       }
-      if (identical(task, "multiclass") && !is.matrix(p) && !is.null(num_class) && num_class > 0L) {
-        p <- matrix(p, ncol = as.integer(num_class), byrow = TRUE)
+      if (identical(task, "multiclass")) {
+        p <- .normalize_multiclass_probs(p, n_rows = nrow(x_val), num_class = num_class, byrow_if_vec = TRUE)
       }
       if (is.null(dval_metric)) rm(dval)
       p
@@ -310,7 +350,6 @@ register_evaluator(
     importances <- if (compute_imp) {
       tryCatch(
         {
-          best_it_range <- if (!is.null(best_iter) && best_iter >= 1) c(1, best_iter + 1) else NULL
           n_tr <- nrow(x_train)
           if (n_tr > 2000L) {
             sub_idx <- with_seed(seed_val, sample.int(n_tr, 2000L))
@@ -374,7 +413,8 @@ register_evaluator(
       }, error = function(e) NULL)
     }
     cs_model <- attr(model, "evofe_cat_schema", exact = TRUE)
-    x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs_model)
+    fnms <- attr(model, "evofe_feature_names", exact = TRUE)
+    x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs_model, feature_names = fnms)
     ft <- attr(model, "evofe_feature_types", exact = TRUE)
     cat_cols <- attr(model, "evofe_cat_cols", exact = TRUE)
     cat_one_based <- isTRUE(attr(model, "evofe_cat_one_based", exact = TRUE))
@@ -384,10 +424,8 @@ register_evaluator(
     best_iter <- .xgb_best_iter(model)
     iter_range <- if (!is.null(extra_args$iterationrange)) {
       extra_args$iterationrange
-    } else if (!is.null(best_iter) && best_iter >= 1) {
-      c(1, best_iter + 1)
     } else {
-      NULL
+      .xgb_iter_range(best_iter)
     }
     dmatrix <- .xgb_make_dmatrix(
       data = x_new,
@@ -402,8 +440,8 @@ register_evaluator(
     } else {
       stats::predict(model, dmatrix)
     }
-    if (identical(task, "multiclass") && !is.matrix(preds)) {
-      preds <- matrix(preds, nrow = nrow(x_new), byrow = TRUE)
+    if (identical(task, "multiclass")) {
+      preds <- .normalize_multiclass_probs(preds, n_rows = nrow(x_new), num_class = nc, byrow_if_vec = TRUE)
     }
     rm(dmatrix)
     preds

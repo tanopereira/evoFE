@@ -1,7 +1,12 @@
-.cb_load_pool <- function(data, label = NULL, cat_cols = integer(0L),
+.cb_fn <- function(name) {
+  getExportedValue("catboost", name)
+}
+
+.cb_load_pool <- function(data, label = NULL, weight = NULL, cat_cols = integer(0L),
                           baseline = NULL, thread_count = 1L) {
   args <- list(data = data, thread_count = as.integer(thread_count))
   if (!is.null(label)) args$label <- label
+  if (!is.null(weight)) args$weight <- as.numeric(weight)
   if (!is.null(cat_cols) && length(cat_cols) > 0L) {
     # catboost.load_pool on a numeric matrix strictly requires 0-based indices
     args$cat_features <- as.integer(cat_cols - 1L)
@@ -14,7 +19,7 @@
       matrix(as.numeric(baseline), ncol = 1L)
     }
   }
-  do.call(catboost::catboost.load_pool, args)
+  do.call(.cb_fn("catboost.load_pool"), args)
 }
 
 # 3. CatBoost Evaluator
@@ -42,11 +47,16 @@ register_evaluator(
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
+    tr_feat_names <- colnames(x_train)
     if (!isTRUE(extra_params$.pre_sanitized)) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
     cat_cols <- cat_info$cols
+
+    sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_train))
 
     offs <- .resolve_offset_args(
       extra_params,
@@ -59,6 +69,7 @@ register_evaluator(
     dtrain <- .cb_load_pool(
       data = x_train,
       label = y_train,
+      weight = sw,
       cat_cols = cat_cols,
       baseline = offs$train,
       thread_count = threads
@@ -274,6 +285,10 @@ register_evaluator(
     for (nm in intersect(names(extra_params), catboost_allowed_extra)) {
       params[[nm]] <- extra_params[[nm]]
     }
+    if (identical(task, "multiclass") && !is.null(num_class) && is.finite(num_class) &&
+        as.integer(num_class) >= 2L && is.null(params$classes_count)) {
+      params$classes_count <- as.integer(num_class)
+    }
 
     # Force CRAN-compliant file safety
     params$allow_writing_files <- FALSE
@@ -302,7 +317,7 @@ register_evaluator(
     }
 
     cb_train_call <- function() {
-      suppressWarnings(catboost::catboost.train(dtrain, test_pool = dval_es, params = params))
+      suppressWarnings(.cb_fn("catboost.train")(dtrain, test_pool = dval_es, params = params))
     }
 
     model <- if (learner_verbose) {
@@ -316,6 +331,7 @@ register_evaluator(
 
     attr(model, "evofe_cat_cols") <- cat_cols
     attr(model, "evofe_cat_schema") <- cs
+    attr(model, "evofe_feature_names") <- tr_feat_names
     attr(model, "evofe_num_class") <- if (task == "multiclass") as.integer(num_class) else NULL
 
     preds <- NULL
@@ -331,13 +347,11 @@ register_evaluator(
         )
       }
       pred_type <- if (task == "regression") "RawFormulaVal" else "Probability"
-      preds <- suppressWarnings(catboost::catboost.predict(model, dval, prediction_type = pred_type, thread_count = threads))
+      preds <- suppressWarnings(.cb_fn("catboost.predict")(model, dval, prediction_type = pred_type, thread_count = threads))
+      if (is.null(dval_es)) rm(dval)
 
-      # For multiclass, format shape as probability matrix
       if (task == "multiclass") {
-        if (!is.matrix(preds)) {
-          preds <- matrix(preds, ncol = num_class, byrow = TRUE)
-        }
+        preds <- .normalize_multiclass_probs(preds, n_rows = nrow(x_val), num_class = num_class, byrow_if_vec = TRUE)
       }
     }
 
@@ -358,6 +372,7 @@ register_evaluator(
             .cb_load_pool(
               data = .slice_feature_matrix(x_train, sub_idx),
               label = y_train[sub_idx],
+              weight = if (!is.null(sw)) sw[sub_idx] else NULL,
               cat_cols = cat_cols,
               baseline = sub_base,
               thread_count = threads
@@ -365,14 +380,14 @@ register_evaluator(
           } else {
             dtrain
           }
-          sh <- catboost::catboost.get_feature_importance(model, pool = pool_imp, type = "ShapValues", thread_count = threads)
+          sh <- .cb_fn("catboost.get_feature_importance")(model, pool = pool_imp, type = "ShapValues", thread_count = threads)
           if (is_sub) rm(pool_imp)
           .extract_shap_importances(sh, ncol(x_train), colnames(x_train))
         },
         error = function(e) {
           tryCatch(
             {
-              raw_imp <- catboost::catboost.get_feature_importance(model, pool = dtrain, type = "PredictionValuesChange", thread_count = threads)
+              raw_imp <- .cb_fn("catboost.get_feature_importance")(model, pool = dtrain, type = "PredictionValuesChange", thread_count = threads)
               stats::setNames(as.numeric(raw_imp), colnames(x_train))
             },
             error = function(e2) NULL
@@ -383,6 +398,8 @@ register_evaluator(
       NULL
     }
 
+    rm(dtrain)
+    if (!is.null(dval_es)) rm(dval_es)
     best_it <- tryCatch(
       if (!is.null(model$tree_count) && model$tree_count > 0) as.integer(model$tree_count) else NULL,
       error = function(e) NULL
@@ -402,7 +419,8 @@ register_evaluator(
       default_threads()
     }
     cs_model <- attr(model, "evofe_cat_schema", exact = TRUE)
-    x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs_model)
+    fnms <- attr(model, "evofe_feature_names", exact = TRUE)
+    x_new <- .sanitize_feature_matrix(x_new, threads = th, cat_schema = cs_model, feature_names = fnms)
     cat_cols <- attr(model, "evofe_cat_cols", exact = TRUE)
     nc <- attr(model, "evofe_num_class", exact = TRUE)
     if (is.null(nc) && !is.null(user_args$num_class)) nc <- user_args$num_class
@@ -415,12 +433,11 @@ register_evaluator(
       thread_count = th
     )
     pred_type <- if (task == "regression") "RawFormulaVal" else "Probability"
-    preds <- suppressWarnings(catboost::catboost.predict(model, dval, prediction_type = pred_type, thread_count = th))
+    preds <- suppressWarnings(.cb_fn("catboost.predict")(model, dval, prediction_type = pred_type, thread_count = th))
+    rm(dval)
 
-    if (task == "multiclass" && !is.matrix(preds)) {
-      if (!is.null(nc) && nc > 0) {
-        preds <- matrix(preds, ncol = nc, byrow = TRUE)
-      }
+    if (task == "multiclass") {
+      preds <- .normalize_multiclass_probs(preds, n_rows = nrow(x_new), num_class = nc, byrow_if_vec = TRUE)
     }
     preds
   },

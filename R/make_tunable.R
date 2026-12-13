@@ -22,14 +22,37 @@
   }
 }
 
+.search_param_bounds <- function(search_ps, pname, def) {
+  is_log <- identical(def$type, "numeric") && (isTRUE(def$log) || isTRUE(def$logscale))
+  lo_def <- if (is_log) log(as.numeric(def$lower)) else as.numeric(def$lower)
+  hi_def <- if (is_log) log(as.numeric(def$upper)) else as.numeric(def$upper)
+  ps_lo <- if (!is.null(search_ps)) {
+    tryCatch(as.numeric(search_ps$lower[[pname]]), error = function(e) NA_real_)
+  } else {
+    NA_real_
+  }
+  ps_hi <- if (!is.null(search_ps)) {
+    tryCatch(as.numeric(search_ps$upper[[pname]]), error = function(e) NA_real_)
+  } else {
+    NA_real_
+  }
+  lo <- if (length(ps_lo) == 1L && is.finite(ps_lo)) ps_lo else lo_def
+  hi <- if (length(ps_hi) == 1L && is.finite(ps_hi)) ps_hi else hi_def
+  c(lo = lo, hi = hi)
+}
+
 .tuner_coerce_domain_params <- function(raw_list, tunable_defs, fixed_params = list()) {
   out <- vector("list", length(tunable_defs))
   names(out) <- names(tunable_defs)
   for (pname in names(tunable_defs)) {
-    val <- raw_list[[pname]]
+    val <- if (is.list(raw_list) || is.vector(raw_list)) raw_list[[pname]] else NULL
     if (is.factor(val)) val <- as.character(val)
     def <- tunable_defs[[pname]]
     if (identical(def$type, "discrete")) {
+      lvls_ch <- as.character(def$values)
+      if (is.null(val) || length(val) != 1L || is.na(val) || !(as.character(val) %in% lvls_ch)) {
+        val <- def$values[[1L]]
+      }
       if (is.logical(def$values)) {
         val <- as.logical(val)
       } else if (is.numeric(def$values)) {
@@ -42,11 +65,22 @@
         val <- as.character(val)
       }
     } else if (identical(def$type, "integer")) {
-      num <- as.numeric(val)
-      val <- as.integer(round(min(as.numeric(def$upper), max(as.numeric(def$lower), num))))
+      lo <- as.numeric(def$lower)
+      hi <- as.numeric(def$upper)
+      num <- suppressWarnings(as.numeric(val))
+      if (length(num) != 1L || !is.finite(num)) {
+        num <- 0.5 * (lo + hi)
+      }
+      val <- as.integer(round(min(hi, max(lo, num))))
     } else {
-      num <- as.numeric(val)
-      val <- as.numeric(min(as.numeric(def$upper), max(as.numeric(def$lower), num)))
+      lo <- as.numeric(def$lower)
+      hi <- as.numeric(def$upper)
+      num <- suppressWarnings(as.numeric(val))
+      if (length(num) != 1L || !is.finite(num)) {
+        is_log <- isTRUE(def$log) || isTRUE(def$logscale)
+        num <- if (is_log && lo > 0 && hi > 0) sqrt(lo * hi) else 0.5 * (lo + hi)
+      }
+      val <- as.numeric(min(hi, max(lo, num)))
     }
     out[[pname]] <- val
   }
@@ -76,11 +110,14 @@
       val <- suppressWarnings(as.numeric(seed_list[[pname]]))
       if (length(val) != 1L || !is.finite(val)) return(NULL)
       val <- min(as.numeric(def$upper), max(as.numeric(def$lower), val))
+      bnds <- .search_param_bounds(search_ps, pname, def)
       if (def$type == "numeric" && (isTRUE(def$log) || isTRUE(def$logscale))) {
         val <- log(max(1e-12, val))
-        val <- min(log(def$upper), max(log(def$lower), val))
+        val <- min(bnds[["hi"]], max(bnds[["lo"]], val))
       } else if (def$type == "integer") {
-        val <- as.integer(round(val))
+        val <- as.integer(round(min(bnds[["hi"]], max(bnds[["lo"]], val))))
+      } else {
+        val <- min(bnds[["hi"]], max(bnds[["lo"]], val))
       }
       seed_list[[pname]] <- val
     } else if (def$type == "discrete") {
@@ -133,14 +170,17 @@
   paste(parts, collapse = "|")
 }
 
-.tuner_coerce_search_dt <- function(dt, tunable_defs) {
+.tuner_coerce_search_dt <- function(dt, tunable_defs, search_ps = NULL) {
   out <- data.table::copy(dt)
   for (pname in names(tunable_defs)) {
     def <- tunable_defs[[pname]]
     if (identical(def$type, "integer")) {
-      out[[pname]] <- as.integer(round(as.numeric(out[[pname]])))
+      bnds <- .search_param_bounds(search_ps, pname, def)
+      v <- pmin(bnds[["hi"]], pmax(bnds[["lo"]], as.numeric(out[[pname]])))
+      out[[pname]] <- as.integer(round(v))
     } else if (identical(def$type, "numeric")) {
-      out[[pname]] <- as.numeric(out[[pname]])
+      bnds <- .search_param_bounds(search_ps, pname, def)
+      out[[pname]] <- pmin(bnds[["hi"]], pmax(bnds[["lo"]], as.numeric(out[[pname]])))
     } else {
       out[[pname]] <- as.character(out[[pname]])
     }
@@ -192,7 +232,7 @@
     if (!is.matrix(u)) u <- matrix(u, ncol = dim_d)
     colnames(u) <- ids
     dt <- search_ps$qunif(u)
-    .tuner_coerce_search_dt(dt, tunable_defs)
+    .tuner_coerce_search_dt(dt, tunable_defs, search_ps = search_ps)
   }
 
   env$next_batch <- function(k) {
@@ -213,11 +253,11 @@
     } else if (!env$lhs_used && k >= 2L) {
       env$lhs_used <- TRUE
       dt <- paradox::generate_design_lhs(search_ps, n = k)$data
-      .tuner_coerce_search_dt(dt, tunable_defs)
+      .tuner_coerce_search_dt(dt, tunable_defs, search_ps = search_ps)
     } else {
       env$lhs_used <- TRUE
       dt <- paradox::generate_design_random(search_ps, n = k)$data
-      .tuner_coerce_search_dt(dt, tunable_defs)
+      .tuner_coerce_search_dt(dt, tunable_defs, search_ps = search_ps)
     }
   }
 
@@ -230,7 +270,7 @@
       map_unit_matrix(u_cand)
     } else {
       dt <- paradox::generate_design_random(search_ps, n = m)$data
-      .tuner_coerce_search_dt(dt, tunable_defs)
+      .tuner_coerce_search_dt(dt, tunable_defs, search_ps = search_ps)
     }
   }
 
@@ -266,9 +306,9 @@
           }
         }
       } else {
-        is_log <- identical(def$type, "numeric") && (isTRUE(def$log) || isTRUE(def$logscale))
-        lo <- if (is_log) log(as.numeric(def$lower)) else as.numeric(def$lower)
-        hi <- if (is_log) log(as.numeric(def$upper)) else as.numeric(def$upper)
+        bnds <- .search_param_bounds(search_ps, pname, def)
+        lo <- bnds[["lo"]]
+        hi <- bnds[["hi"]]
         span <- max(1e-12, hi - lo)
         cur <- as.numeric(cand[[pname]][rows_j])
         prop <- pmin(hi, pmax(lo, cur + stats::rnorm(length(rows_j), mean = 0.0, sd = sigma * span)))
@@ -279,7 +319,7 @@
         }
       }
     }
-    .tuner_coerce_search_dt(cand, tunable_defs)
+    .tuner_coerce_search_dt(cand, tunable_defs, search_ps = search_ps)
   }
 
   env
@@ -343,6 +383,15 @@
       if (is.finite(sd_r1) && sd_r1 > 0) sigma_pair <- sd_r1
     }
   }
+  if (!is.finite(sigma_pair) && !is.null(inc_trial) && k_max >= 2L &&
+      all(is.finite(inc_trial$fold_scores[seq_len(k_max)]))) {
+    inc_adj <- inc_trial$fold_scores[seq_len(k_max)] - offsets
+    sd_inc <- 0.5 * stats::sd(inc_adj)
+    if (!is.finite(sd_inc) || sd_inc <= 0) {
+      sd_inc <- 0.5 * stats::sd(inc_trial$fold_scores[seq_len(k_max)])
+    }
+    if (is.finite(sd_inc) && sd_inc > 0) sigma_pair <- sd_inc
+  }
   if (!is.finite(sigma_pair) || sigma_pair <= 0) sigma_pair <- 1e-9
   list(offsets = offsets, sigma_pair = sigma_pair)
 }
@@ -362,7 +411,7 @@
   }
 }
 
-.bhbo_should_prune <- function(trial, r_now, k_max, inc_trial, all_trials, sigma_pair) {
+.bhbo_should_prune <- function(trial, r_now, k_max, inc_trial, all_trials, sigma_pair, offsets = NULL) {
   if (is.null(inc_trial) || r_now >= k_max || r_now < 1L) return(FALSE)
 
   if (identical(trial$mode, "param_fidelity")) {
@@ -377,7 +426,7 @@
     }
 
     seen_means <- vapply(all_trials, function(tr) {
-      if (!tr$failed && length(tr$fold_scores) >= r_now && is.finite(tr$fold_scores[r_now])) {
+      if (!identical(tr$id, trial$id) && !tr$failed && length(tr$fold_scores) >= r_now && is.finite(tr$fold_scores[r_now])) {
         tr$fold_scores[r_now]
       } else {
         NA_real_
@@ -397,7 +446,13 @@
   if (length(trial$fold_scores) < r_now || length(inc_trial$fold_scores) < r_now) return(FALSE)
   if (!all(is.finite(trial$fold_scores[idx])) || !all(is.finite(inc_trial$fold_scores[idx]))) return(FALSE)
 
-  delta <- mean(trial$fold_scores[idx] - inc_trial$fold_scores[idx])
+  delta_paired <- mean(trial$fold_scores[idx] - inc_trial$fold_scores[idx])
+  delta_global <- if (!is.null(offsets) && length(offsets) >= r_now && is.finite(inc_trial$raw_score)) {
+    mean(trial$fold_scores[idx] - offsets[idx]) - inc_trial$raw_score
+  } else {
+    -Inf
+  }
+  delta <- max(delta_paired, delta_global)
   if (!is.finite(delta) || delta >= 0.0) return(FALSE)
 
   se_r <- max(1e-9, sigma_pair) / sqrt(r_now)
@@ -407,7 +462,7 @@
   }
 
   seen_means <- vapply(all_trials, function(tr) {
-    if (!tr$failed && tr$r >= r_now && all(is.finite(tr$fold_scores[idx]))) {
+    if (!identical(tr$id, trial$id) && !tr$failed && tr$r >= r_now && all(is.finite(tr$fold_scores[idx]))) {
       mean(tr$fold_scores[idx])
     } else {
       NA_real_
@@ -510,8 +565,17 @@
   imp <- mu - ref_best - xi
   z <- imp / sd_pred
   ei <- imp * stats::pnorm(z) + sd_pred * stats::dnorm(z)
-  best_idx <- which.max(ei)
-  if (length(best_idx) == 0L || !is.finite(ei[best_idx])) {
+  finite_ei <- is.finite(ei)
+  if (!any(finite_ei)) {
+    return(pick_unseen_sobol())
+  }
+  if (max(ei[finite_ei]) <= 0.0) {
+    ucb <- mu + 0.5 * sd_pred
+    best_idx <- which.max(ifelse(is.finite(ucb), ucb, -Inf))
+  } else {
+    best_idx <- which.max(ifelse(finite_ei, ei, -Inf))
+  }
+  if (length(best_idx) == 0L || !is.finite(mu[best_idx[1L]])) {
     return(pick_unseen_sobol())
   }
   list(row = cand_dt[best_idx[1L], , drop = FALSE], source = "bo")
@@ -526,7 +590,7 @@
                            bhbo_explore_frac = 0.15, bhbo_time_limit = NULL,
                            bhbo_keep_top_k = 1L, mbo_design = c("sobol", "lhs"),
                            best_params = NULL, seed = NULL, verbose = FALSE,
-                           base_model_name = "model") {
+                           base_model_name = "model", retain_top_k_models = TRUE) {
   mode <- match.arg(mode)
   mbo_design <- match.arg(mbo_design)
   k_max <- max(1L, as.integer(k_max))
@@ -568,6 +632,7 @@
   used_units <- 0L
   t_start <- proc.time()[["elapsed"]]
   keep_top_k <- max(1L, as.integer(bhbo_keep_top_k))
+  keep_model_slots <- if (isTRUE(retain_top_k_models)) keep_top_k else 1L
   explore_frac <- min(0.95, max(0.0, as.numeric(bhbo_explore_frac)))
 
   make_trial <- function(search_row, source_tag) {
@@ -657,7 +722,7 @@
     if (length(full_ids) == 0L) return(integer(0))
     sc <- vapply(trials[full_ids], function(t) t$raw_score, numeric(1L))
     ord <- order(sc, decreasing = TRUE)
-    full_ids[ord[seq_len(min(keep_top_k, length(ord)))]]
+    full_ids[ord[seq_len(min(keep_model_slots, length(ord)))]]
   }
 
   sync_retained_models <- function() {
@@ -849,7 +914,7 @@
       tr <- advance_trial(tr, r_tgt)
       trials[[tr$id]] <- tr
       if (tr$failed) break
-      if (r_tgt < k_max && .bhbo_should_prune(tr, r_tgt, k_max, inc_trial, trials, stats_fo$sigma_pair)) {
+      if (r_tgt < k_max && .bhbo_should_prune(tr, r_tgt, k_max, inc_trial, trials, stats_fo$sigma_pair, offsets = stats_fo$offsets)) {
         tr$pruned <- TRUE
         trials[[tr$id]] <- tr
         if (verbose) {
@@ -881,12 +946,18 @@
     }
   }
 
-  # Clean non-incumbent models except explicit top-k full trials
+  # Clean non-incumbent models except explicit retained top-k full trials
   keep_ids <- protected_ids()
+  if (!is.null(inc_trial) && isTRUE(inc_trial$full_eval)) {
+    keep_ids <- unique(c(keep_ids, inc_trial$id))
+  }
   for (idx in seq_along(trials)) {
     if (!(trials[[idx]]$id %in% keep_ids)) {
       trials[[idx]] <- cleanup_trial_fn(trials[[idx]])
     }
+  }
+  if (!is.null(inc_trial) && inc_trial$id >= 1L && inc_trial$id <= length(trials)) {
+    inc_trial <- trials[[inc_trial$id]]
   }
 
   top_k_configs <- NULL
@@ -1155,6 +1226,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         idx_train <- which(folds != i)
         idx_val <- which(folds == i)
         list(
+          idx_train = idx_train,
+          idx_val = idx_val,
+          n_total = n_tr_total,
           x_train = .slice_feature_matrix(x_train, idx_train),
           y_train = y_train[idx_train],
           x_val = .slice_feature_matrix(x_train, idx_val),
@@ -1165,8 +1239,11 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
     }
     if (use_split) {
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
-      x_val   <- .sanitize_feature_matrix(x_val, threads = threads,
-                                          cat_schema = attr(x_train, "cat_schema", exact = TRUE))
+      x_val   <- .sanitize_feature_matrix(
+        x_val, threads = threads,
+        cat_schema = attr(x_train, "cat_schema", exact = TRUE),
+        feature_names = colnames(x_train)
+      )
     }
 
     keep_models <- isTRUE(extra_args$retain_fold_models)
@@ -1285,6 +1362,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           error = function(e) NULL
         )
         if (is.null(res) || is.null(res$predictions)) {
+          if (!is.null(res$model) && !is.null(base_evaluator$cleanup_func)) {
+            tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
+          }
           return(list(ok = FALSE, score = NA_real_, res = NULL, best_iteration = NULL, best_lambda = NULL))
         }
         eval_preds <- res$predictions
@@ -1302,21 +1382,26 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           res$tt_state <- tt_st_fi
         }
         sc <- compute_metric(eval_y_val, eval_preds, task, metric = metric, num_class = num_class, threads = threads)
+        sc_ok <- is.numeric(sc) && length(sc) == 1L && is.finite(sc)
         res$score <- sc
         iter_val <- extract_best_iteration(res)
         res$best_iteration <- iter_val
         lam_val <- extract_trial_lambda(res)
         if (!is.null(lam_val)) res$best_lambda <- lam_val
-        if (!should_keep) {
+        if (!should_keep || !sc_ok) {
           if (!is.null(base_evaluator$cleanup_func) && !is.null(res$model)) {
             tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
           }
           res$model <- NULL
         }
-        list(ok = is.finite(sc), score = sc, res = res, best_iteration = iter_val, best_lambda = lam_val)
+        if (!sc_ok) {
+          return(list(ok = FALSE, score = NA_real_, res = NULL, best_iteration = iter_val, best_lambda = lam_val))
+        }
+        list(ok = TRUE, score = sc, res = res, best_iteration = iter_val, best_lambda = lam_val)
       } else {
         fd <- cv_fold_data[[fold_idx]]
-        fold_params <- .apply_offset_pair(trial_params, fd$offset_args)
+        fold_params <- .slice_weights_and_offsets_extra_args(trial_params, fd$idx_train, fd$idx_val, fd$n_total)
+        fold_params <- .apply_offset_pair(fold_params, fd$offset_args)
         if (is.null(fold_params$serializable)) {
           fold_params$serializable <- FALSE
         }
@@ -1331,6 +1416,9 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           error = function(e) NULL
         )
         if (is.null(res) || is.null(res$predictions)) {
+          if (!is.null(res$model) && !is.null(base_evaluator$cleanup_func)) {
+            tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
+          }
           return(list(ok = FALSE, score = NA_real_, res = NULL, best_iteration = NULL, best_lambda = NULL))
         }
         iter_val <- extract_best_iteration(res)
@@ -1339,7 +1427,8 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
         }
         sc <- compute_metric(fd$y_val, res$predictions, task, metric = metric, num_class = num_class, threads = threads)
-        list(ok = is.finite(sc), score = sc, res = NULL, best_iteration = iter_val, best_lambda = lam_val)
+        sc_ok <- is.numeric(sc) && length(sc) == 1L && is.finite(sc)
+        list(ok = sc_ok, score = if (sc_ok) sc else NA_real_, res = NULL, best_iteration = iter_val, best_lambda = lam_val)
       }
     }
 
@@ -1366,14 +1455,18 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       } else {
         NA_real_
       }
-      if (!is.null(res)) res$score <- sc
-      if (!isTRUE(retain_model) && !is.null(res$model)) {
+      sc_ok <- !is.null(res) && is.numeric(sc) && length(sc) == 1L && is.finite(sc)
+      if (!is.null(res)) res$score <- if (sc_ok) sc else NA_real_
+      if ((!isTRUE(retain_model) || !sc_ok) && !is.null(res$model)) {
         if (!is.null(base_evaluator$cleanup_func)) {
           tryCatch(base_evaluator$cleanup_func(res$model), error = function(e) NULL)
         }
         res$model <- NULL
       }
-      list(ok = !is.null(res) && is.finite(sc), score = sc, res = res)
+      if (!sc_ok) {
+        return(list(ok = FALSE, score = NA_real_, res = NULL))
+      }
+      list(ok = TRUE, score = sc, res = res)
     }
 
     # 4. Run optimization engine (BHBO vs legacy mlr3mbo)
@@ -1429,7 +1522,8 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         best_params = best_params,
         seed = extra_args$seed,
         verbose = verbose,
-        base_model_name = base_model_name
+        base_model_name = base_model_name,
+        retain_top_k_models = isTRUE(keep_models)
       )
 
       best_trial_cache$tune_history <- bhbo_res$tune_history
@@ -1588,23 +1682,100 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         }
       }
 
-      instance$eval_batch(design)
-
-      optimizer <- bbotk::opt("mbo")
-      surrogate <- mlr3mbo::default_surrogate(instance)
-      if (inherits(surrogate, "SurrogateLearner")) {
-        surrogate$learner$encapsulate(method = "none")
-        if (surrogate$learner$id == "regr.km") {
-          surrogate$learner$param_set$values$nugget.stability <- 1e-5
+      # Deduplicate initial design rows to prevent GP (regr.km) covariance singularity
+      if (nrow(design) > 1L) {
+        d_keys <- vapply(seq_len(nrow(design)), function(i) .tuner_config_key(design[i, , drop = FALSE], tunable_defs), character(1L))
+        keep_d <- which(!duplicated(d_keys))
+        design <- design[keep_d, , drop = FALSE]
+        d_keys <- d_keys[keep_d]
+        repl_attempt <- 0L
+        while (nrow(design) < mbo_init_design && repl_attempt < 8L) {
+          repl_attempt <- repl_attempt + 1L
+          extra_d <- sobol_stream$next_batch(max(4L, mbo_init_design - nrow(design)))
+          if (nrow(extra_d) == 0L) break
+          e_keys <- vapply(seq_len(nrow(extra_d)), function(i) .tuner_config_key(extra_d[i, , drop = FALSE], tunable_defs), character(1L))
+          for (ei in seq_len(nrow(extra_d))) {
+            if (!(e_keys[ei] %in% d_keys)) {
+              design <- data.table::rbindlist(list(design, extra_d[ei, , drop = FALSE]), use.names = TRUE)
+              d_keys <- c(d_keys, e_keys[ei])
+              if (nrow(design) >= mbo_init_design) break
+            }
+          }
         }
       }
-      optimizer$surrogate <- surrogate
-      optimizer$optimize(instance)
-
-      raw_best <- if (!is.null(instance$result$x_domain) && length(instance$result$x_domain) > 0L) {
-        as.list(instance$result$x_domain[[1]])
+      seen_mbo_keys <- if (nrow(design) > 0L) {
+        vapply(seq_len(nrow(design)), function(i) .tuner_config_key(design[i, , drop = FALSE], tunable_defs), character(1L))
       } else {
-        as.list(instance$result[, domain_ps$ids(), with = FALSE])
+        character(0L)
+      }
+
+      total_target_evals <- as.integer(nrow(design) + max(0L, as.integer(mbo_iters)))
+      if (total_target_evals != (mbo_init_design + mbo_iters)) {
+        instance <- bbotk::OptimInstanceBatchSingleCrit$new(
+          objective = objective,
+          search_space = search_ps,
+          terminator = bbotk::trm("evals", n_evals = max(1L, total_target_evals))
+        )
+      }
+
+      if (nrow(design) > 0L) {
+        instance$eval_batch(design)
+      }
+
+      eval_unseen_sobol_step <- function() {
+        for (att in 1:16) {
+          cand_b <- sobol_stream$next_batch(1L)
+          if (nrow(cand_b) == 0L) return(FALSE)
+          ck <- .tuner_config_key(cand_b, tunable_defs)
+          if (!(ck %in% seen_mbo_keys)) {
+            seen_mbo_keys <<- c(seen_mbo_keys, ck)
+            tryCatch(instance$eval_batch(cand_b), error = function(e) NULL)
+            return(TRUE)
+          }
+        }
+        cand_b <- sobol_stream$next_batch(1L)
+        if (nrow(cand_b) > 0L) {
+          tryCatch(instance$eval_batch(cand_b), error = function(e) NULL)
+          return(TRUE)
+        }
+        FALSE
+      }
+
+      # Advance via Sobol continuation while response has zero variance (constant/all-failed)
+      while (nrow(instance$archive$data) < total_target_evals) {
+        y_arch <- instance$archive$data$y
+        y_sd_arch <- if (length(y_arch) >= 2L) stats::sd(y_arch) else NA_real_
+        if (is.finite(y_sd_arch) && y_sd_arch > 1e-12) break
+        if (!eval_unseen_sobol_step()) break
+      }
+
+      if (nrow(instance$archive$data) < total_target_evals) {
+        tryCatch({
+          optimizer <- bbotk::opt("mbo")
+          surrogate <- mlr3mbo::default_surrogate(instance)
+          if (inherits(surrogate, "SurrogateLearner")) {
+            surrogate$learner$encapsulate(method = "none")
+            if (surrogate$learner$id == "regr.km") {
+              surrogate$learner$param_set$values$nugget.stability <- 1e-5
+            }
+          }
+          optimizer$surrogate <- surrogate
+          suppressWarnings(optimizer$optimize(instance))
+        }, error = function(e) {
+          while (nrow(instance$archive$data) < total_target_evals) {
+            if (!eval_unseen_sobol_step()) break
+          }
+        })
+      }
+
+      raw_best <- if (!is.null(best_trial_cache$params)) {
+        best_trial_cache$params
+      } else if (!is.null(instance$result) && !is.null(instance$result$x_domain) && length(instance$result$x_domain) > 0L) {
+        as.list(instance$result$x_domain[[1]])
+      } else if (!is.null(instance$result) && nrow(instance$result) > 0L && all(domain_ps$ids() %in% names(instance$result))) {
+        as.list(instance$result[1L, domain_ps$ids(), with = FALSE])
+      } else {
+        .tuner_search_row_to_domain(sobol_stream$next_batch(1L), search_ps, tunable_defs, fixed_params)
       }
       best_hyperparams <- .tuner_coerce_domain_params(raw_best, tunable_defs, fixed_params)
 
@@ -1668,13 +1839,40 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       for (i in seq_len(mbo_folds)) {
         fd <- fold_data[[i]]
         fold_final_params <- .apply_offset_pair(final_params, fd$offset_args)
-        fold_res[[i]] <- do.call(base_evaluator$train_func, .merge_call_args(
+        if (!keep_models && is.null(fold_final_params$serializable)) {
+          fold_final_params$serializable <- FALSE
+        }
+        fr_i <- do.call(base_evaluator$train_func, .merge_call_args(
           list(x_train = fd$x_train, y_train = fd$y_train,
                x_val = fd$x_val, y_val = fd$y_val,
                task = task, threads = threads, num_class = num_class,
                metric = metric, verbose = FALSE),
           fold_final_params
         ))
+        if (!is.null(fr_i) && !is.null(fr_i$predictions)) {
+          eval_preds <- fr_i$predictions
+          eval_y_val <- fd$y_val
+          tt_st_fi <- fd$tt_state
+          if (!is.null(tt_st_fi)) {
+            if (isTRUE(fd$use_smearing) && !is.null(fr_i$model) && !is.null(fd$y_train_raw)) {
+              tt_st_fi <- .estimate_model_train_smearing(
+                tt_st_fi, base_model_name, fr_i$model, fd$x_train,
+                fd$y_train_raw, task = task, threads = threads
+              )
+            }
+            eval_preds <- .invert_target_transform(eval_preds, tt_st_fi, use_smearing = isTRUE(fd$use_smearing))
+            if (!is.null(fd$y_val_raw)) eval_y_val <- fd$y_val_raw
+            fr_i$tt_state <- tt_st_fi
+          }
+          fr_i$score <- compute_metric(eval_y_val, eval_preds, task, metric = metric, num_class = num_class, threads = threads)
+        }
+        if (!keep_models && !is.null(fr_i$model)) {
+          if (!is.null(base_evaluator$cleanup_func)) {
+            tryCatch(base_evaluator$cleanup_func(fr_i$model), error = function(e) NULL)
+          }
+          fr_i$model <- NULL
+        }
+        fold_res[[i]] <- fr_i
       }
       out <- list(
         best_params = best_hyperparams,

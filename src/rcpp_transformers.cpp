@@ -257,13 +257,25 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
           all_clean = (first_bad == total);
         }
         if (all_clean) {
-          if (!MAYBE_REFERENCED(x) && !ALTREP(x)) {
-            SEXP sym_sanitized = Rf_install("sanitized");
-            SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
-            Rf_setAttrib(x, sym_sanitized, lgl_true);
-            UNPROTECT(1);
+          SEXP sym_sanitized = Rf_install("sanitized");
+          if (!Rf_isNull(Rf_getAttrib(x, sym_sanitized))) {
+            return x;
           }
-          return x;
+          int n_prot = 0;
+          SEXP out_clean = x;
+          if (MAYBE_REFERENCED(x) || ALTREP(x)) {
+            out_clean = PROTECT(R_tryWrap(x));
+            n_prot++;
+            if (out_clean == x) {
+              out_clean = PROTECT(Rf_duplicate(x));
+              n_prot++;
+            }
+          }
+          SEXP lgl_true = PROTECT(Rf_ScalarLogical(1));
+          n_prot++;
+          Rf_setAttrib(out_clean, sym_sanitized, lgl_true);
+          UNPROTECT(n_prot);
+          return out_clean;
         }
         copy_prefix = first_bad;
       }
@@ -285,7 +297,7 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
         dst[i] = (std::isfinite(v) && std::abs(v) <= MAX_FLOAT) ? v : NA_REAL;
       }
     } else {
-      const int* src = (type == LGLSXP) ? LOGICAL(x) : INTEGER(x);
+      const int* src = (type == LGLSXP) ? LOGICAL_RO(x) : INTEGER_RO(x);
 #if defined(_OPENMP)
 #pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && total >= 32768u)
 #endif
@@ -343,14 +355,14 @@ SEXP rcpp_sanitize_feature_matrix(SEXP x, int threads = 1) {
         if (!Rf_isString(lvls)) return R_NilValue;
         cat_cols.push_back(j + 1); // 1-based column index
         cat_levels.push_back(lvls);
-        int_ptrs[j] = INTEGER(col);
+        int_ptrs[j] = INTEGER_RO(col);
       } else if (ct == REALSXP) {
-        dbl_ptrs[j] = REAL(col);
+        dbl_ptrs[j] = REAL_RO(col);
       } else if (ct == INTSXP) {
-        int_ptrs[j] = INTEGER(col);
+        int_ptrs[j] = INTEGER_RO(col);
       } else if (ct == LGLSXP) {
         // Logical stays numeric {0, 1, NA_REAL}; never treat as categorical
-        int_ptrs[j] = LOGICAL(col);
+        int_ptrs[j] = LOGICAL_RO(col);
       } else {
         return R_NilValue; // Character (STRSXP) or list column: R aligns character->factor first
       }
@@ -656,6 +668,62 @@ inline double compute_pair_abs_cor(const double* nc, const T* ev, int n, int ste
   return std::abs(sxy) / std::sqrt(sxx * syy);
 }
 
+template <typename T>
+inline double compute_pair_abs_cor_packed_sub(const double* nc_dx, int m_sub, double pre_sxx,
+                                              const T* ev, int step) {
+  double sum_y = 0.0;
+  bool all_y_valid = true;
+  for (int k = 0; k < m_sub; ++k) {
+    T y_raw = ev[k * step];
+    if (is_valid_elem(y_raw)) {
+      sum_y += static_cast<double>(y_raw);
+    } else {
+      all_y_valid = false;
+      break;
+    }
+  }
+  if (all_y_valid) {
+    if (m_sub <= 2 || pre_sxx <= 0.0) return 1.0;
+    double my = sum_y / static_cast<double>(m_sub);
+    double syy = 0.0, sxy = 0.0;
+    for (int k = 0; k < m_sub; ++k) {
+      double dy = static_cast<double>(ev[k * step]) - my;
+      syy += dy * dy;
+      sxy += nc_dx[k] * dy;
+    }
+    if (syy <= 0.0) return 1.0;
+    return std::abs(sxy) / std::sqrt(pre_sxx * syy);
+  }
+
+  double sum_dx = 0.0;
+  sum_y = 0.0;
+  int cnt = 0;
+  for (int k = 0; k < m_sub; ++k) {
+    T y_raw = ev[k * step];
+    if (is_valid_elem(y_raw)) {
+      sum_dx += nc_dx[k];
+      sum_y += static_cast<double>(y_raw);
+      cnt++;
+    }
+  }
+  if (cnt <= 2) return 1.0;
+  double mdx = sum_dx / static_cast<double>(cnt);
+  double my = sum_y / static_cast<double>(cnt);
+  double sxx = 0.0, syy = 0.0, sxy = 0.0;
+  for (int k = 0; k < m_sub; ++k) {
+    T y_raw = ev[k * step];
+    if (is_valid_elem(y_raw)) {
+      double dx = nc_dx[k] - mdx;
+      double dy = static_cast<double>(y_raw) - my;
+      sxx += dx * dx;
+      syy += dy * dy;
+      sxy += dx * dy;
+    }
+  }
+  if (sxx <= 0.0 || syy <= 0.0) return 1.0;
+  return std::abs(sxy) / std::sqrt(sxx * syy);
+}
+
 } // anonymous namespace
 
 //' Fast C++ Gene Constant & Redundancy Validator
@@ -668,33 +736,32 @@ int rcpp_validate_numeric_gene(NumericVector new_col, SEXP train_data, Character
   if (n <= 1) return 1;
   const double* nc = new_col.begin();
 
-  // 1. Single-pass Welford constant & finite variance check
+  // 1. Single-pass division-free constant & finite sum check (SIMD-friendly, zero per-row division)
   double first_val = NA_REAL;
   bool has_first = false;
   bool has_distinct = false;
   int n_finite = 0;
-  double mean_nc = 0.0;
-  double var_nc = 0.0;
+  double sum_nc = 0.0;
 
   for (int i = 0; i < n; ++i) {
     double v = nc[i];
     if (std::isfinite(v)) {
       n_finite++;
+      sum_nc += v;
       if (!has_first) {
         first_val = v;
         has_first = true;
       } else if (!has_distinct && v != first_val) {
         has_distinct = true;
       }
-      double delta = v - mean_nc;
-      mean_nc += delta / n_finite;
-      var_nc += delta * (v - mean_nc);
     }
   }
 
   if (!has_distinct) return 1; // Constant column (0 or 1 unique non-NA value)
   if (n_finite <= 2 || cor_threshold >= 1.0 || TYPEOF(train_data) != VECSXP) return 0;
-  if (var_nc <= 0.0 || !std::isfinite(var_nc)) return 0;
+
+  double mean_nc = sum_nc / static_cast<double>(n_finite);
+  if (!std::isfinite(mean_nc)) return 0;
 
   // 2. Pairwise correlation check against existing numeric columns in train_data
   SEXP col_names = Rf_getAttrib(train_data, R_NamesSymbol);
@@ -703,26 +770,57 @@ int rcpp_validate_numeric_gene(NumericVector new_col, SEXP train_data, Character
   int step = (max_cor_rows > 0 && n > max_cor_rows) ? (n / max_cor_rows) : 1;
 
   bool nc_all_finite = (n_finite == n);
-  double stride_mx = mean_nc;
-  double stride_sxx = var_nc;
-  if (step > 1 && nc_all_finite) {
-    double sum_s = 0.0;
-    int cnt_s = 0;
-    for (int i = 0; i < n; i += step) {
-      sum_s += nc[i];
-      cnt_s++;
+  double var_nc = -1.0; // Computed lazily only if full-N correlation is needed
+  auto ensure_full_var_nc = [&]() -> double {
+    if (var_nc >= 0.0) return var_nc;
+    double sxx = 0.0;
+    if (nc_all_finite) {
+      for (int i = 0; i < n; ++i) {
+        double d = nc[i] - mean_nc;
+        sxx += d * d;
+      }
+    } else {
+      for (int i = 0; i < n; ++i) {
+        double v = nc[i];
+        if (std::isfinite(v)) {
+          double d = v - mean_nc;
+          sxx += d * d;
+        }
+      }
     }
-    stride_mx = sum_s / cnt_s;
-    stride_sxx = 0.0;
-    for (int i = 0; i < n; i += step) {
-      double d = nc[i] - stride_mx;
+    var_nc = std::isfinite(sxx) ? sxx : 0.0;
+    return var_nc;
+  };
+
+  std::vector<double> packed_nc_dx;
+  double stride_mx = mean_nc;
+  double stride_sxx = 0.0;
+  bool use_packed_sub = false;
+
+  if (step > 1 && nc_all_finite) {
+    int m_sub = (n - 1) / step + 1;
+    packed_nc_dx.resize(m_sub);
+    double sum_s = 0.0;
+    for (int k = 0; k < m_sub; ++k) {
+      double v = nc[k * step];
+      packed_nc_dx[k] = v;
+      sum_s += v;
+    }
+    stride_mx = sum_s / static_cast<double>(m_sub);
+    for (int k = 0; k < m_sub; ++k) {
+      double d = packed_nc_dx[k] - stride_mx;
+      packed_nc_dx[k] = d;
       stride_sxx += d * d;
     }
-    if (stride_sxx <= 0.0) {
+    if (stride_sxx > 0.0 && std::isfinite(stride_sxx)) {
+      use_packed_sub = true;
+    } else {
       step = 1;
-      stride_mx = mean_nc;
-      stride_sxx = var_nc;
     }
+  }
+
+  if (step == 1) {
+    if (ensure_full_var_nc() <= 0.0) return 0;
   }
 
   for (int j = 0; j < n_cols; ++j) {
@@ -742,17 +840,25 @@ int rcpp_validate_numeric_gene(NumericVector new_col, SEXP train_data, Character
     if (Rf_length(col) != n || Rf_isObject(col)) continue;
     int ct = TYPEOF(col);
     if (ct == REALSXP) {
-      const double* ev = REAL(col);
-      double r = compute_pair_abs_cor(nc, ev, n, step, nc_all_finite, stride_mx, stride_sxx);
+      const double* ev = REAL_RO(col);
+      double r = use_packed_sub
+        ? compute_pair_abs_cor_packed_sub(packed_nc_dx.data(), static_cast<int>(packed_nc_dx.size()), stride_sxx, ev, step)
+        : compute_pair_abs_cor(nc, ev, n, step, nc_all_finite, (step == 1) ? mean_nc : stride_mx, (step == 1) ? ensure_full_var_nc() : stride_sxx);
       if (step > 1 && r >= cor_threshold - 0.02) {
-        r = compute_pair_abs_cor(nc, ev, n, 1, nc_all_finite, mean_nc, var_nc);
+        double full_sxx = ensure_full_var_nc();
+        if (full_sxx <= 0.0) return 0;
+        r = compute_pair_abs_cor(nc, ev, n, 1, nc_all_finite, mean_nc, full_sxx);
       }
       if (std::isfinite(r) && r >= cor_threshold) return 2;
     } else if (ct == INTSXP) {
-      const int* ev = INTEGER(col);
-      double r = compute_pair_abs_cor(nc, ev, n, step, nc_all_finite, stride_mx, stride_sxx);
+      const int* ev = INTEGER_RO(col);
+      double r = use_packed_sub
+        ? compute_pair_abs_cor_packed_sub(packed_nc_dx.data(), static_cast<int>(packed_nc_dx.size()), stride_sxx, ev, step)
+        : compute_pair_abs_cor(nc, ev, n, step, nc_all_finite, (step == 1) ? mean_nc : stride_mx, (step == 1) ? ensure_full_var_nc() : stride_sxx);
       if (step > 1 && r >= cor_threshold - 0.02) {
-        r = compute_pair_abs_cor(nc, ev, n, 1, nc_all_finite, mean_nc, var_nc);
+        double full_sxx = ensure_full_var_nc();
+        if (full_sxx <= 0.0) return 0;
+        r = compute_pair_abs_cor(nc, ev, n, 1, nc_all_finite, mean_nc, full_sxx);
       }
       if (std::isfinite(r) && r >= cor_threshold) return 2;
     }

@@ -142,7 +142,7 @@
   if (length(common) > 0L) {
     out[, common] <- p_mat[, common, drop = FALSE]
   }
-  out
+  .normalize_multiclass_probs(out, n_rows = n_rows, num_class = length(levels_target), col_names = levels_target)
 }
 
 # 10. Ranger Extra-Trees Random Forest Evaluator (Python-free)
@@ -169,8 +169,11 @@ register_evaluator(
       x_train <- .sanitize_feature_matrix(x_train, threads = threads)
     }
     cs <- attr(x_train, "cat_schema", exact = TRUE)
+    orig_names <- colnames(x_train)
     if (!isTRUE(extra_params$.pre_sanitized)) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = orig_names)
+    } else if (!is.null(x_val) && !is.null(orig_names)) {
+      x_val <- .align_feature_columns(x_val, orig_names)
     }
 
     cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
@@ -179,8 +182,8 @@ register_evaluator(
     prep_state <- prep_tr$state
     x_va_prep <- if (!is.null(x_val)) .ranger_prepare_input(x_val, state = prep_state, threads = threads) else NULL
 
-    orig_names <- colnames(x_train)
     p_in <- ncol(x_train)
+    sw <- .resolve_sample_weights(extra_params, n_train = nrow(x_train))
 
     # Degeneracy check for classification/multiclass
     if (task %in% c("classification", "multiclass")) {
@@ -196,6 +199,7 @@ register_evaluator(
           num_class = target$num_classes_int,
           prep_state = prep_state,
           cat_schema = cs,
+          feature_names = orig_names,
           threads = threads
         )
         preds <- NULL
@@ -256,6 +260,7 @@ register_evaluator(
       verbose = is_learner_verbose(extra_params$verbose)
     )
     if (!is.null(mtry_val)) ranger_args$mtry <- mtry_val
+    if (!is.null(sw)) ranger_args$case.weights <- sw
     if (length(cat_info$cols) > 0L) {
       ranger_args$respect.unordered.factors <- as.character(
         .pick_first_param(extra_params, "respect.unordered.factors", "order")
@@ -311,6 +316,7 @@ register_evaluator(
       levels_target = levels_target,
       prep_state = prep_state,
       cat_schema = cs,
+      feature_names = orig_names,
       threads = threads
     )
     list(model = wrapped, predictions = preds, importances = imp)
@@ -328,7 +334,7 @@ register_evaluator(
     } else {
       default_threads()
     }
-    x_san <- .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
+    x_san <- .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema, feature_names = model$feature_names)
     x_prep <- .ranger_prepare_input(x_san, state = model$prep_state, threads = n_threads)
     n_rows <- nrow(x_prep)
 

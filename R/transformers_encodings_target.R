@@ -24,95 +24,356 @@
   folds
 }
 
-.compute_oof_mean_from_dt <- function(dt_xy, stats, smoothing, global_mean, folds) {
-  if (!is.finite(smoothing)) return(NULL)
-  y <- dt_xy$y
-  has_y <- !is.na(y)
-  dt_f <- data.table::data.table(
-    x = dt_xy$x,
-    f = folds,
-    y_clean = ifelse(has_y, y, 0.0),
-    y_obs = as.integer(has_y)
-  )
-  tot_sum <- sum(dt_f$y_clean)
-  tot_n <- sum(dt_f$y_obs)
-  fold_globals <- dt_f[, .(fg_sum = sum(y_clean), fg_n = sum(y_obs)), by = f]
-  fold_globals[, g_oof := ifelse(tot_n - fg_n > 0L, (tot_sum - fg_sum) / (tot_n - fg_n), global_mean)]
-
-  f_stats <- dt_f[, .(f_sum = sum(y_clean), f_n = sum(y_obs)), by = .(x, f)]
-  f_stats[stats, `:=`(
-    oof_sum = i.sum_y - f_sum,
-    oof_n   = pmax(0, i.n - f_n)
-  ), on = "x"]
-  f_stats[fold_globals, g_oof := i.g_oof, on = "f"]
-  f_stats[is.na(g_oof) | !is.finite(g_oof), g_oof := global_mean]
-  f_stats[, oof_val := ifelse(
-    oof_n > 0,
-    (oof_sum + smoothing * g_oof) / (oof_n + smoothing),
-    g_oof
-  )]
-  oof_vals <- f_stats[dt_f[, .(x, f)], on = .(x, f)]$oof_val
-  oof_vals[!is.finite(oof_vals)] <- global_mean
-  if (length(unique(oof_vals)) > 1L) oof_vals else NULL
+# Encode categorical (factor or character) column into dense 1..G codes + seen character keys.
+# Avoids allocating N-length character vectors when raw_x is already a factor.
+.encode_cat_codes <- function(raw_x) {
+  n <- length(raw_x)
+  if (n == 0L) return(list(codes = integer(0), keys = character(0)))
+  if (is.factor(raw_x)) {
+    lvls <- levels(raw_x)
+    L <- length(lvls)
+    f_codes <- as.integer(raw_x)
+    if (anyNA(f_codes)) {
+      f_codes[is.na(f_codes)] <- L + 1L
+      all_keys <- c(lvls, ".__NA__")
+      max_code <- L + 1L
+    } else {
+      all_keys <- lvls
+      max_code <- L
+    }
+    if (max_code == 0L) {
+      return(list(codes = rep.int(1L, n), keys = ".__NA__"))
+    }
+    cnt <- tabulate(f_codes, nbins = max_code)
+    present <- which(cnt > 0L)
+    if (length(present) == max_code) {
+      return(list(codes = f_codes, keys = all_keys))
+    }
+    remap <- integer(max_code)
+    remap[present] <- seq_along(present)
+    return(list(codes = remap[f_codes], keys = all_keys[present]))
+  }
+  xc <- if (is.character(raw_x)) raw_x else as.character(raw_x)
+  if (anyNA(xc)) {
+    xc[is.na(xc)] <- ".__NA__"
+  }
+  keys <- unique(xc)
+  list(codes = match(xc, keys), keys = keys)
 }
 
-.fit_smoothed_mean_te <- function(x_key, y_raw, smoothing = 10, key_col = "x", folds = NULL, data = NULL) {
+# Fast factor-aware category -> numeric lookup for fitted target/frequency mappings.
+.apply_cat_mapping_lookup <- function(raw_x, mapping, val_col = "smoothed", default_val = 0.0, key_col = "x") {
+  n <- length(raw_x)
+  if (n == 0L) return(numeric(0))
+  def_num <- if (length(default_val) == 1L && is.finite(default_val)) as.numeric(default_val) else 0.0
+  if (is.null(mapping) || nrow(mapping) == 0L) return(rep.int(def_num, n))
+
+  map_keys <- mapping[[key_col]]
+  map_vals <- as.numeric(mapping[[val_col]])
+
+  if (is.factor(raw_x) && is.character(map_keys)) {
+    lvls <- levels(raw_x)
+    idx_lvl <- match(lvls, map_keys)
+    lvl_vals <- map_vals[idx_lvl]
+    bad_lvl <- is.na(lvl_vals) | !is.finite(lvl_vals)
+    if (any(bad_lvl)) lvl_vals[bad_lvl] <- def_num
+    codes <- as.integer(raw_x)
+    res <- lvl_vals[codes]
+    if (anyNA(codes)) {
+      na_idx <- match(".__NA__", map_keys)
+      na_val <- if (!is.na(na_idx) && is.finite(map_vals[na_idx])) map_vals[na_idx] else def_num
+      res[is.na(codes)] <- na_val
+    }
+    return(as.numeric(res))
+  }
+
+  if (is.character(map_keys)) {
+    xc <- if (is.character(raw_x)) raw_x else as.character(raw_x)
+    if (anyNA(xc)) {
+      xc[is.na(xc)] <- ".__NA__"
+    }
+    idx <- match(xc, map_keys)
+  } else {
+    xn <- if (is.numeric(raw_x)) as.numeric(raw_x) else suppressWarnings(as.numeric(raw_x))
+    xn[!is.finite(xn)] <- NA_real_
+    idx <- match(xn, map_keys)
+  }
+  res <- map_vals[idx]
+  bad <- is.na(res) | !is.finite(res)
+  if (any(bad)) res[bad] <- def_num
+  as.numeric(res)
+}
+
+# Compute smoothed category sums, counts, and strict out-of-fold training vector on dense integer codes 1..G.
+# Never returns NULL for valid finite smoothing: constant OOF vectors (e.g. singleton ID columns)
+# must be returned intact so apply_gene never falls back to in-sample state$mapping (zero target leakage).
+.fit_codes_oof_mean <- function(codes, G, y, smoothing, global_mean, folds) {
+  n_rows <- length(codes)
+  has_y <- !is.na(y) & is.finite(y)
+  y_clean <- if (all(has_y)) as.numeric(y) else {
+     tmp <- as.numeric(y)
+     tmp[!has_y] <- 0.0
+     tmp
+  }
+
+  cat_n <- if (all(has_y)) {
+    as.numeric(tabulate(codes, nbins = G))
+  } else {
+    as.numeric(tabulate(codes[has_y], nbins = G))
+  }
+  cat_sum <- numeric(G)
+  if (any(has_y)) {
+    c_obs <- if (all(has_y)) codes else codes[has_y]
+    y_obs_v <- if (all(has_y)) y_clean else y_clean[has_y]
+    nz_cat <- which(cat_n > 0.0)
+    rs_cat <- rowsum.default(y_obs_v, c_obs, reorder = TRUE)
+    cat_sum[nz_cat] <- rs_cat[, 1L]
+  }
+
+  u_f <- sort(unique(folds))
+  K <- length(u_f)
+  f_dense <- if (identical(u_f, seq_len(K))) folds else match(folds, u_f)
+
+  fg_n <- if (all(has_y)) {
+    as.numeric(tabulate(f_dense, nbins = K))
+  } else {
+    as.numeric(tabulate(f_dense[has_y], nbins = K))
+  }
+  fg_sum <- numeric(K)
+  if (any(has_y)) {
+    f_obs <- if (all(has_y)) f_dense else f_dense[has_y]
+    y_obs_v <- if (all(has_y)) y_clean else y_clean[has_y]
+    nz_f <- which(fg_n > 0.0)
+    rs_f <- rowsum.default(y_obs_v, f_obs, reorder = TRUE)
+    fg_sum[nz_f] <- rs_f[, 1L]
+  }
+
+  tot_n <- sum(fg_n)
+  tot_sum <- sum(fg_sum)
+  g_oof <- ifelse(tot_n - fg_n > 0.0, (tot_sum - fg_sum) / (tot_n - fg_n), global_mean)
+  g_oof[!is.finite(g_oof)] <- global_mean
+
+  if (!is.finite(smoothing)) {
+    oof_vals <- if (K >= 2L) g_oof[f_dense] else rep.int(global_mean, n_rows)
+    oof_vals[!is.finite(oof_vals)] <- global_mean
+    return(list(cat_sum = cat_sum, cat_n = cat_n, loo_train = oof_vals))
+  }
+
+  if (K < 2L) {
+    return(list(cat_sum = cat_sum, cat_n = cat_n, loo_train = rep.int(global_mean, n_rows)))
+  }
+
+  # Any group appearing on only 1 row total in train_data has exact oof_n == 0 -> oof_val == g_oof[f]
+  tot_app <- tabulate(codes, nbins = G)
+  rep_groups <- which(tot_app >= 2L)
+  oof_vals <- g_oof[f_dense]
+
+  if (length(rep_groups) > 0L) {
+    G_rep <- length(rep_groups)
+    rep_map <- integer(G)
+    rep_map[rep_groups] <- seq_len(G_rep)
+    rc_all <- rep_map[codes]
+    in_rep <- which(rc_all > 0L)
+    rc_sub <- rc_all[in_rep]
+    fd_sub <- f_dense[in_rep]
+    hy_sub <- has_y[in_rep]
+
+    if (as.double(G_rep) * as.double(K) <= 1000000.0) {
+      cell <- (fd_sub - 1L) * G_rep + rc_sub
+      cell_obs <- if (all(hy_sub)) cell else cell[hy_sub]
+      M_n <- matrix(as.numeric(tabulate(cell_obs, nbins = G_rep * K)), nrow = G_rep, ncol = K)
+      M_sum <- matrix(0.0, nrow = G_rep, ncol = K)
+      if (length(cell_obs) > 0L) {
+        y_sub_obs <- if (all(hy_sub)) y_clean[in_rep] else y_clean[in_rep][hy_sub]
+        nz_c <- which(M_n > 0.0)
+        rs_c <- rowsum.default(y_sub_obs, cell_obs, reorder = TRUE)
+        M_sum[nz_c] <- rs_c[, 1L]
+      }
+      rep_cat_n <- cat_n[rep_groups]
+      rep_cat_sum <- cat_sum[rep_groups]
+      oof_n <- pmax(0.0, rep_cat_n - M_n)
+      oof_sum <- rep_cat_sum - M_sum
+      g_mat <- matrix(rep(g_oof, each = G_rep), nrow = G_rep, ncol = K)
+      denom <- oof_n + smoothing
+      oof_mat <- ifelse(oof_n > 0.0 & denom > 0.0, (oof_sum + smoothing * g_mat) / denom, g_mat)
+      oof_vals[in_rep] <- oof_mat[cell]
+    } else {
+      dt_f <- data.table::data.table(
+        g = rc_sub,
+        f = fd_sub,
+        y_clean = y_clean[in_rep],
+        y_obs = as.integer(hy_sub)
+      )
+      f_stats <- dt_f[, .(f_sum = sum(y_clean), f_n = sum(y_obs)), by = .(g, f)]
+      rep_cat_n <- cat_n[rep_groups]
+      rep_cat_sum <- cat_sum[rep_groups]
+      f_stats[, `:=`(
+        oof_sum = rep_cat_sum[g] - f_sum,
+        oof_n   = pmax(0.0, rep_cat_n[g] - f_n),
+        g_oof   = g_oof[f]
+      )]
+      f_stats[, oof_val := ifelse(
+        oof_n > 0.0 & (oof_n + smoothing) > 0.0,
+        (oof_sum + smoothing * g_oof) / (oof_n + smoothing),
+        g_oof
+      )]
+      oof_vals[in_rep] <- f_stats[dt_f[, .(g, f)], on = .(g, f)]$oof_val
+    }
+  }
+
+  oof_vals[!is.finite(oof_vals)] <- global_mean
+  list(cat_sum = cat_sum, cat_n = cat_n, loo_train = oof_vals)
+}
+
+.fit_smoothed_mean_te <- function(x_raw, y_raw, smoothing = 10, key_col = "x", folds = NULL, data = NULL) {
   y <- .normalize_target_for_encoding(y_raw)
-  if (is.null(y) || sum(!is.na(y)) == 0L) {
+  if (is.null(y) || sum(!is.na(y) & is.finite(y)) == 0L) {
     return(list(mapping = NULL, global_mean = 0, valid = FALSE))
   }
 
-  global_mean <- mean(y, na.rm = TRUE)
-  dt <- data.table::data.table(x = x_key, y = y)
-  stats <- dt[, .(mean_y = mean(y, na.rm = TRUE), sum_y = sum(y, na.rm = TRUE), n = sum(!is.na(y))), by = x]
-  stats[, smoothed := (n * mean_y + smoothing * global_mean) / (n + smoothing)]
+  global_mean <- mean(y[is.finite(y)])
+  if (!is.finite(global_mean)) global_mean <- 0.0
+  enc <- .encode_cat_codes(x_raw)
+  G <- length(enc$keys)
+  if (G == 0L) {
+    return(list(mapping = NULL, global_mean = global_mean, valid = FALSE))
+  }
 
-  mapping <- stats[, .(x, smoothed)]
+  if (is.null(folds)) folds <- .make_oof_folds(y, data = data)
+  oof_res <- .fit_codes_oof_mean(enc$codes, G, y, smoothing, global_mean, folds)
+
+  denom <- oof_res$cat_n + smoothing
+  smoothed_vals <- ifelse(
+    oof_res$cat_n > 0.0 & denom > 0.0,
+    (oof_res$cat_sum + smoothing * global_mean) / denom,
+    global_mean
+  )
+  smoothed_vals[!is.finite(smoothed_vals)] <- global_mean
+
+  mapping <- data.table::data.table(x = enc$keys, smoothed = smoothed_vals)
   if (!identical(key_col, "x")) {
     data.table::setnames(mapping, "x", key_col)
   }
   data.table::setkeyv(mapping, key_col)
 
-  if (is.null(folds)) folds <- .make_oof_folds(y, data = data)
-  loo_train <- .compute_oof_mean_from_dt(dt, stats, smoothing, global_mean, folds)
-
-  list(mapping = mapping, global_mean = global_mean, loo_train = loo_train)
+  list(mapping = mapping, global_mean = global_mean, loo_train = oof_res$loo_train)
 }
 
-.apply_smoothed_mean_te <- function(x_key, state, key_col = "x") {
+.apply_smoothed_mean_te <- function(x_raw, state, key_col = "x") {
   if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
-    return(rep(0, length(x_key)))
+    return(rep(0, length(x_raw)))
   }
-  dt <- data.table::data.table(x = x_key)
-  if (!identical(key_col, "x")) {
-    data.table::setnames(dt, "x", key_col)
-  }
-  res <- tryCatch(state$mapping[dt, on = key_col]$smoothed, error = function(e) NULL)
-  if (is.null(res)) return(rep(state$global_mean, length(x_key)))
-  res[is.na(res)] <- state$global_mean
-  res
+  .apply_cat_mapping_lookup(x_raw, state$mapping, val_col = "smoothed", default_val = state$global_mean, key_col = key_col)
 }
 
+# Fast integer-code column discretizer for joint pairwise target and frequency encodings.
+# Maps training levels / quantile bins to codes 1..M (with M reserved for NA/non-finite)
+# and unseen test categories to 0L, completely avoiding N-row paste0 string allocations.
 .fit_col_discretizer <- function(x, n_bins = 20L) {
   if (!is.numeric(x)) {
-    return(list(mode = "cat"))
+    if (is.factor(x)) {
+      lvls <- levels(x)
+      return(list(mode = "cat_code", levels = lvls, M = length(lvls) + 1L))
+    }
+    xc <- if (is.character(x)) x else as.character(x)
+    non_na <- !is.na(xc)
+    lvls <- unique(xc[non_na])
+    return(list(mode = "cat_code", levels = lvls, M = length(lvls) + 1L))
   }
   x_num <- as.numeric(x)
   fin <- is.finite(x_num)
   u_fin <- sort(unique(x_num[fin]))
   if (length(u_fin) == 0L) {
-    return(list(mode = "empty"))
+    return(list(mode = "empty_code", M = 1L))
   }
   if (length(u_fin) <= n_bins) {
-    return(list(mode = "num_exact", levels = u_fin, keys = paste0("v_", seq_along(u_fin))))
+    mids <- if (length(u_fin) > 1L) 0.5 * (u_fin[-length(u_fin)] + u_fin[-1L]) else numeric(0)
+    return(list(
+      mode = "num_exact_code",
+      levels = u_fin,
+      mids = mids,
+      keys = paste0("v_", seq_along(u_fin)),
+      M = length(u_fin) + 1L
+    ))
   }
   breaks <- unique(stats::quantile(x_num[fin], probs = seq(0, 1, length.out = n_bins + 1L), na.rm = TRUE, names = FALSE))
   if (length(breaks) < 2L) {
-    return(list(mode = "num_exact", levels = u_fin, keys = paste0("v_", seq_along(u_fin))))
+    mids <- if (length(u_fin) > 1L) 0.5 * (u_fin[-length(u_fin)] + u_fin[-1L]) else numeric(0)
+    return(list(
+      mode = "num_exact_code",
+      levels = u_fin,
+      mids = mids,
+      keys = paste0("v_", seq_along(u_fin)),
+      M = length(u_fin) + 1L
+    ))
   }
-  list(mode = "num_bins", breaks = breaks)
+  list(mode = "num_bins_code", breaks = breaks, M = length(breaks) + 1L)
 }
 
+# Returns integer codes in 1..state$M for seen levels/bins/NA, and 0L for unseen test categories.
+.apply_col_code_discretizer <- function(x, state) {
+  if (is.null(x)) return(integer(0))
+  n_rows <- length(x)
+  if (n_rows == 0L) return(integer(0))
+  mode <- if (!is.null(state)) state$mode else NULL
+
+  if (is.null(mode) || identical(mode, "cat_code") || identical(mode, "cat")) {
+    lvls <- if (!is.null(state) && !is.null(state$levels)) state$levels else character(0)
+    na_code <- if (!is.null(state) && !is.null(state$M)) as.integer(state$M) else (length(lvls) + 1L)
+    if (is.factor(x)) {
+      f_lvls <- levels(x)
+      fc <- as.integer(x)
+      if (identical(f_lvls, lvls)) {
+        if (anyNA(fc)) fc[is.na(fc)] <- na_code
+        return(fc)
+      }
+      lvl_map <- match(f_lvls, lvls)
+      lvl_map[is.na(lvl_map)] <- 0L
+      out <- lvl_map[fc]
+      if (anyNA(fc)) out[is.na(fc)] <- na_code
+      return(as.integer(out))
+    }
+    xc <- if (is.character(x)) x else as.character(x)
+    non_na <- !is.na(xc)
+    out <- rep.int(na_code, n_rows)
+    if (any(non_na)) {
+      m <- match(xc[non_na], lvls)
+      m[is.na(m)] <- 0L
+      out[non_na] <- m
+    }
+    return(as.integer(out))
+  }
+
+  if (identical(mode, "empty_code") || identical(mode, "empty")) {
+    return(rep.int(1L, n_rows))
+  }
+
+  x_num <- if (is.numeric(x)) as.numeric(x) else suppressWarnings(as.numeric(as.character(x)))
+  na_code <- if (!is.null(state$M)) as.integer(state$M) else 1L
+  out <- rep.int(na_code, n_rows)
+  fin <- is.finite(x_num)
+  if (!any(fin)) return(out)
+
+  if (identical(mode, "num_exact_code") || identical(mode, "num_exact")) {
+    lvls <- state$levels
+    if (length(lvls) <= 1L) {
+      out[fin] <- 1L
+    } else {
+      mids <- if (!is.null(state$mids)) state$mids else (0.5 * (lvls[-length(lvls)] + lvls[-1L]))
+      out[fin] <- findInterval(x_num[fin], mids) + 1L
+    }
+    return(as.integer(out))
+  }
+
+  if (length(state$breaks) < 2L) {
+    out[fin] <- 1L
+    return(as.integer(out))
+  }
+  out[fin] <- findInterval(x_num[fin], state$breaks, all.inside = TRUE)
+  as.integer(out)
+}
+
+# Legacy character discretizer fallback for backward-compatible deserialization of pre-existing states
 .apply_col_discretizer <- function(x, state) {
   if (is.null(x)) return(character(0))
   n_rows <- length(x)
@@ -122,21 +383,27 @@
     out[is.na(out)] <- ".__NA__"
     return(out)
   }
-  if (identical(state$mode, "empty")) {
+  if (identical(state$mode, "cat_code")) {
+    out <- as.character(x)
+    out[is.na(out)] <- ".__NA__"
+    return(out)
+  }
+  if (identical(state$mode, "empty") || identical(state$mode, "empty_code")) {
     return(rep(".__NA__", n_rows))
   }
   x_num <- if (is.numeric(x)) as.numeric(x) else suppressWarnings(as.numeric(as.character(x)))
   out <- rep(".__NA__", n_rows)
   fin <- is.finite(x_num)
   if (!any(fin)) return(out)
-  if (identical(state$mode, "num_exact")) {
+  if (identical(state$mode, "num_exact") || identical(state$mode, "num_exact_code")) {
     lvls <- state$levels
+    keys <- if (!is.null(state$keys)) state$keys else paste0("v_", seq_along(lvls))
     if (length(lvls) <= 1L) {
-      out[fin] <- state$keys[1L]
+      out[fin] <- keys[1L]
     } else {
-      mids <- 0.5 * (lvls[-length(lvls)] + lvls[-1L])
+      mids <- if (!is.null(state$mids)) state$mids else (0.5 * (lvls[-length(lvls)] + lvls[-1L]))
       idx <- findInterval(x_num[fin], mids) + 1L
-      out[fin] <- state$keys[idx]
+      out[fin] <- keys[idx]
     }
     return(out)
   }
@@ -144,9 +411,65 @@
     out[fin] <- "b_1"
     return(out)
   }
+  bin_labels <- paste0("b_", seq_len(length(state$breaks)))
   idx <- findInterval(x_num[fin], state$breaks, all.inside = TRUE)
-  out[fin] <- paste0("b_", idx)
+  out[fin] <- bin_labels[idx]
   out
+}
+
+# Fit smoothed mean target encoding on bijective numeric joint pair IDs (zero string concatenation)
+.fit_joint_codes_mean_te <- function(c1, c2, m2, y_raw, smoothing = 10.0, folds = NULL, data = NULL) {
+  y <- .normalize_target_for_encoding(y_raw)
+  if (is.null(y) || sum(!is.na(y) & is.finite(y)) == 0L) {
+    return(list(mapping = NULL, global_mean = 0, valid = FALSE, loo_train = NULL))
+  }
+  global_mean <- mean(y[is.finite(y)])
+  if (!is.finite(global_mean)) global_mean <- 0.0
+
+  j_id <- (as.double(c1) - 1.0) * as.double(m2) + as.double(c2)
+  u_j <- unique(j_id)
+  G <- length(u_j)
+  if (G == 0L) {
+    return(list(mapping = NULL, global_mean = global_mean, valid = FALSE, loo_train = NULL))
+  }
+  j_codes <- match(j_id, u_j)
+  if (is.null(folds)) folds <- .make_oof_folds(y, data = data)
+  oof_res <- .fit_codes_oof_mean(j_codes, G, y, smoothing, global_mean, folds)
+
+  denom <- oof_res$cat_n + smoothing
+  smoothed_vals <- ifelse(
+    oof_res$cat_n > 0.0 & denom > 0.0,
+    (oof_res$cat_sum + smoothing * global_mean) / denom,
+    global_mean
+  )
+  smoothed_vals[!is.finite(smoothed_vals)] <- global_mean
+
+  mapping <- data.table::data.table(j_id = u_j, smoothed = smoothed_vals)
+  data.table::setkey(mapping, j_id)
+
+  list(mapping = mapping, m2 = as.double(m2), global_mean = global_mean, valid = TRUE, loo_train = oof_res$loo_train)
+}
+
+.apply_joint_codes_mean_te <- function(c1, c2, te_state) {
+  n_out <- length(c1)
+  if (n_out == 0L) return(numeric(0))
+  g_mean <- if (!is.null(te_state) && !is.null(te_state$global_mean) && is.finite(te_state$global_mean)) te_state$global_mean else 0.0
+  if (is.null(te_state) || isTRUE(te_state$valid == FALSE) || is.null(te_state$mapping)) {
+    return(rep.int(g_mean, n_out))
+  }
+  res <- rep.int(g_mean, n_out)
+  ok <- (c1 > 0L) & (c2 > 0L)
+  if (!any(ok)) return(res)
+  j_id <- (as.double(c1[ok]) - 1.0) * as.double(te_state$m2) + as.double(c2[ok])
+  idx <- match(j_id, te_state$mapping$j_id)
+  found <- !is.na(idx)
+  if (any(found)) {
+    vals <- te_state$mapping$smoothed[idx[found]]
+    vals[!is.finite(vals)] <- g_mean
+    ok_idx <- which(ok)
+    res[ok_idx[found]] <- vals
+  }
+  as.numeric(res)
 }
 
 .resolve_te_smoothing <- function(gene, default = 10.0) {
@@ -159,19 +482,19 @@ evo_transformers$target_encode <- create_transformer(
   type = "supervised_unary",
   input_type = "categorical",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
-    .fit_smoothed_mean_te(x, data[[target_col]], smoothing = .resolve_te_smoothing(gene, 10.0), key_col = "x", data = data)
+    .fit_smoothed_mean_te(
+      data[[gene$input_cols[1]]],
+      data[[target_col]],
+      smoothing = .resolve_te_smoothing(gene, 10.0),
+      key_col = "x",
+      data = data
+    )
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
       return(rep(0, nrow(data)))
     }
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
-    .apply_smoothed_mean_te(x, state, key_col = "x")
+    .apply_smoothed_mean_te(data[[gene$input_cols[1]]], state, key_col = "x")
   },
   name_generator = function(gene) .gene_col_name(gene, "te")
 )
@@ -182,88 +505,86 @@ evo_transformers$pooled_target_encode <- create_transformer(
   type = "supervised_unary",
   input_type = "categorical",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
     y <- .normalize_target_for_encoding(data[[target_col]])
-    if (is.null(y)) {
+    has_y <- if (!is.null(y)) (!is.na(y) & is.finite(y)) else logical(0)
+    if (is.null(y) || !any(has_y)) {
       return(list(mapping = NULL, global_mean = 0, valid = FALSE))
     }
-    
-    # Calculate global mean and total variance of the target
-    global_mean <- mean(y, na.rm = TRUE)
-    var_y <- stats::var(y, na.rm = TRUE)
-    if (is.na(var_y)) var_y <- 0
-    
-    # Calculate category means, sums, within-category variances, and counts
-    dt <- data.table::data.table(x = x, y = y)
-    stats <- dt[, .(
-      mean = mean(y, na.rm = TRUE),
-      sum_y = sum(y, na.rm = TRUE),
-      var = stats::var(y, na.rm = TRUE),
-      n = sum(!is.na(y))
-    ), by = x]
-    
-    # Estimate pooled within-category variance (sigma^2)
-    df_sum <- sum(stats$n - 1, na.rm = TRUE)
-    var_within <- if (df_sum > 0) {
-      sum((stats$n - 1) * stats$var, na.rm = TRUE) / df_sum
-    } else {
-      mean_var <- mean(stats$var, na.rm = TRUE)
-      if (is.na(mean_var)) var_y else mean_var
+
+    y_fin <- y[has_y]
+    global_mean <- mean(y_fin)
+    if (!is.finite(global_mean)) global_mean <- 0.0
+    var_y <- if (length(y_fin) > 1L) stats::var(y_fin) else 0.0
+    if (is.na(var_y) || !is.finite(var_y)) var_y <- 0.0
+
+    enc <- .encode_cat_codes(data[[gene$input_cols[1]]])
+    G_tot <- length(enc$keys)
+    if (G_tot == 0L) {
+      return(list(mapping = NULL, global_mean = global_mean, valid = FALSE))
     }
-    if (is.na(var_within)) var_within <- var_y
-    
-    # Estimate bias-corrected between-group variance (unbalanced one-way ANOVA moments)
-    valid_st <- stats[n > 0L & is.finite(mean)]
-    G <- nrow(valid_st)
-    N_tot <- sum(valid_st$n)
-    if (G > 1L && N_tot > G) {
-      y_bar <- sum(valid_st$n * valid_st$mean) / N_tot
-      ssb <- sum(valid_st$n * (valid_st$mean - y_bar)^2)
-      msb <- ssb / (G - 1.0)
-      n0 <- (N_tot - sum(as.numeric(valid_st$n)^2) / N_tot) / (G - 1.0)
-      var_between <- if (is.finite(n0) && n0 > 0) max(0.0, (msb - var_within) / n0) else 0.0
+
+    # Single-pass category moments -> dynamic EB k -> single OOF pass
+    c_obs <- enc$codes[has_y]
+    yc_obs <- y_fin - global_mean
+    cat_n <- as.numeric(tabulate(c_obs, nbins = G_tot))
+    nz <- which(cat_n > 0.0)
+    cat_sum <- numeric(G_tot)
+    cat_s2 <- numeric(G_tot)
+    if (length(nz) > 0L) {
+      rs <- rowsum.default(cbind(y_fin, yc_obs * yc_obs), c_obs, reorder = TRUE)
+      cat_sum[nz] <- rs[, 1L]
+      cat_s2[nz] <- rs[, 2L]
+    }
+    cat_s1 <- cat_sum - cat_n * global_mean
+
+    cat_mean <- ifelse(cat_n > 0.0, cat_sum / cat_n, global_mean)
+    ge2 <- which(cat_n >= 2.0)
+    df_sum <- sum(pmax(0.0, cat_n - 1.0))
+    var_within <- if (df_sum > 0.0 && length(ge2) > 0L) {
+      ss_within <- sum(pmax(0.0, cat_s2[ge2] - (cat_s1[ge2] * cat_s1[ge2]) / cat_n[ge2]))
+      ss_within / df_sum
+    } else {
+      var_y
+    }
+    if (is.na(var_within) || !is.finite(var_within)) var_within <- var_y
+
+    # Bias-corrected between-group variance (unbalanced one-way ANOVA moments on categories with n > 0)
+    G_obs <- length(nz)
+    N_tot <- sum(cat_n[nz])
+    if (G_obs > 1L && N_tot > G_obs) {
+      n_pos <- cat_n[nz]
+      m_pos <- cat_mean[nz]
+      y_bar <- sum(n_pos * m_pos) / N_tot
+      ssb <- sum(n_pos * (m_pos - y_bar)^2)
+      msb <- ssb / (G_obs - 1.0)
+      n0 <- (N_tot - sum(n_pos * n_pos) / N_tot) / (G_obs - 1.0)
+      var_between <- if (is.finite(n0) && n0 > 0.0) max(0.0, (msb - var_within) / n0) else 0.0
     } else {
       var_between <- 0.0
     }
-    
-    # Compute dynamic smoothing factor k = var_within / var_between
-    k <- if (var_between > 0) var_within / var_between else Inf
-    
-    # Calculate Empirical Bayes smoothed target encoding
-    # weight: lambda = n / (n + k)
-    stats[, smoothed := if (is.infinite(k)) global_mean else (n * mean + k * global_mean) / (n + k)]
-    
-    mapping <- stats[, .(x, smoothed)]
+
+    k <- if (var_between > 0.0) var_within / var_between else Inf
+    smoothed_vals <- if (is.infinite(k)) {
+      rep.int(global_mean, G_tot)
+    } else {
+      denom <- cat_n + k
+      ifelse(cat_n > 0.0 & denom > 0.0, (cat_sum + k * global_mean) / denom, global_mean)
+    }
+    smoothed_vals[!is.finite(smoothed_vals)] <- global_mean
+
+    mapping <- data.table::data.table(x = enc$keys, smoothed = smoothed_vals)
     data.table::setkey(mapping, x)
 
-    loo_train <- if (is.finite(k)) {
-      folds <- .make_oof_folds(y, data = data)
-      .compute_oof_mean_from_dt(dt, stats, k, global_mean, folds)
-    } else {
-      NULL
-    }
-    
+    folds <- .make_oof_folds(y, data = data)
+    loo_train <- .fit_codes_oof_mean(enc$codes, G_tot, y, k, global_mean, folds)$loo_train
+
     list(mapping = mapping, global_mean = global_mean, loo_train = loo_train)
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
       return(rep(0, nrow(data)))
     }
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
-    
-    # Join with mapping
-    dt <- data.table::data.table(x = x)
-    mapping <- state$mapping
-    
-    # Map, filling missing categories with global mean
-    res <- tryCatch(mapping[dt, on = "x"]$smoothed, error = function(e) NULL)
-    if (is.null(res)) return(rep(state$global_mean, nrow(data)))
-    res[is.na(res)] <- state$global_mean
-    res
+    .apply_cat_mapping_lookup(data[[gene$input_cols[1]]], state$mapping, val_col = "smoothed", default_val = state$global_mean, key_col = "x")
   },
   name_generator = function(gene) .gene_col_name(gene, "pte")
 )
@@ -275,58 +596,99 @@ evo_transformers$target_encode_multiclass <- create_transformer(
   input_type = "categorical",
   output_type = "numeric",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
     y <- data[[target_col]]
-    
-    classes <- sort(unique(y))
-    mappings <- list()
-    global_means <- list()
-    loo_train_list <- list()
-    smoothing <- 10
+    classes <- if (is.factor(y)) levels(y) else sort(unique(y[!is.na(y)]))
+    if (length(classes) == 0L) {
+      return(list(mappings = list(), global_means = list(), classes = classes, loo_train_list = list()))
+    }
+
+    enc <- .encode_cat_codes(data[[gene$input_cols[1]]])
+    G <- length(enc$keys)
+    n_rows <- length(y)
+    has_y <- !is.na(y)
+    n_obs <- sum(has_y)
+    if (G == 0L || n_obs == 0L) {
+      return(list(mappings = list(), global_means = list(), classes = classes, loo_train_list = list()))
+    }
+
+    smoothing <- .resolve_te_smoothing(gene, 10.0)
     folds <- .make_oof_folds(y, data = data)
+    u_f <- sort(unique(folds))
+    K <- length(u_f)
+    f_dense <- if (identical(u_f, seq_len(K))) folds else match(folds, u_f)
+
+    # Precompute shared category and fold observation denominators once across all classes
+    cat_n <- if (all(has_y)) as.numeric(tabulate(enc$codes, nbins = G)) else as.numeric(tabulate(enc$codes[has_y], nbins = G))
+    fg_n <- if (all(has_y)) as.numeric(tabulate(f_dense, nbins = K)) else as.numeric(tabulate(f_dense[has_y], nbins = K))
+    tot_n <- sum(fg_n)
+
+    use_cell_mat <- (K >= 2L) && (as.double(G) * as.double(K) <= 1000000.0)
+    if (use_cell_mat) {
+      cell <- (f_dense - 1L) * G + enc$codes
+      cell_obs <- if (all(has_y)) cell else cell[has_y]
+      M_n <- matrix(as.numeric(tabulate(cell_obs, nbins = G * K)), nrow = G, ncol = K)
+      oof_n <- pmax(0.0, cat_n - M_n)
+    }
+
+    y_idx <- if (is.factor(y)) as.integer(y) else match(y, classes)
+
+    mappings <- vector("list", length(classes))
+    global_means <- vector("list", length(classes))
+    loo_train_list <- vector("list", length(classes))
 
     for (k in seq_along(classes)) {
-      y_bin <- as.numeric(y == classes[k])
-      global_mean <- mean(y_bin, na.rm = TRUE)
-      global_means[[k]] <- global_mean
+      is_cls <- which(!is.na(y_idx) & y_idx == k)
+      tot_cls <- as.numeric(length(is_cls))
+      g_mean <- tot_cls / n_obs
+      global_means[[k]] <- g_mean
 
-      dt <- data.table::data.table(x = x, y = y_bin)
-      stats <- dt[, .(mean = mean(y, na.rm = TRUE), sum_y = sum(y, na.rm = TRUE), n = sum(!is.na(y))), by = x]
-      stats[, smoothed := (n * mean + smoothing * global_mean) / (n + smoothing)]
-
-      mapping <- stats[, .(x, smoothed)]
+      cat_ev <- as.numeric(tabulate(enc$codes[is_cls], nbins = G))
+      smoothed_k <- ifelse(
+        cat_n > 0.0,
+        (cat_ev + smoothing * g_mean) / (cat_n + smoothing),
+        g_mean
+      )
+      mapping <- data.table::data.table(x = enc$keys, smoothed = smoothed_k)
       data.table::setkey(mapping, x)
       mappings[[k]] <- mapping
 
-      loo_train_list[[k]] <- .compute_oof_mean_from_dt(dt, stats, smoothing, global_mean, folds)
+      if (K < 2L) {
+        loo_train_list[[k]] <- rep.int(g_mean, n_rows)
+      } else if (use_cell_mat) {
+        fg_ev <- as.numeric(tabulate(f_dense[is_cls], nbins = K))
+        g_oof <- ifelse(tot_n - fg_n > 0.0, (tot_cls - fg_ev) / (tot_n - fg_n), g_mean)
+        g_oof[!is.finite(g_oof)] <- g_mean
+        M_ev <- matrix(as.numeric(tabulate(cell[is_cls], nbins = G * K)), nrow = G, ncol = K)
+        oof_ev <- pmax(0.0, cat_ev - M_ev)
+        g_mat <- matrix(rep(g_oof, each = G), nrow = G, ncol = K)
+        oof_mat <- ifelse(oof_n > 0.0, (oof_ev + smoothing * g_mat) / (oof_n + smoothing), g_mat)
+        oof_v <- oof_mat[cell]
+        oof_v[!is.finite(oof_v)] <- g_mean
+        loo_train_list[[k]] <- oof_v
+      } else {
+        y_bin <- ifelse(has_y, as.numeric(!is.na(y_idx) & y_idx == k), NA_real_)
+        loo_train_list[[k]] <- .fit_codes_oof_mean(enc$codes, G, y_bin, smoothing, g_mean, folds)$loo_train
+      }
     }
-    
+
     list(mappings = mappings, global_means = global_means, classes = classes, loo_train_list = loo_train_list)
   },
   apply_func = function(data, gene, state) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
-    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1
-    
+    n_rows <- nrow(data)
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
     if (is.null(state) || is.null(state$mappings) || comp_idx > length(state$mappings)) {
-      return(rep(0, length(x)))
+      return(rep(0, n_rows))
     }
-    
-    dt <- data.table::data.table(x = x)
-    mapping <- state$mappings[[comp_idx]]
-    global_mean <- state$global_means[[comp_idx]]
-    
-    res <- tryCatch(mapping[dt, on = "x"]$smoothed, error = function(e) NULL)
-    if (is.null(res)) return(rep(global_mean, length(x)))
-    res[is.na(res)] <- global_mean
-    res
+    .apply_cat_mapping_lookup(
+      data[[gene$input_cols[1]]],
+      state$mappings[[comp_idx]],
+      val_col = "smoothed",
+      default_val = state$global_means[[comp_idx]],
+      key_col = "x"
+    )
   },
   name_generator = function(gene) .gene_col_name(gene, "temc")
 )
-
 
 # Weight of Evidence Encoding (binary classification only)
 evo_transformers$woe_encode <- create_transformer(
@@ -334,78 +696,118 @@ evo_transformers$woe_encode <- create_transformer(
   type = "supervised_unary",
   input_type = "categorical",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
     y <- data[[target_col]]
-
-    # WOE is only defined for binary targets
     y_vals <- sort(unique(y[!is.na(y)]))
-    if (length(y_vals) != 2) {
+    if (length(y_vals) != 2L) {
       return(list(mapping = NULL, global_woe = 0))
     }
 
-    # Event = second (higher) level
-    y_bin <- as.numeric(y == y_vals[2])
-    total_events    <- sum(y_bin, na.rm = TRUE)
-    total_nonevents <- sum(1 - y_bin, na.rm = TRUE)
+    has_y <- !is.na(y)
+    is_ev <- has_y & (y == y_vals[2L])
+    is_nev <- has_y & !is_ev
+    total_events <- as.numeric(sum(is_ev))
+    total_nonevents <- as.numeric(sum(is_nev))
 
-    if (total_events == 0 || total_nonevents == 0) {
+    if (total_events == 0.0 || total_nonevents == 0.0) {
       return(list(mapping = NULL, global_woe = 0))
     }
 
-    dt    <- data.table::data.table(x = x, y = y_bin)
-    stats <- dt[, .(n_events = sum(y, na.rm = TRUE), n = .N), by = x]
-    stats[, n_nonevents := n - n_events]
+    enc <- .encode_cat_codes(data[[gene$input_cols[1]]])
+    G <- length(enc$keys)
+    if (G == 0L) {
+      return(list(mapping = NULL, global_woe = 0))
+    }
 
-    # Laplace smoothing to avoid log(0)
+    # Strictly count observed events and observed non-events (never miscount NA targets as non-events)
+    ev_idx <- which(is_ev)
+    nev_idx <- which(is_nev)
+    cat_ev <- as.numeric(tabulate(enc$codes[ev_idx], nbins = G))
+    cat_nev <- as.numeric(tabulate(enc$codes[nev_idx], nbins = G))
+
     eps <- 0.5
-    stats[, dist_events    := (n_events    + eps) / (total_events    + 2 * eps)]
-    stats[, dist_nonevents := (n_nonevents + eps) / (total_nonevents + 2 * eps)]
-    stats[, woe := log(dist_events / dist_nonevents)]
-    stats[!is.finite(woe), woe := 0]
+    dist_ev <- (cat_ev + eps) / (total_events + 2.0 * eps)
+    dist_nev <- (cat_nev + eps) / (total_nonevents + 2.0 * eps)
+    woe_vals <- log(dist_ev / dist_nev)
+    woe_vals[cat_ev == 0.0 & cat_nev == 0.0] <- 0.0
+    woe_vals[!is.finite(woe_vals)] <- 0.0
 
-    mapping <- stats[, .(x, woe)]
+    mapping <- data.table::data.table(x = enc$keys, woe = woe_vals)
     data.table::setkey(mapping, x)
 
+    y_bin <- rep(NA_real_, length(y))
+    y_bin[ev_idx] <- 1.0
+    y_bin[nev_idx] <- 0.0
     folds <- .make_oof_folds(y_bin, data = data)
-    has_y <- !is.na(y_bin)
-    dt_f <- data.table::data.table(
-      x = x,
-      f = folds,
-      ev = as.numeric(has_y & y_bin == 1),
-      nev = as.numeric(has_y & y_bin == 0)
-    )
-    f_tot <- dt_f[, .(f_tot_ev = sum(ev), f_tot_nev = sum(nev)), by = f]
-    f_stats <- dt_f[, .(f_ev = sum(ev), f_nev = sum(nev)), by = .(x, f)]
-    f_stats[stats, `:=`(
-      oof_ev = pmax(0, i.n_events - f_ev),
-      oof_nev = pmax(0, i.n_nonevents - f_nev)
-    ), on = "x"]
-    f_stats[f_tot, `:=`(
-      oof_tot_ev = pmax(1, total_events - i.f_tot_ev),
-      oof_tot_nev = pmax(1, total_nonevents - i.f_tot_nev)
-    ), on = "f"]
-    f_stats[, oof_woe := log(((oof_ev + eps) / (oof_tot_ev + 2 * eps)) / ((oof_nev + eps) / (oof_tot_nev + 2 * eps)))]
-    f_stats[!is.finite(oof_woe), oof_woe := 0]
-    loo_woe <- f_stats[dt_f[, .(x, f)], on = .(x, f)]$oof_woe
-    loo_woe[!is.finite(loo_woe)] <- 0
-    loo_train <- if (length(unique(loo_woe)) > 1L) loo_woe else NULL
+    u_f <- sort(unique(folds))
+    K <- length(u_f)
+    f_dense <- if (identical(u_f, seq_len(K))) folds else match(folds, u_f)
 
-    list(mapping = mapping, global_woe = 0, loo_train = loo_train)
+    if (K < 2L) {
+      loo_woe <- rep.int(0.0, length(y))
+    } else {
+      f_tot_ev <- as.numeric(tabulate(f_dense[ev_idx], nbins = K))
+      f_tot_nev <- as.numeric(tabulate(f_dense[nev_idx], nbins = K))
+      oof_tot_ev <- pmax(1.0, total_events - f_tot_ev)
+      oof_tot_nev <- pmax(1.0, total_nonevents - f_tot_nev)
+
+      tot_app <- tabulate(enc$codes, nbins = G)
+      rep_groups <- which(tot_app >= 2L)
+      # For singleton categories (oof_ev == 0, oof_nev == 0), Laplace-smoothed OOF WoE is exact log((eps/(oof_tot_ev+1)) / (eps/(oof_tot_nev+1)))
+      sing_woe_f <- log((eps / (oof_tot_ev + 2.0 * eps)) / (eps / (oof_tot_nev + 2.0 * eps)))
+      sing_woe_f[!is.finite(sing_woe_f)] <- 0.0
+      loo_woe <- sing_woe_f[f_dense]
+
+      if (length(rep_groups) > 0L) {
+        G_rep <- length(rep_groups)
+        rep_map <- integer(G)
+        rep_map[rep_groups] <- seq_len(G_rep)
+        rc_all <- rep_map[enc$codes]
+        in_rep <- which(rc_all > 0L)
+
+        if (as.double(G_rep) * as.double(K) <= 1000000.0) {
+          cell_all <- (f_dense - 1L) * G_rep + rc_all
+          ev_rep <- ev_idx[rc_all[ev_idx] > 0L]
+          nev_rep <- nev_idx[rc_all[nev_idx] > 0L]
+          M_ev <- matrix(as.numeric(tabulate(cell_all[ev_rep], nbins = G_rep * K)), nrow = G_rep, ncol = K)
+          M_nev <- matrix(as.numeric(tabulate(cell_all[nev_rep], nbins = G_rep * K)), nrow = G_rep, ncol = K)
+          oof_ev <- pmax(0.0, cat_ev[rep_groups] - M_ev)
+          oof_nev <- pmax(0.0, cat_nev[rep_groups] - M_nev)
+          denom_ev <- matrix(rep(oof_tot_ev + 2.0 * eps, each = G_rep), nrow = G_rep, ncol = K)
+          denom_nev <- matrix(rep(oof_tot_nev + 2.0 * eps, each = G_rep), nrow = G_rep, ncol = K)
+          woe_mat <- log(((oof_ev + eps) / denom_ev) / ((oof_nev + eps) / denom_nev))
+          woe_mat[!is.finite(woe_mat)] <- 0.0
+          loo_woe[in_rep] <- woe_mat[cell_all[in_rep]]
+        } else {
+          dt_f <- data.table::data.table(
+            g = rc_all[in_rep],
+            f = f_dense[in_rep],
+            ev = as.numeric(is_ev[in_rep]),
+            nev = as.numeric(is_nev[in_rep])
+          )
+          f_stats <- dt_f[, .(f_ev = sum(ev), f_nev = sum(nev)), by = .(g, f)]
+          rep_ev <- cat_ev[rep_groups]
+          rep_nev <- cat_nev[rep_groups]
+          f_stats[, `:=`(
+            oof_ev = pmax(0.0, rep_ev[g] - f_ev),
+            oof_nev = pmax(0.0, rep_nev[g] - f_nev),
+            ote = oof_tot_ev[f],
+            otn = oof_tot_nev[f]
+          )]
+          f_stats[, oof_woe := log(((oof_ev + eps) / (ote + 2.0 * eps)) / ((oof_nev + eps) / (otn + 2.0 * eps)))]
+          f_stats[!is.finite(oof_woe), oof_woe := 0.0]
+          loo_woe[in_rep] <- f_stats[dt_f[, .(g, f)], on = .(g, f)]$oof_woe
+        }
+      }
+      loo_woe[!is.finite(loo_woe)] <- 0.0
+    }
+
+    list(mapping = mapping, global_woe = 0, loo_train = loo_woe)
   },
   apply_func = function(data, gene, state) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
     if (is.null(state) || is.null(state$mapping)) {
-      return(rep(0, length(x)))
+      return(rep(0, nrow(data)))
     }
-    dt  <- data.table::data.table(x = x)
-    res <- tryCatch(state$mapping[dt, on = "x"]$woe, error = function(e) NULL)
-    if (is.null(res)) return(rep(state$global_woe, length(x)))
-    res[is.na(res)] <- state$global_woe
-    res
+    .apply_cat_mapping_lookup(data[[gene$input_cols[1]]], state$mapping, val_col = "woe", default_val = state$global_woe, key_col = "x")
   },
   name_generator = function(gene) .gene_col_name(gene, "woe")
 )
@@ -416,7 +818,7 @@ evo_transformers$woe_encode <- create_transformer(
   if (is.numeric(y)) return(y)
   y_clean <- y[!is.na(y)]
   u_vals <- sort(unique(y_clean))
-  
+
   if (length(u_vals) == 2) {
     return(as.numeric(y == u_vals[2]))
   } else if (length(u_vals) == 1) {
@@ -426,21 +828,58 @@ evo_transformers$woe_encode <- create_transformer(
   }
 }
 
-# Helper: discretize a target vector into group labels
+# Helper: discretize a target vector into group labels (preserving NA as NA_character_)
 .target_to_groups <- function(y) {
   if (is.numeric(y)) {
-    breaks <- stats::quantile(y, probs = c(0, 0.25, 0.5, 0.75, 1), na.rm = TRUE)
-    # Handle ties by making breaks unique
-    breaks <- unique(breaks)
-    if (length(breaks) < 2) return(rep("q1", length(y)))
-    grps <- as.character(cut(y, breaks = breaks, include.lowest = TRUE, labels = FALSE))
-    grps[is.na(grps)] <- "NA"
-    grps
+    fin <- !is.na(y) & is.finite(y)
+    if (!any(fin)) return(rep(NA_character_, length(y)))
+    breaks <- unique(stats::quantile(y[fin], probs = c(0, 0.25, 0.5, 0.75, 1), na.rm = TRUE, names = FALSE))
+    if (length(breaks) < 2L) {
+      out <- rep(NA_character_, length(y))
+      out[fin] <- "q1"
+      return(out)
+    }
+    out <- rep(NA_character_, length(y))
+    out[fin] <- as.character(findInterval(y[fin], breaks, all.inside = TRUE))
+    out
   } else {
-    grps <- as.character(y)
-    grps[is.na(grps)] <- "NA"
-    grps
+    as.character(y)
   }
+}
+
+# Exact Type-7 quantile (identical to stats::quantile(..., type = 7, names = FALSE)) on a pre-sorted numeric vector
+.type7_quantile_sorted <- function(ys, prob) {
+  m <- length(ys)
+  if (m == 0L) return(NA_real_)
+  if (m == 1L) return(ys[1L])
+  idx <- 1.0 + (m - 1.0) * prob
+  lo <- as.integer(floor(idx))
+  hi <- as.integer(ceiling(idx))
+  ql <- ys[lo]
+  qh <- ys[hi]
+  if (idx > lo && qh != ql) (1.0 - (idx - lo)) * ql + (idx - lo) * qh else ql
+}
+
+# Vectorized Type-7 group quantiles on observations pre-sorted by (group_code, y)
+.sorted_group_type7_quantiles <- function(c_sorted, y_sorted, G, prob) {
+  cnt <- tabulate(c_sorted, nbins = G)
+  out_q <- rep(NA_real_, G)
+  present <- which(cnt > 0L)
+  if (length(present) > 0L) {
+    m_vec <- cnt[present]
+    ends <- cumsum(m_vec)
+    starts <- ends - m_vec + 1L
+    idx_f <- 1.0 + (m_vec - 1.0) * prob
+    fl <- floor(idx_f)
+    cl <- ceiling(idx_f)
+    lo <- starts + as.integer(fl) - 1L
+    hi <- starts + as.integer(cl) - 1L
+    h <- idx_f - fl
+    ql <- y_sorted[lo]
+    qh <- y_sorted[hi]
+    out_q[present] <- ifelse(h > 0.0 & qh != ql, (1.0 - h) * ql + h * qh, ql)
+  }
+  list(q = out_q, n = as.numeric(cnt))
 }
 
 # Target Quantile Encoding
@@ -450,64 +889,76 @@ evo_transformers$target_quantile_encode <- create_transformer(
   input_type = "categorical",
   output_type = "numeric",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
     y <- .normalize_target_for_encoding(data[[target_col]])
-    if (is.null(y)) {
+    has_y <- if (!is.null(y)) (!is.na(y) & is.finite(y)) else logical(0)
+    if (is.null(y) || !any(has_y)) {
       return(list(mapping = NULL, global_q = 0, valid = FALSE))
     }
-    q <- if (!is.null(gene$params$q)) gene$params$q else 0.5
 
-    global_q <- as.numeric(stats::quantile(y, probs = q, na.rm = TRUE))
-
-    dt <- data.table::data.table(x = x, y = y)
-    stats_dt <- dt[, .(cat_q = as.numeric(stats::quantile(y, probs = q, na.rm = TRUE)), n = sum(!is.na(y))), by = x]
-
+    q <- if (!is.null(gene$params$q)) as.numeric(gene$params$q) else 0.5
     smoothing <- .resolve_te_smoothing(gene, 10.0)
-    stats_dt[, smoothed := (n * cat_q + smoothing * global_q) / (n + smoothing)]
 
-    mapping <- stats_dt[, .(x, smoothed)]
+    enc <- .encode_cat_codes(data[[gene$input_cols[1]]])
+    G <- length(enc$keys)
+    if (G == 0L) {
+      return(list(mapping = NULL, global_q = 0, valid = FALSE))
+    }
+
+    folds <- .make_oof_folds(y, data = data)
+    y_obs <- as.numeric(y[has_y])
+    c_obs <- enc$codes[has_y]
+    f_obs <- folds[has_y]
+
+    # Sort globally once and by (category, y) once — subsets stay sorted across all K OOF folds!
+    ord_y <- order(y_obs, method = "radix")
+    y_glob_s <- y_obs[ord_y]
+    f_glob_s <- f_obs[ord_y]
+    global_q <- .type7_quantile_sorted(y_glob_s, q)
+    if (!is.finite(global_q)) global_q <- 0.0
+
+    ord_cy <- order(c_obs, y_obs, method = "radix")
+    c_sorted <- c_obs[ord_cy]
+    y_sorted <- y_obs[ord_cy]
+    f_sorted <- f_obs[ord_cy]
+
+    full_st <- .sorted_group_type7_quantiles(c_sorted, y_sorted, G, q)
+    smoothed_vals <- ifelse(
+      full_st$n > 0.0 & is.finite(full_st$q),
+      (full_st$n * full_st$q + smoothing * global_q) / (full_st$n + smoothing),
+      global_q
+    )
+    smoothed_vals[!is.finite(smoothed_vals)] <- global_q
+
+    mapping <- data.table::data.table(x = enc$keys, smoothed = smoothed_vals)
     data.table::setkey(mapping, x)
 
-    # K-fold out-of-fold quantile target encoding
-    N_rows <- length(y)
-    folds <- .make_oof_folds(y, data = data)
-    loo_vals <- rep(global_q, N_rows)
-    dt_f <- data.table::data.table(x = x, y = y, f = folds)
-    for (fk in sort(unique(folds))) {
-      in_fk <- which(folds == fk)
-      g_q_oof <- suppressWarnings(as.numeric(stats::quantile(dt_f[f != fk]$y, probs = q, na.rm = TRUE)))
-      if (length(g_q_oof) != 1L || !is.finite(g_q_oof)) g_q_oof <- global_q
-      oof_stats <- dt_f[f != fk, .(
-        cat_q = as.numeric(stats::quantile(y, probs = q, na.rm = TRUE)),
-        n = sum(!is.na(y))
-      ), by = x]
-      oof_stats[n > 0, oof_val := (n * cat_q + smoothing * g_q_oof) / (n + smoothing)]
-      oof_stats[n == 0, oof_val := g_q_oof]
-      dt_q <- data.table::data.table(x = x[in_fk])
-      res_fk <- oof_stats[dt_q, on = "x"]$oof_val
-      res_fk[is.na(res_fk) | !is.finite(res_fk)] <- g_q_oof
-      loo_vals[in_fk] <- res_fk
+    u_f <- sort(unique(folds))
+    loo_vals <- rep.int(global_q, length(y))
+    if (length(u_f) >= 2L) {
+      for (fk in u_f) {
+        in_fk <- which(folds == fk)
+        g_q_oof <- .type7_quantile_sorted(y_glob_s[f_glob_s != fk], q)
+        if (length(g_q_oof) != 1L || !is.finite(g_q_oof)) g_q_oof <- global_q
+        keep_k <- (f_sorted != fk)
+        oof_st <- .sorted_group_type7_quantiles(c_sorted[keep_k], y_sorted[keep_k], G, q)
+        oof_cat <- ifelse(
+          oof_st$n > 0.0 & is.finite(oof_st$q),
+          (oof_st$n * oof_st$q + smoothing * g_q_oof) / (oof_st$n + smoothing),
+          g_q_oof
+        )
+        oof_cat[!is.finite(oof_cat)] <- g_q_oof
+        loo_vals[in_fk] <- oof_cat[enc$codes[in_fk]]
+      }
     }
     loo_vals[!is.finite(loo_vals)] <- global_q
-    loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
 
-    list(mapping = mapping, global_q = global_q, loo_train = loo_train)
+    list(mapping = mapping, global_q = global_q, loo_train = loo_vals)
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
       return(rep(0, nrow(data)))
     }
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
-    dt <- data.table::data.table(x = x)
-    mapping <- state$mapping
-
-    res <- mapping[dt, on = "x"]$smoothed
-    res[is.na(res)] <- state$global_q
-    res
+    .apply_cat_mapping_lookup(data[[gene$input_cols[1]]], state$mapping, val_col = "smoothed", default_val = state$global_q, key_col = "x")
   },
   name_generator = function(gene) .gene_col_name(gene, "tqe")
 )
@@ -519,25 +970,40 @@ evo_transformers$cat_interaction_target_encode <- create_transformer(
   input_type = "categorical",
   output_type = "numeric",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x1 <- as.character(data[[input_cols[1]]])
-    x2 <- as.character(data[[input_cols[2]]])
-    x1[is.na(x1)] <- ".__NA__"
-    x2[is.na(x2)] <- ".__NA__"
-    x_joint <- paste0(x1, "___", x2)
-    .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = .resolve_te_smoothing(gene, 10.0), key_col = "x_joint", data = data)
+    cols <- gene$input_cols
+    d1 <- .fit_col_discretizer(data[[cols[1L]]])
+    d2 <- .fit_col_discretizer(data[[cols[2L]]])
+    c1 <- .apply_col_code_discretizer(data[[cols[1L]]], d1)
+    c2 <- .apply_col_code_discretizer(data[[cols[2L]]], d2)
+    te_state <- .fit_joint_codes_mean_te(
+      c1, c2, d2$M, data[[target_col]],
+      smoothing = .resolve_te_smoothing(gene, 10.0),
+      data = data
+    )
+    list(
+      d1 = d1,
+      d2 = d2,
+      mapping = te_state$mapping,
+      m2 = te_state$m2,
+      global_mean = te_state$global_mean,
+      valid = te_state$valid,
+      loo_train = te_state$loo_train
+    )
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
       return(rep(0, nrow(data)))
     }
-    input_cols <- gene$input_cols
-    x1 <- as.character(data[[input_cols[1]]])
-    x2 <- as.character(data[[input_cols[2]]])
-    x1[is.na(x1)] <- ".__NA__"
-    x2[is.na(x2)] <- ".__NA__"
-    x_joint <- paste0(x1, "___", x2)
-    .apply_smoothed_mean_te(x_joint, state, key_col = "x_joint")
+    cols <- gene$input_cols
+    # Support both fast integer-code joint state and legacy character-keyed x_joint state
+    if (!is.null(state$d1) && !is.null(state$d2) && !is.null(state$m2)) {
+      c1 <- .apply_col_code_discretizer(data[[cols[1L]]], state$d1)
+      c2 <- .apply_col_code_discretizer(data[[cols[2L]]], state$d2)
+      return(.apply_joint_codes_mean_te(c1, c2, state))
+    }
+    x1 <- as.character(data[[cols[1L]]]); x1[is.na(x1)] <- ".__NA__"
+    x2 <- as.character(data[[cols[2L]]]); x2[is.na(x2)] <- ".__NA__"
+    .apply_smoothed_mean_te(paste0(x1, "___", x2), state, key_col = "x_joint")
   },
   name_generator = function(gene) .gene_col_name(gene, "cite")
 )
@@ -552,20 +1018,23 @@ evo_transformers$numeric_target_encode <- create_transformer(
     raw_x <- data[[gene$input_cols[1L]]]
     x <- if (is.numeric(raw_x)) as.numeric(raw_x) else suppressWarnings(as.numeric(as.character(raw_x)))
     y <- .normalize_target_for_encoding(data[[target_col]])
-    if (is.null(y) || sum(!is.na(y)) == 0L) {
+    has_y <- if (!is.null(y)) (!is.na(y) & is.finite(y)) else logical(0)
+    if (is.null(y) || !any(has_y)) {
       return(list(mapping = NULL, breaks = NULL, bin_smoothed = NULL, global_mean = 0, valid = FALSE, loo_train = NULL))
     }
 
-    global_mean <- mean(y, na.rm = TRUE)
+    global_mean <- mean(y[has_y])
+    if (!is.finite(global_mean)) global_mean <- 0.0
     smoothing <- .resolve_te_smoothing(gene, 10.0)
     fin_x <- is.finite(x)
     if (!any(fin_x)) {
       return(list(mapping = NULL, breaks = NULL, bin_smoothed = global_mean, global_mean = global_mean, valid = FALSE, loo_train = NULL))
     }
 
+    n_rows <- length(x)
     u_fin_x <- unique(x[fin_x])
     breaks <- NULL
-    b_idx <- integer(length(x))
+    b_idx <- integer(n_rows) # 0 for non-finite x, 1..B for finite x
     if (length(u_fin_x) >= 2L) {
       breaks <- unique(stats::quantile(x[fin_x], probs = seq(0, 1, length.out = 33L), na.rm = TRUE, names = FALSE))
       if (length(breaks) >= 2L) {
@@ -577,74 +1046,162 @@ evo_transformers$numeric_target_encode <- create_transformer(
       b_idx[fin_x] <- 1L
     }
 
-    has_y <- !is.na(y)
-    y_clean <- ifelse(has_y, y, 0.0)
-    y_obs <- as.integer(has_y)
+    y_clean <- as.numeric(y)
+    y_clean[!has_y] <- 0.0
 
-    max_b0 <- max(b_idx + 1L)
+    b_slot_all <- b_idx + 1L
+    max_b0 <- max(b_slot_all)
+    bin_n <- as.numeric(tabulate(b_slot_all[has_y], nbins = max_b0))
     bin_sum <- numeric(max_b0)
-    bin_n <- numeric(max_b0)
-    dt_bin <- data.table::data.table(b_idx = b_idx, y = y)
-    bin_stats <- dt_bin[, .(sum_y = sum(y, na.rm = TRUE), n = sum(!is.na(y))), by = b_idx]
-    b_slots <- bin_stats$b_idx + 1L
-    bin_sum[b_slots] <- bin_stats$sum_y
-    bin_n[b_slots] <- as.numeric(bin_stats$n)
+    nz_b <- which(bin_n > 0.0)
+    if (length(nz_b) > 0L) {
+      rs_b <- rowsum.default(y_clean[has_y], b_slot_all[has_y], reorder = TRUE)
+      bin_sum[nz_b] <- rs_b[, 1L]
+    }
 
     bin_smoothed <- ifelse(
-      bin_n > 0,
+      bin_n > 0.0,
       (bin_sum + smoothing * global_mean) / (bin_n + smoothing),
       global_mean
     )
 
-    x_key <- rep(".__NA__", length(x))
-    x_key[fin_x] <- as.character(signif(x[fin_x], 12))
+    # Numeric IEEE-754 exact keys (+ 0.0 normalizes -0.0): zero dtoa string conversions, immune to options(scipen)
+    xv_all <- rep(NA_real_, n_rows)
+    xv_all[fin_x] <- signif(x[fin_x], 12) + 0.0
+    u_xv <- unique(xv_all)
+    G_ex <- length(u_xv)
+    ex_codes <- match(xv_all, u_xv)
 
-    dt_ex <- data.table::data.table(x_key = x_key, y = y, b_idx = b_idx)
-    ex_stats <- dt_ex[, .(
-      sum_y = sum(y, na.rm = TRUE),
-      n = sum(!is.na(y)),
-      b_idx = b_idx[1L]
-    ), by = x_key]
-    ex_prior <- bin_smoothed[ex_stats$b_idx + 1L]
-    ex_stats[, smoothed := (sum_y + smoothing * ex_prior) / (n + smoothing)]
+    b_for_ex <- integer(G_ex)
+    b_for_ex[ex_codes] <- b_slot_all
 
-    ex_keep <- if (nrow(ex_stats) > 5000L) ex_stats[n >= 2L] else ex_stats
-    mapping <- ex_keep[, .(x_key, smoothed)]
-    data.table::setkey(mapping, x_key)
+    ex_n <- as.numeric(tabulate(ex_codes[has_y], nbins = G_ex))
+    ex_sum <- numeric(G_ex)
+    nz_ex <- which(ex_n > 0.0)
+    if (length(nz_ex) > 0L) {
+      rs_ex <- rowsum.default(y_clean[has_y], ex_codes[has_y], reorder = TRUE)
+      ex_sum[nz_ex] <- rs_ex[, 1L]
+    }
+    ex_prior <- bin_smoothed[b_for_ex]
+    ex_smoothed <- (ex_sum + smoothing * ex_prior) / (ex_n + smoothing)
 
+    na_code <- match(NA_real_, u_xv)
+    na_smoothed <- if (!is.na(na_code)) ex_smoothed[na_code] else bin_smoothed[1L]
+
+    fin_codes_mask <- !is.na(u_xv)
+    if (G_ex > 5000L) {
+      keep_mask <- fin_codes_mask & (ex_n >= 2.0)
+    } else {
+      keep_mask <- fin_codes_mask
+    }
+    mapping <- data.table::data.table(
+      x_num = u_xv[keep_mask],
+      smoothed = ex_smoothed[keep_mask]
+    )
+    data.table::setkey(mapping, x_num)
+
+    # Strict out-of-fold hierarchical exact -> bin -> fold-global target encoding
     folds <- .make_oof_folds(y, data = data)
-    dt_oof <- data.table::data.table(x_key = x_key, b_idx = b_idx, f = folds, y_clean = y_clean, y_obs = y_obs)
-    bf_stats <- dt_oof[, .(fb_sum = sum(y_clean), fb_n = sum(y_obs)), by = .(b_idx, f)]
-    bf_stats[, `:=`(
-      oof_b_sum = bin_sum[b_idx + 1L] - fb_sum,
-      oof_b_n   = pmax(0, bin_n[b_idx + 1L] - fb_n)
-    )]
-    bf_stats[, bin_oof := ifelse(
-      oof_b_n > 0,
-      (oof_b_sum + smoothing * global_mean) / (oof_b_n + smoothing),
-      global_mean
-    )]
+    u_f <- sort(unique(folds))
+    K <- length(u_f)
+    f_dense <- if (identical(u_f, seq_len(K))) folds else match(folds, u_f)
 
-    ef_stats <- dt_oof[, .(fe_sum = sum(y_clean), fe_n = sum(y_obs), b_idx = b_idx[1L]), by = .(x_key, f)]
-    ef_stats[ex_stats, `:=`(
-      oof_sum = i.sum_y - fe_sum,
-      oof_n   = pmax(0, i.n - fe_n)
-    ), on = "x_key"]
-    ef_stats[bf_stats, bin_oof := i.bin_oof, on = .(b_idx, f)]
-    ef_stats[!is.finite(bin_oof), bin_oof := global_mean]
-    ef_stats[, oof_val := (oof_sum + smoothing * bin_oof) / (oof_n + smoothing)]
+    if (K < 2L) {
+      loo_vals <- rep.int(global_mean, n_rows)
+    } else {
+      fg_n <- as.numeric(tabulate(f_dense[has_y], nbins = K))
+      fg_sum <- numeric(K)
+      nz_f <- which(fg_n > 0.0)
+      if (length(nz_f) > 0L) {
+        rs_f <- rowsum.default(y_clean[has_y], f_dense[has_y], reorder = TRUE)
+        fg_sum[nz_f] <- rs_f[, 1L]
+      }
+      tot_n <- sum(fg_n)
+      tot_sum <- sum(fg_sum)
+      g_oof <- ifelse(tot_n - fg_n > 0.0, (tot_sum - fg_sum) / (tot_n - fg_n), global_mean)
+      g_oof[!is.finite(g_oof)] <- global_mean
 
-    loo_vals <- ef_stats[dt_oof[, .(x_key, f)], on = .(x_key, f)]$oof_val
+      # Bin-level OOF matrix [max_b0 x K] (max_b0 <= 33)
+      b_cell <- (f_dense - 1L) * max_b0 + b_slot_all
+      b_cell_obs <- b_cell[has_y]
+      Mb_n <- matrix(as.numeric(tabulate(b_cell_obs, nbins = max_b0 * K)), nrow = max_b0, ncol = K)
+      Mb_sum <- matrix(0.0, nrow = max_b0, ncol = K)
+      nz_bc <- which(Mb_n > 0.0)
+      if (length(nz_bc) > 0L) {
+        rs_bc <- rowsum.default(y_clean[has_y], b_cell_obs, reorder = TRUE)
+        Mb_sum[nz_bc] <- rs_bc[, 1L]
+      }
+      oof_b_n <- pmax(0.0, bin_n - Mb_n)
+      oof_b_sum <- bin_sum - Mb_sum
+      gb_mat <- matrix(rep(g_oof, each = max_b0), nrow = max_b0, ncol = K)
+      bin_oof_mat <- ifelse(
+        oof_b_n > 0.0,
+        (oof_b_sum + smoothing * gb_mat) / (oof_b_n + smoothing),
+        gb_mat
+      )
+      bin_oof_mat[!is.finite(bin_oof_mat)] <- gb_mat[!is.finite(bin_oof_mat)]
+
+      # Singleton exact values (tot_app == 1) have exact oof_n == 0 -> oof_val == bin_oof!
+      row_bin_oof <- bin_oof_mat[b_cell]
+      loo_vals <- row_bin_oof
+
+      tot_app <- tabulate(ex_codes, nbins = G_ex)
+      rep_groups <- which(tot_app >= 2L)
+      if (length(rep_groups) > 0L) {
+        G_rep <- length(rep_groups)
+        rep_map <- integer(G_ex)
+        rep_map[rep_groups] <- seq_len(G_rep)
+        rc_all <- rep_map[ex_codes]
+        in_rep <- which(rc_all > 0L)
+        rc_sub <- rc_all[in_rep]
+        fd_sub <- f_dense[in_rep]
+        hy_sub <- has_y[in_rep]
+
+        if (as.double(G_rep) * as.double(K) <= 1000000.0) {
+          ecell <- (fd_sub - 1L) * G_rep + rc_sub
+          ecell_obs <- if (all(hy_sub)) ecell else ecell[hy_sub]
+          Me_n <- matrix(as.numeric(tabulate(ecell_obs, nbins = G_rep * K)), nrow = G_rep, ncol = K)
+          Me_sum <- matrix(0.0, nrow = G_rep, ncol = K)
+          nz_ec <- which(Me_n > 0.0)
+          if (length(nz_ec) > 0L) {
+            y_sub_obs <- if (all(hy_sub)) y_clean[in_rep] else y_clean[in_rep][hy_sub]
+            rs_ec <- rowsum.default(y_sub_obs, ecell_obs, reorder = TRUE)
+            Me_sum[nz_ec] <- rs_ec[, 1L]
+          }
+          oof_e_n <- pmax(0.0, ex_n[rep_groups] - Me_n)
+          oof_e_sum <- ex_sum[rep_groups] - Me_sum
+          row_oe_n <- oof_e_n[ecell]
+          row_oe_sum <- oof_e_sum[ecell]
+          loo_vals[in_rep] <- (row_oe_sum + smoothing * row_bin_oof[in_rep]) / (row_oe_n + smoothing)
+        } else {
+          dt_e <- data.table::data.table(
+            g = rc_sub,
+            f = fd_sub,
+            y_clean = y_clean[in_rep],
+            y_obs = as.integer(hy_sub)
+          )
+          ef_st <- dt_e[, .(fe_sum = sum(y_clean), fe_n = sum(y_obs)), by = .(g, f)]
+          rep_ex_n <- ex_n[rep_groups]
+          rep_ex_sum <- ex_sum[rep_groups]
+          ef_st[, `:=`(
+            oof_sum = rep_ex_sum[g] - fe_sum,
+            oof_n   = pmax(0.0, rep_ex_n[g] - fe_n)
+          )]
+          joined <- ef_st[dt_e[, .(g, f)], on = .(g, f)]
+          loo_vals[in_rep] <- (joined$oof_sum + smoothing * row_bin_oof[in_rep]) / (joined$oof_n + smoothing)
+        }
+      }
+    }
     loo_vals[!is.finite(loo_vals)] <- global_mean
-    loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
 
     list(
       mapping = mapping,
+      na_smoothed = na_smoothed,
       breaks = breaks,
       bin_smoothed = bin_smoothed,
       global_mean = global_mean,
       valid = TRUE,
-      loo_train = loo_train
+      loo_train = loo_vals
     )
   },
   apply_func = function(data, gene, state) {
@@ -668,22 +1225,45 @@ evo_transformers$numeric_target_encode <- create_transformer(
       }
     }
     slots <- pmin(pmax(b_idx + 1L, 1L), length(state$bin_smoothed))
-    fallback <- as.numeric(state$bin_smoothed[slots])
-    fallback[!is.finite(fallback)] <- g_mean
+    res <- as.numeric(state$bin_smoothed[slots])
+    if (!is.null(state$na_smoothed) && is.finite(state$na_smoothed) && !all(fin_x)) {
+      res[!fin_x] <- state$na_smoothed
+    }
+    res[!is.finite(res)] <- g_mean
 
-    if (is.null(state$mapping)) {
-      return(fallback)
+    if (is.null(state$mapping) || nrow(state$mapping) == 0L) {
+      return(res)
+    }
+
+    # Numeric-keyed lookup (with legacy character x_key fallback for old serialized states)
+    if ("x_num" %in% names(state$mapping)) {
+      if (any(fin_x)) {
+        xv_fin <- signif(x[fin_x], 12) + 0.0
+        idx <- match(xv_fin, state$mapping$x_num)
+        hit <- !is.na(idx)
+        if (any(hit)) {
+          mapped_v <- state$mapping$smoothed[idx[hit]]
+          ok_v <- is.finite(mapped_v)
+          if (any(ok_v)) {
+            fin_pos <- which(fin_x)
+            res[fin_pos[hit][ok_v]] <- mapped_v[ok_v]
+          }
+        }
+      }
+      return(as.numeric(res))
     }
 
     x_key <- rep(".__NA__", n_out)
     if (any(fin_x)) {
       x_key[fin_x] <- as.character(signif(x[fin_x], 12))
     }
-    dt_q <- data.table::data.table(x_key = x_key)
-    res <- tryCatch(state$mapping[dt_q, on = "x_key"]$smoothed, error = function(e) NULL)
-    if (is.null(res)) return(fallback)
-    miss <- is.na(res) | !is.finite(res)
-    if (any(miss)) res[miss] <- fallback[miss]
+    idx_leg <- match(x_key, state$mapping$x_key)
+    hit_leg <- !is.na(idx_leg)
+    if (any(hit_leg)) {
+      mv <- state$mapping$smoothed[idx_leg[hit_leg]]
+      ok_v <- is.finite(mv)
+      if (any(ok_v)) res[which(hit_leg)[ok_v]] <- mv[ok_v]
+    }
     as.numeric(res)
   },
   name_generator = function(gene) .gene_col_name(gene, "nte")
@@ -702,10 +1282,13 @@ evo_transformers$pair_target_encode <- create_transformer(
     }
     d1 <- .fit_col_discretizer(data[[cols[1L]]])
     d2 <- .fit_col_discretizer(data[[cols[2L]]])
-    k1 <- .apply_col_discretizer(data[[cols[1L]]], d1)
-    k2 <- .apply_col_discretizer(data[[cols[2L]]], d2)
-    x_joint <- paste0(k1, "___", k2)
-    te_state <- .fit_smoothed_mean_te(x_joint, data[[target_col]], smoothing = .resolve_te_smoothing(gene, 10.0), key_col = "x_joint", data = data)
+    c1 <- .apply_col_code_discretizer(data[[cols[1L]]], d1)
+    c2 <- .apply_col_code_discretizer(data[[cols[2L]]], d2)
+    te_state <- .fit_joint_codes_mean_te(
+      c1, c2, d2$M, data[[target_col]],
+      smoothing = .resolve_te_smoothing(gene, 10.0),
+      data = data
+    )
     loo_train <- te_state$loo_train
     te_state$loo_train <- NULL
     list(
@@ -725,110 +1308,184 @@ evo_transformers$pair_target_encode <- create_transformer(
       return(rep(g_mean, n_out))
     }
     cols <- gene$input_cols
+    if (!is.null(state$te$m2) && "j_id" %in% names(state$te$mapping)) {
+      c1 <- .apply_col_code_discretizer(data[[cols[1L]]], state$d1)
+      c2 <- .apply_col_code_discretizer(data[[cols[2L]]], state$d2)
+      return(.apply_joint_codes_mean_te(c1, c2, state$te))
+    }
     k1 <- .apply_col_discretizer(data[[cols[1L]]], state$d1)
     k2 <- .apply_col_discretizer(data[[cols[2L]]], state$d2)
-    x_joint <- paste0(k1, "___", k2)
-    .apply_smoothed_mean_te(x_joint, state$te, key_col = "x_joint")
+    .apply_smoothed_mean_te(paste0(k1, "___", k2), state$te, key_col = "x_joint")
   },
   name_generator = function(gene) .gene_col_name(gene, "pte2")
 )
 
-# Target Standard Deviation Encoding (with Leave-One-Out jackknife SD on training data)
+# Target Standard Deviation Encoding (with out-of-fold SD on training data)
 evo_transformers$target_sd_encode <- create_transformer(
   name = "target_sd_encode",
   type = "supervised_unary",
   input_type = "categorical",
   output_type = "numeric",
   fit_func = function(data, gene, target_col) {
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
     y <- .normalize_target_for_encoding(data[[target_col]])
-    if (is.null(y)) {
+    has_y <- if (!is.null(y)) (!is.na(y) & is.finite(y)) else logical(0)
+    if (is.null(y) || !any(has_y)) {
       return(list(mapping = NULL, global_sd = 0, valid = FALSE))
     }
 
-    global_mean <- mean(y, na.rm = TRUE)
-    if (is.na(global_mean)) global_mean <- 0
-    global_sd <- .safe_sd(y)
-    y_c <- y - global_mean
+    y_fin <- y[has_y]
+    global_mean <- mean(y_fin)
+    if (!is.finite(global_mean)) global_mean <- 0.0
+    global_sd <- .safe_sd(y_fin)
 
-    dt <- data.table::data.table(x = x, yc = y_c)
-    stats_dt <- dt[, .(
-      sum_yc = sum(yc, na.rm = TRUE),
-      sum_yc2 = sum(yc * yc, na.rm = TRUE),
-      n = sum(!is.na(yc))
-    ), by = x]
+    enc <- .encode_cat_codes(data[[gene$input_cols[1]]])
+    G <- length(enc$keys)
+    if (G == 0L) {
+      return(list(mapping = NULL, global_sd = global_sd, valid = FALSE))
+    }
 
-    stats_dt[, raw_sd := ifelse(
-      n >= 2L,
-      sqrt(pmax(0.0, (sum_yc2 - (sum_yc * sum_yc) / n) / (n - 1.0))),
+    smoothing <- .resolve_te_smoothing(gene, 10.0)
+    y_c <- as.numeric(y) - global_mean
+    y_c[!has_y] <- 0.0
+    y_c2 <- y_c * y_c
+
+    c_obs <- enc$codes[has_y]
+    cat_n <- as.numeric(tabulate(c_obs, nbins = G))
+    cat_s1 <- numeric(G)
+    cat_s2 <- numeric(G)
+    nz <- which(cat_n > 0.0)
+    if (length(nz) > 0L) {
+      rs <- rowsum.default(cbind(y_c[has_y], y_c2[has_y]), c_obs, reorder = TRUE)
+      cat_s1[nz] <- rs[, 1L]
+      cat_s2[nz] <- rs[, 2L]
+    }
+
+    raw_sd <- ifelse(
+      cat_n >= 2.0,
+      sqrt(pmax(0.0, (cat_s2 - (cat_s1 * cat_s1) / pmax(1.0, cat_n)) / pmax(1.0, cat_n - 1.0))),
       global_sd
-    )]
-    smoothing <- 10
-    stats_dt[, smoothed := (n * raw_sd + smoothing * global_sd) / (n + smoothing)]
+    )
+    smoothed_vals <- (cat_n * raw_sd + smoothing * global_sd) / (cat_n + smoothing)
+    smoothed_vals[!is.finite(smoothed_vals)] <- global_sd
 
-    mapping <- stats_dt[, .(x, smoothed)]
+    mapping <- data.table::data.table(x = enc$keys, smoothed = smoothed_vals)
     data.table::setkey(mapping, x)
 
     folds <- .make_oof_folds(y, data = data)
-    has_y <- !is.na(y_c)
-    dt_f <- data.table::data.table(
-      x = x,
-      f = folds,
-      yc_clean = ifelse(has_y, y_c, 0.0),
-      y_obs = as.integer(has_y)
-    )
-    f_stats <- dt_f[, .(
-      f_s1 = sum(yc_clean),
-      f_s2 = sum(yc_clean * yc_clean),
-      f_n  = sum(y_obs)
-    ), by = .(x, f)]
-    f_stats[stats_dt, `:=`(
-      oof_n  = pmax(0L, i.n - f_n),
-      oof_s1 = i.sum_yc - f_s1,
-      oof_s2 = i.sum_yc2 - f_s2
-    ), on = "x"]
-    u_folds <- sort(unique(folds))
-    fg_dt <- data.table::data.table(
-      f = u_folds,
-      g_sd_oof = vapply(u_folds, function(fk) {
-        val <- .safe_sd(y[folds != fk])
-        if (is.finite(val)) val else global_sd
-      }, numeric(1L))
-    )
-    f_stats[fg_dt, g_sd_oof := i.g_sd_oof, on = "f"]
-    f_stats[is.na(g_sd_oof) | !is.finite(g_sd_oof), g_sd_oof := global_sd]
-    f_stats[, sd_oof := ifelse(
-      oof_n >= 2L,
-      sqrt(pmax(0.0, (oof_s2 - (oof_s1 * oof_s1) / pmax(1L, oof_n)) / pmax(1.0, oof_n - 1.0))),
-      g_sd_oof
-    )]
-    f_stats[, oof_val := (oof_n * sd_oof + smoothing * g_sd_oof) / (oof_n + smoothing)]
-    loo_vals <- f_stats[dt_f[, .(x, f)], on = .(x, f)]$oof_val
-    loo_vals[!is.finite(loo_vals)] <- global_sd
-    loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
+    u_f <- sort(unique(folds))
+    K <- length(u_f)
+    f_dense <- if (identical(u_f, seq_len(K))) folds else match(folds, u_f)
 
-    list(mapping = mapping, global_sd = global_sd, loo_train = loo_train)
+    if (K < 2L) {
+      loo_vals <- rep.int(global_sd, length(y))
+    } else {
+      # O(K) exact out-of-fold global SD from shifted moments (zero N-length fold vector copies)
+      fg_n <- as.numeric(tabulate(f_dense[has_y], nbins = K))
+      fg_s1 <- numeric(K)
+      fg_s2 <- numeric(K)
+      nz_f <- which(fg_n > 0.0)
+      if (length(nz_f) > 0L) {
+        rs_f <- rowsum.default(cbind(y_c[has_y], y_c2[has_y]), f_dense[has_y], reorder = TRUE)
+        fg_s1[nz_f] <- rs_f[, 1L]
+        fg_s2[nz_f] <- rs_f[, 2L]
+      }
+      tot_n <- sum(fg_n)
+      tot_s1 <- sum(fg_s1)
+      tot_s2 <- sum(fg_s2)
+      gn_oof <- tot_n - fg_n
+      gs1_oof <- tot_s1 - fg_s1
+      gs2_oof <- tot_s2 - fg_s2
+      g_sd_oof <- ifelse(
+        gn_oof >= 2.0,
+        sqrt(pmax(0.0, (gs2_oof - (gs1_oof * gs1_oof) / pmax(1.0, gn_oof)) / pmax(1.0, gn_oof - 1.0))),
+        global_sd
+      )
+      g_sd_oof[!is.finite(g_sd_oof)] <- global_sd
+
+      tot_app <- tabulate(enc$codes, nbins = G)
+      rep_groups <- which(tot_app >= 2L)
+      loo_vals <- g_sd_oof[f_dense]
+
+      if (length(rep_groups) > 0L) {
+        G_rep <- length(rep_groups)
+        rep_map <- integer(G)
+        rep_map[rep_groups] <- seq_len(G_rep)
+        rc_all <- rep_map[enc$codes]
+        in_rep <- which(rc_all > 0L)
+        rc_sub <- rc_all[in_rep]
+        fd_sub <- f_dense[in_rep]
+        hy_sub <- has_y[in_rep]
+
+        if (as.double(G_rep) * as.double(K) <= 1000000.0) {
+          cell <- (fd_sub - 1L) * G_rep + rc_sub
+          cell_obs <- if (all(hy_sub)) cell else cell[hy_sub]
+          M_n <- matrix(as.numeric(tabulate(cell_obs, nbins = G_rep * K)), nrow = G_rep, ncol = K)
+          M_s1 <- matrix(0.0, nrow = G_rep, ncol = K)
+          M_s2 <- matrix(0.0, nrow = G_rep, ncol = K)
+          nz_c <- which(M_n > 0.0)
+          if (length(nz_c) > 0L) {
+            yc_sub <- if (all(hy_sub)) y_c[in_rep] else y_c[in_rep][hy_sub]
+            yc2_sub <- if (all(hy_sub)) y_c2[in_rep] else y_c2[in_rep][hy_sub]
+            rs_c <- rowsum.default(cbind(yc_sub, yc2_sub), cell_obs, reorder = TRUE)
+            M_s1[nz_c] <- rs_c[, 1L]
+            M_s2[nz_c] <- rs_c[, 2L]
+          }
+          oof_n <- pmax(0.0, cat_n[rep_groups] - M_n)
+          oof_s1 <- cat_s1[rep_groups] - M_s1
+          oof_s2 <- cat_s2[rep_groups] - M_s2
+          g_mat <- matrix(rep(g_sd_oof, each = G_rep), nrow = G_rep, ncol = K)
+          sd_oof <- ifelse(
+            oof_n >= 2.0,
+            sqrt(pmax(0.0, (oof_s2 - (oof_s1 * oof_s1) / pmax(1.0, oof_n)) / pmax(1.0, oof_n - 1.0))),
+            g_mat
+          )
+          oof_mat <- (oof_n * sd_oof + smoothing * g_mat) / (oof_n + smoothing)
+          loo_vals[in_rep] <- oof_mat[cell]
+        } else {
+          dt_f <- data.table::data.table(
+            g = rc_sub,
+            f = fd_sub,
+            yc_clean = y_c[in_rep],
+            y_obs = as.integer(hy_sub)
+          )
+          f_stats <- dt_f[, .(
+            f_s1 = sum(yc_clean),
+            f_s2 = sum(yc_clean * yc_clean),
+            f_n  = sum(y_obs)
+          ), by = .(g, f)]
+          rep_n <- cat_n[rep_groups]
+          rep_s1 <- cat_s1[rep_groups]
+          rep_s2 <- cat_s2[rep_groups]
+          f_stats[, `:=`(
+            oof_n    = pmax(0.0, rep_n[g] - f_n),
+            oof_s1   = rep_s1[g] - f_s1,
+            oof_s2   = rep_s2[g] - f_s2,
+            g_sd_oof = g_sd_oof[f]
+          )]
+          f_stats[, sd_oof := ifelse(
+            oof_n >= 2.0,
+            sqrt(pmax(0.0, (oof_s2 - (oof_s1 * oof_s1) / pmax(1.0, oof_n)) / pmax(1.0, oof_n - 1.0))),
+            g_sd_oof
+          )]
+          f_stats[, oof_val := (oof_n * sd_oof + smoothing * g_sd_oof) / (oof_n + smoothing)]
+          loo_vals[in_rep] <- f_stats[dt_f[, .(g, f)], on = .(g, f)]$oof_val
+        }
+      }
+      loo_vals[!is.finite(loo_vals)] <- global_sd
+    }
+
+    list(mapping = mapping, global_sd = global_sd, loo_train = loo_vals)
   },
   apply_func = function(data, gene, state) {
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$mapping)) {
       return(rep(0, nrow(data)))
     }
-    input_cols <- gene$input_cols
-    x <- as.character(data[[input_cols[1]]])
-    x[is.na(x)] <- ".__NA__"
-    dt <- data.table::data.table(x = x)
-    res <- tryCatch(state$mapping[dt, on = "x"]$smoothed, error = function(e) NULL)
-    if (is.null(res)) return(rep(state$global_sd, nrow(data)))
-    res[is.na(res)] <- state$global_sd
-    res
+    .apply_cat_mapping_lookup(data[[gene$input_cols[1]]], state$mapping, val_col = "smoothed", default_val = state$global_sd, key_col = "x")
   },
   name_generator = function(gene) .gene_col_name(gene, "tsd")
 )
 
 .knn_dedup_coords <- function(X_query, y_clean, max_ref) {
-  n_rows <- nrow(X_query)
   coord_cols <- paste0(".__c", seq_len(ncol(X_query)))
   dt_u <- data.table::as.data.table(X_query)
   data.table::setnames(dt_u, coord_cols)
@@ -892,15 +1549,18 @@ evo_transformers$knn_target_encode <- create_transformer(
   fit_func = function(data, gene, target_col) {
     input_cols <- gene$input_cols
     y <- .normalize_target_for_encoding(data[[target_col]])
-    if (is.null(y)) {
+    valid_y <- if (!is.null(y)) (!is.na(y) & is.finite(y)) else logical(0)
+    n_valid_y <- sum(valid_y)
+    if (is.null(y) || n_valid_y < 2L) {
       return(list(valid = FALSE, global_mean = 0.0, loo_train = NULL))
     }
-    global_mean <- mean(y, na.rm = TRUE)
+    global_mean <- mean(y[valid_y])
     if (!is.finite(global_mean)) global_mean <- 0.0
 
     X <- .extract_numeric_matrix(data, input_cols)
-    mu <- colMeans(X, na.rm = TRUE)
-    sigma <- apply(X, 2, stats::sd, na.rm = TRUE)
+    mu <- colMeans(X[valid_y, , drop = FALSE], na.rm = TRUE)
+    sigma <- vapply(seq_len(ncol(X)), function(j) .safe_sd(X[valid_y, j]), numeric(1L))
+    names(sigma) <- input_cols
     valid_cols <- !is.na(sigma) & is.finite(sigma) & sigma >= 1e-8
     if (!any(valid_cols)) {
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
@@ -908,12 +1568,7 @@ evo_transformers$knn_target_encode <- create_transformer(
     sigma[!valid_cols] <- 1.0
     mu[is.na(mu) | !is.finite(mu)] <- 0.0
 
-    for (j in seq_len(ncol(X))) {
-      nas <- is.na(X[, j]) | !is.finite(X[, j])
-      if (any(nas)) X[nas, j] <- mu[j]
-    }
-
-    X_scaled <- sweep(sweep(X, 2, mu, "-"), 2, sigma, "/")
+    X_scaled <- .fast_extract_and_scale(data, input_cols, stats = list(mu = mu, sigma = sigma))$X
     X_query <- if (ncol(X_scaled) == 1L) cbind(X_scaled, 0.0) else X_scaled
 
     N <- nrow(X_query)
@@ -921,30 +1576,29 @@ evo_transformers$knn_target_encode <- create_transformer(
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
     }
 
-    y_clean <- y
-    y_clean[is.na(y_clean) | !is.finite(y_clean)] <- global_mean
-
+    # Build reference neighbors strictly from rows with observed finite target y
     max_ref <- max(2L, as.integer(getOption("evoFE.max_clustering_size", 20000L)))
-    full_ref <- .knn_dedup_coords(X_query, y_clean, max_ref = max_ref)
+    full_ref <- .knn_dedup_coords(X_query[valid_y, , drop = FALSE], as.numeric(y[valid_y]), max_ref = max_ref)
     if (full_ref$M < 2L) {
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
     }
 
     k_req <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
-    k_eff <- max(1L, min(k_req, N - 1L))
+    k_eff <- max(1L, min(k_req, n_valid_y - 1L))
 
     # Strict out-of-fold KNN reference construction per fold prevents same-fold / same-group / same-block leakage
-    folds <- .make_oof_folds(y_clean, data = data)
+    folds <- .make_oof_folds(y, data = data)
     u_f <- sort(unique(folds))
     loo_vals <- rep(global_mean, N)
     if (length(u_f) >= 2L) {
       for (fk in u_f) {
         in_k <- which(folds == fk)
-        tr_k <- which(folds != fk)
+        tr_k <- which(folds != fk & valid_y)
         if (length(tr_k) == 0L) next
-        g_oof_k <- mean(y_clean[tr_k])
+        y_tr_k <- as.numeric(y[tr_k])
+        g_oof_k <- mean(y_tr_k)
         if (!is.finite(g_oof_k)) g_oof_k <- global_mean
-        ref_k <- .knn_dedup_coords(X_query[tr_k, , drop = FALSE], y_clean[tr_k], max_ref = max_ref)
+        ref_k <- .knn_dedup_coords(X_query[tr_k, , drop = FALSE], y_tr_k, max_ref = max_ref)
         k_fk <- max(1L, min(k_eff, length(tr_k)))
         loo_vals[in_k] <- .knn_query_weighted_mean(
           ref_k$u_ref, ref_k$ref_cnt, ref_k$ref_mean,
@@ -953,7 +1607,6 @@ evo_transformers$knn_target_encode <- create_transformer(
       }
     }
     loo_vals[!is.finite(loo_vals)] <- global_mean
-    loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
 
     list(
       valid = TRUE,
@@ -964,7 +1617,7 @@ evo_transformers$knn_target_encode <- create_transformer(
       sigma = sigma,
       k = k_eff,
       global_mean = global_mean,
-      loo_train = loo_train
+      loo_train = loo_vals
     )
   },
   apply_func = function(data, gene, state) {
@@ -974,15 +1627,7 @@ evo_transformers$knn_target_encode <- create_transformer(
     if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$u_ref)) {
       return(rep(g_mean, n_out))
     }
-    input_cols <- gene$input_cols
-    X <- .extract_numeric_matrix(data, input_cols)
-
-    for (j in seq_len(ncol(X))) {
-      nas <- is.na(X[, j]) | !is.finite(X[, j])
-      if (any(nas)) X[nas, j] <- state$mu[j]
-    }
-
-    X_scaled <- sweep(sweep(X, 2, state$mu, "-"), 2, state$sigma, "/")
+    X_scaled <- .fast_extract_and_scale(data, gene$input_cols, stats = state)$X
     X_query <- if (ncol(X_scaled) == 1L) cbind(X_scaled, 0.0) else X_scaled
 
     .knn_query_weighted_mean(state$u_ref, state$ref_cnt, state$ref_mean, X_query, state$k, g_mean)
@@ -1013,7 +1658,7 @@ evo_transformers$ridge_oof_encode <- create_transformer(
     if (is.null(y)) {
       return(list(valid = FALSE, global_mean = 0.0, loo_train = NULL))
     }
-    valid_y <- is.finite(y)
+    valid_y <- !is.na(y) & is.finite(y)
     if (sum(valid_y) < 4L) {
       return(list(valid = FALSE, global_mean = 0.0, loo_train = NULL))
     }
@@ -1027,7 +1672,7 @@ evo_transformers$ridge_oof_encode <- create_transformer(
     X <- .extract_numeric_matrix(data, input_cols)
     X_fit <- X[valid_y, , drop = FALSE]
     mu <- colMeans(X_fit, na.rm = TRUE)
-    sigma <- apply(X_fit, 2L, stats::sd, na.rm = TRUE)
+    sigma <- vapply(seq_len(ncol(X_fit)), function(j) .safe_sd(X_fit[, j]), numeric(1L))
     keep_cols <- which(!is.na(sigma) & is.finite(sigma) & sigma >= 1e-8)
     if (length(keep_cols) == 0L) {
       return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
@@ -1066,29 +1711,30 @@ evo_transformers$ridge_oof_encode <- create_transformer(
 
     # K-fold OOF predictions (follows existing CV/MetaCV folds when attached)
     all_folds <- .make_oof_folds(y, data = data)
-    folds_fit <- all_folds[valid_y]
-    u_f <- sort(unique(folds_fit))
-    loo_vals <- intercept + as.numeric(Phi_all %*% beta)
+    u_f <- sort(unique(all_folds[valid_y]))
+    loo_vals <- rep.int(global_mean, nrow(X))
     if (length(u_f) >= 2L) {
-      valid_idx <- which(valid_y)
+      Phi_all_aug <- cbind(1.0, Phi_all)
+      folds_fit <- all_folds[valid_y]
       n_fit <- length(y_fit)
       for (fk in u_f) {
-        in_k <- which(folds_fit == fk)
-        n_oof <- n_fit - length(in_k)
+        in_fit_k <- which(folds_fit == fk)
+        in_all_k <- which(all_folds == fk)
+        n_oof <- n_fit - length(in_fit_k)
         if (n_oof < 1L) next
-        Phi_k <- Phi_aug[in_k, , drop = FALSE]
+        Phi_k <- Phi_aug[in_fit_k, , drop = FALSE]
         A_k <- (XtX_fit - crossprod(Phi_k)) + P_diag
-        Xty_k <- Xty_fit - crossprod(Phi_k, y_fit[in_k])
+        Xty_k <- Xty_fit - crossprod(Phi_k, y_fit[in_fit_k])
         theta_k <- tryCatch({
           Rk <- chol(A_k)
           as.numeric(chol2inv(Rk) %*% Xty_k)
         }, error = function(e) {
-          Phi_oof <- Phi_aug[-in_k, , drop = FALSE]
+          Phi_oof <- Phi_aug[-in_fit_k, , drop = FALSE]
           Ak2 <- crossprod(Phi_oof) + P_diag
           Rk2 <- tryCatch(chol(Ak2), error = function(e2) NULL)
-          if (is.null(Rk2)) theta else as.numeric(chol2inv(Rk2) %*% crossprod(Phi_oof, y_fit[-in_k]))
+          if (is.null(Rk2)) theta else as.numeric(chol2inv(Rk2) %*% crossprod(Phi_oof, y_fit[-in_fit_k]))
         })
-        loo_vals[valid_idx[in_k]] <- as.numeric(Phi_k %*% theta_k)
+        loo_vals[in_all_k] <- as.numeric(Phi_all_aug[in_all_k, , drop = FALSE] %*% theta_k)
       }
     }
 
@@ -1101,7 +1747,6 @@ evo_transformers$ridge_oof_encode <- create_transformer(
     }
     loo_vals <- pmin(pmax(loo_vals, clip_bounds[1L]), clip_bounds[2L])
     loo_vals[!is.finite(loo_vals)] <- global_mean
-    loo_train <- if (length(unique(loo_vals)) > 1L) loo_vals else NULL
 
     list(
       valid = TRUE,
@@ -1115,7 +1760,7 @@ evo_transformers$ridge_oof_encode <- create_transformer(
       beta = beta,
       clip_bounds = clip_bounds,
       global_mean = global_mean,
-      loo_train = loo_train
+      loo_train = loo_vals
     )
   },
   apply_func = function(data, gene, state) {
@@ -1126,8 +1771,8 @@ evo_transformers$ridge_oof_encode <- create_transformer(
       return(rep(g_mean, n_out))
     }
     input_cols <- gene$input_cols
-    X <- .extract_numeric_matrix(data, input_cols)
-    B_new <- .build_ridge_basis(X[, state$keep_cols, drop = FALSE], state$mu, state$sigma, state$degree)
+    X <- .extract_numeric_matrix(data, input_cols[state$keep_cols])
+    B_new <- .build_ridge_basis(X, state$mu, state$sigma, state$degree)
     Phi_new <- sweep(B_new, 2L, state$phi_mean, "-")
     intercept_val <- if (!is.null(state$intercept) && is.finite(state$intercept)) state$intercept else g_mean
     preds <- intercept_val + as.numeric(Phi_new %*% state$beta)

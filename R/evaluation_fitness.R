@@ -75,18 +75,28 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 
   extra_args <- list(...)
   use_tt <- identical(task, "regression") && !is.null(target_transform) && !identical(target_transform, "none")
+  tt_cache_tag <- if (use_tt) target_transform else "none"
   use_smear <- metric_uses_smearing(metric, task)
 
   num_class <- NULL
   classes <- NULL
   if (task == "multiclass") {
-    target_factor <- as.factor(data[[target_col]])
-    classes <- levels(target_factor)
+    cached_cls <- if (!is.null(shared_full)) attr(shared_full, ".target_classes", exact = TRUE) else NULL
+    if (!is.null(cached_cls)) {
+      classes <- cached_cls
+    } else {
+      y_src <- if (!is.null(data)) data[[target_col]] else if (!is.null(shared_full)) shared_full[[target_col]] else shared_splits$train[[target_col]]
+      classes <- if (is.factor(y_src)) levels(y_src) else levels(as.factor(y_src))
+      if (!is.null(shared_full) && data.table::is.data.table(shared_full)) {
+        data.table::setattr(shared_full, ".target_classes", classes)
+      }
+    }
     num_class <- length(classes)
   }
 
   if (evaluation_strategy %in% c("split", "metacv", "meta_cv")) {
-    # Train / Validation split strategy
+    # Train / Validation split strategy (strictly excluding holdout rows from global unsupervised fits)
+    has_split_ho <- !is.null(split_ids) && ("holdout" %in% split_ids)
     if (!is.null(shared_splits)) {
       train_fold <- shared_splits$train
       val_fold <- shared_splits$val
@@ -95,14 +105,30 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       va_idx <- which(split_ids == "val")
       train_fold <- data.table::as.data.table(data[tr_idx, ])
       val_fold <- data.table::as.data.table(data[va_idx, ])
-      data.table::setattr(train_fold, ".row_id", tr_idx)
-      data.table::setattr(val_fold, ".row_id", va_idx)
+      if (has_split_ho && is.null(shared_full)) {
+        non_ho_idx <- which(split_ids != "holdout")
+        data.table::setattr(train_fold, ".row_id", match(tr_idx, non_ho_idx))
+        data.table::setattr(train_fold, ".orig_row_id", tr_idx)
+        data.table::setattr(val_fold, ".row_id", match(va_idx, non_ho_idx))
+        data.table::setattr(val_fold, ".orig_row_id", va_idx)
+      } else {
+        data.table::setattr(train_fold, ".row_id", tr_idx)
+        data.table::setattr(val_fold, ".row_id", va_idx)
+      }
     }
 
-    # Shallow-copy train/val folds so appending gene columns via := never mutates shared splits
+    # Shallow-copy train/val/full splits so appending gene columns via := never mutates caller tables
     train_fold <- shallow_copy_dt(train_fold)
     val_fold <- shallow_copy_dt(val_fold)
-    full_split_data <- if (!is.null(shared_full)) shared_full else data
+    full_split_data <- if (!is.null(shared_full)) {
+      shared_full
+    } else if (has_split_ho) {
+      shallow_copy_dt(data.table::as.data.table(data[which(split_ids != "holdout"), ]))
+    } else if (!is.null(data)) {
+      shallow_copy_dt(data.table::as.data.table(data))
+    } else {
+      NULL
+    }
 
     # Apply genes
     res <- tryCatch(
@@ -118,6 +144,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 
     if (is.null(res)) {
       # Lethal mutation: invalid gene dependency graph
+      ind <- .clear_eval_artifacts(ind)
       ind$raw_fitness <- -Inf
       ind$penalty <- 0.0
       ind$fitness <- -Inf
@@ -125,9 +152,11 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       return(ind)
     }
 
-    if (!is.null(fitness_cache) && length(res$ind$genes) < length(ind$genes)) {
-      post_key <- individual_to_cache_key(res$ind)
-      post_cache_key <- digest::digest(paste0(evaluator, "::", post_key), algo = "md5", serialize = FALSE)
+    if (!is.null(fitness_cache) && is.environment(fitness_cache) &&
+        length(res$ind$genes) < length(ind$genes)) {
+      post_cache_key <- .make_fitness_cache_key(
+        res$ind, evaluator = evaluator, metric = metric, target_transform = tt_cache_tag
+      )
       if (exists(post_cache_key, envir = fitness_cache, inherits = FALSE)) {
         cached_ind <- get(post_cache_key, envir = fitness_cache)
         attr(cached_ind, "collapsed_to_cached") <- TRUE
@@ -163,11 +192,21 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       tt_state_split <- tt_fit$state
     }
 
-    tr_idx_off <- attr(train_fold, ".row_id", exact = TRUE)
-    va_idx_off <- attr(val_fold, ".row_id", exact = TRUE)
+    tr_orig_off <- attr(train_fold, ".orig_row_id", exact = TRUE)
+    va_orig_off <- attr(val_fold, ".orig_row_id", exact = TRUE)
+    tr_idx_off <- if (!is.null(tr_orig_off)) tr_orig_off else attr(train_fold, ".row_id", exact = TRUE)
+    va_idx_off <- if (!is.null(va_orig_off)) va_orig_off else attr(val_fold, ".row_id", exact = TRUE)
     if (is.null(tr_idx_off) && !is.null(split_ids)) tr_idx_off <- which(split_ids == "train")
     if (is.null(va_idx_off) && !is.null(split_ids)) va_idx_off <- which(split_ids == "val")
-    n_total_off <- if (!is.null(shared_full)) nrow(shared_full) else nrow(data)
+    n_total_off <- if (!is.null(tr_orig_off) && !is.null(data)) {
+      nrow(data)
+    } else if (!is.null(data) && !is.null(split_ids)) {
+      nrow(data)
+    } else if (!is.null(shared_full)) {
+      nrow(shared_full)
+    } else {
+      nrow(data)
+    }
     call_extra_args <- if (!is.null(tr_idx_off)) {
       .slice_offset_extra_args(extra_args, tr_idx_off, va_idx_off, n_total_off)
     } else {
@@ -199,9 +238,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       preds <- .invert_target_transform(preds_trans, tt_state_split, use_smearing = use_smear)
     }
 
-    # Propagate the updated genes (with state) and compute complexity penalty on the exact
-    # feature set used during model training
+    # Propagate the updated genes & any safety-restored raw masks, and compute complexity penalty
+    # on the exact feature set used during model training
     ind$genes <- res$ind$genes
+    ind$numeric_cols <- res$ind$numeric_cols
+    ind$categorical_cols <- res$ind$categorical_cols
+    ind$datetime_cols <- res$ind$datetime_cols
     ind$fold_sd <- 0.0
 
     if (!is.null(res_model$best_params)) {
@@ -216,13 +258,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 
     eval_entry <- get_evaluator(evaluator)
     if (!is.null(eval_entry$cleanup_func) && !is.null(res_model$model)) {
-      eval_entry$cleanup_func(res_model$model)
+      tryCatch(eval_entry$cleanup_func(res_model$model), error = function(e) NULL)
     }
+    res_model$model <- NULL
 
     # Validation score -> raw_fitness (reuse precomputed score from tuned evaluator when available)
-    y_val_encoded <- if (task == "multiclass") {
-      as.integer(factor(val_fold_feat[[target_col]], levels = classes)) - 1
-    } else if (task == "classification") {
+    y_val_encoded <- if (task %in% c("multiclass", "classification")) {
       y_val
     } else {
       val_fold_feat[[target_col]]
@@ -255,6 +296,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     ind <- .finalize_importances(ind, res_model$importances)
     if (!is.null(split_cat_schema)) ind$cat_schema <- split_cat_schema
 
+    ind <- strip_loo_state(ind)
     ind$holdout_fitness <- NULL
   } else {
     # --- Existing CV strategy ---
@@ -264,7 +306,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       dt <- shared_full
       folds <- if (!is.null(fold_ids)) fold_ids else rep(seq_along(shared_folds), length.out = nrow(dt))
     } else {
-      dt <- data.table::as.data.table(data)
+      dt <- shallow_copy_dt(data.table::as.data.table(data))
       if (is.null(fold_ids)) {
         folds <- .build_cv_folds(dt, cv_folds, cv_strategy, time_col, group_col,
                                  target_col = target_col, task = task)
@@ -295,17 +337,23 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     fold_best_iters <- integer(0)
     fold_train_sizes <- integer(0)
     is_tuned <- is_tuned_evaluator(evaluator)
+    eval_entry <- get_evaluator(evaluator)
     fold_data <- if (is_tuned) vector("list", k_folds) else NULL
+    orig_gene_order <- if (length(ind$genes) > 0L) vapply(ind$genes, function(g) g$output_col, character(1)) else character(0)
 
     for (fi in seq_along(unique_folds)) {
       f <- unique_folds[fi]
       if (use_shared) {
-        train_fold <- shallow_copy_dt(shared_folds[[f]]$train)
-        val_fold <- shallow_copy_dt(shared_folds[[f]]$val)
-        val_idx <- if (!is.null(fold_ids)) which(fold_ids == f) else seq_len(nrow(val_fold))
-        tr_idx_off <- attr(train_fold, ".row_id", exact = TRUE)
+        sf_slot <- if (fi <= length(shared_folds) && !is.null(shared_folds[[fi]])) shared_folds[[fi]] else shared_folds[[f]]
+        train_fold <- shallow_copy_dt(sf_slot$train)
+        val_fold <- shallow_copy_dt(sf_slot$val)
+        va_attr <- attr(val_fold, ".row_id", exact = TRUE)
+        val_idx <- if (!is.null(fold_ids)) which(fold_ids == f) else if (!is.null(va_attr)) va_attr else seq_len(nrow(val_fold))
+        tr_orig_off <- attr(train_fold, ".orig_row_id", exact = TRUE)
+        va_orig_off <- attr(val_fold, ".orig_row_id", exact = TRUE)
+        tr_idx_off <- if (!is.null(tr_orig_off)) tr_orig_off else attr(train_fold, ".row_id", exact = TRUE)
         if (is.null(tr_idx_off) && !is.null(fold_ids)) tr_idx_off <- which(fold_ids != f)
-        va_idx_off <- attr(val_fold, ".row_id", exact = TRUE)
+        va_idx_off <- if (!is.null(va_orig_off)) va_orig_off else va_attr
         if (is.null(va_idx_off)) va_idx_off <- val_idx
       } else {
         train_idx <- which(folds != f)
@@ -337,9 +385,20 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         next
       }
 
-      if (fi == 1L && !is.null(fitness_cache) && length(res$ind$genes) < length(ind$genes)) {
-        post_key <- individual_to_cache_key(res$ind)
-        post_cache_key <- digest::digest(paste0(evaluator, "::", post_key), algo = "md5", serialize = FALSE)
+      # Propagate any safety-restored raw feature mask so all remaining folds use the exact same mask
+      if (!identical(res$ind$numeric_cols, ind$numeric_cols) ||
+          !identical(res$ind$categorical_cols, ind$categorical_cols) ||
+          !identical(res$ind$datetime_cols, ind$datetime_cols)) {
+        ind$numeric_cols <- res$ind$numeric_cols
+        ind$categorical_cols <- res$ind$categorical_cols
+        ind$datetime_cols <- res$ind$datetime_cols
+      }
+
+      if (fi == 1L && !keep_fold_models && !is.null(fitness_cache) &&
+          is.environment(fitness_cache) && length(res$ind$genes) < length(ind$genes)) {
+        post_cache_key <- .make_fitness_cache_key(
+          res$ind, evaluator = evaluator, metric = metric, target_transform = tt_cache_tag
+        )
         if (exists(post_cache_key, envir = fitness_cache, inherits = FALSE)) {
           cached_ind <- get(post_cache_key, envir = fitness_cache)
           attr(cached_ind, "collapsed_to_cached") <- TRUE
@@ -446,7 +505,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         }
 
         if (task == "multiclass") {
-          y_val_encoded <- as.integer(factor(val_fold_feat[[target_col]], levels = classes)) - 1
+          y_val_encoded <- y_val
           metrics[fi] <- compute_metric(y_val_encoded, preds, task, metric, num_class, threads = threads)
           if (length(val_idx) == length(y_val_encoded)) {
             if (is.matrix(preds)) {
@@ -482,12 +541,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
             use_smearing = use_smear
           )
         } else {
-          # Clean up the model if the evaluator provides a cleanup function (e.g. to prevent TF memory leaks)
-          eval_entry <- get_evaluator(evaluator)
           if (!is.null(eval_entry$cleanup_func) && !is.null(res_model$model)) {
-            eval_entry$cleanup_func(res_model$model)
+            tryCatch(eval_entry$cleanup_func(res_model$model), error = function(e) NULL)
           }
+          res_model$model <- NULL
         }
+        res_model <- NULL
       }
     }
 
@@ -534,7 +593,12 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
             fd <- valid_fold_data[[i]]
             orig_fi <- fd$fold_idx
             res_m <- fold_res_list[[i]]
-            if (is.null(res_m) || is.null(res_m$predictions)) next
+            if (is.null(res_m) || is.null(res_m$predictions)) {
+              if (!is.null(res_m) && !is.null(res_m$model) && !is.null(eval_entry$cleanup_func)) {
+                tryCatch(eval_entry$cleanup_func(res_m$model), error = function(e) NULL)
+              }
+              next
+            }
             preds_trans <- res_m$predictions
             preds <- preds_trans
             tt_st <- if (!is.null(res_m$tt_state)) res_m$tt_state else fd$tt_state
@@ -558,9 +622,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
             if (!is.null(iter_val)) {
               f_bi <- c(f_bi, iter_val)
             }
-            y_val_encoded <- if (task == "multiclass") {
-              as.integer(factor(fd$y_val_raw, levels = classes)) - 1
-            } else if (task == "classification") {
+            y_val_encoded <- if (task %in% c("multiclass", "classification")) {
               fd$y_val
             } else {
               fd$y_val_raw
@@ -593,8 +655,11 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
                 target_transform_state = tt_st,
                 use_smearing = use_smear
               )
-            } else if (!is.null(eval_entry$cleanup_func) && !is.null(res_m$model)) {
-              eval_entry$cleanup_func(res_m$model)
+            } else {
+              if (!is.null(eval_entry$cleanup_func) && !is.null(res_m$model)) {
+                tryCatch(eval_entry$cleanup_func(res_m$model), error = function(e) NULL)
+              }
+              res_m$model <- NULL
             }
           }
           fin_m <- m_vec[!is.na(m_vec)]
@@ -619,6 +684,19 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
         fold_best_iters <- primary_asm$fold_best_iters
         retained_models <- primary_asm$retained_models
 
+        if (!keep_fold_models && !is.null(res_model$top_k_configs) && length(res_model$top_k_configs) >= 1L &&
+            !is.null(eval_entry$cleanup_func)) {
+          fr1 <- res_model$top_k_configs[[1L]]$fold_res
+          if (!is.null(fr1)) {
+            for (k_i in seq_along(fr1)) {
+              m1 <- fr1[[k_i]]$model
+              m0 <- if (!is.null(res_model$fold_res) && k_i <= length(res_model$fold_res)) res_model$fold_res[[k_i]]$model else NULL
+              if (!is.null(m1) && !identical(m1, m0)) {
+                tryCatch(eval_entry$cleanup_func(m1), error = function(e) NULL)
+              }
+            }
+          }
+        }
         portfolio_inds <- NULL
         if (!is.null(res_model$top_k_configs) && length(res_model$top_k_configs) >= 2L) {
           accepted_oofs <- list(as.numeric(oof_preds))
@@ -686,7 +764,10 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           }
           if (length(extra_list) > 0L) portfolio_inds <- extra_list
         }
+        res_model <- NULL
       }
+      fold_data <- NULL
+      valid_fold_data <- NULL
     }
 
     # Fitness: average over successful folds only; -Inf only when every fold failed.
@@ -706,9 +787,15 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
 
     ind$raw_fitness <- raw_score
     ind$penalty <- 0.0
-    ind$val_preds <- oof_preds
-    ind$val_preds_trans <- oof_preds_trans
-    ind$y_val <- oof_y
+    if (length(finite_metrics) == 0L) {
+      ind$val_preds <- NULL
+      ind$val_preds_trans <- NULL
+      ind$y_val <- NULL
+    } else {
+      ind$val_preds <- oof_preds
+      ind$val_preds_trans <- oof_preds_trans
+      ind$y_val <- oof_y
+    }
     if (length(fold_best_iters) > 0) {
       ind$best_iteration <- as.integer(round(mean(fold_best_iters)))
     }
@@ -716,7 +803,7 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
       ind$train_size <- as.integer(round(mean(fold_train_sizes)))
     }
 
-    # Preserve surviving genes across folds (latest surviving state per output_col)
+    # Preserve surviving genes across folds in their original topological order
     if (length(fold_gene_lists) > 0L) {
       merged_genes <- list()
       for (fg in fold_gene_lists) {
@@ -724,7 +811,11 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
           merged_genes[[gg$output_col]] <- gg
         }
       }
-      ind$genes <- unname(merged_genes)
+      m_names <- names(merged_genes)
+      ordered_names <- c(intersect(orig_gene_order, m_names), setdiff(m_names, orig_gene_order))
+      ind$genes <- unname(merged_genes[ordered_names])
+    } else if (length(finite_metrics) > 0L) {
+      ind$genes <- list()
     }
     if (!is.null(last_cat_schema)) ind$cat_schema <- last_cat_schema
 
@@ -762,9 +853,13 @@ evaluate_fitness <- function(ind, data, target_col, task = "classification",
     if (keep_fold_models) {
       ind$fold_models <- retained_models[!vapply(retained_models, is.null, logical(1))]
     }
+    ind <- strip_loo_state(ind)
     if (exists("portfolio_inds", inherits = FALSE) && !is.null(portfolio_inds) && length(portfolio_inds) > 0L) {
       for (pi_idx in seq_along(portfolio_inds)) {
         portfolio_inds[[pi_idx]]$genes <- ind$genes
+        portfolio_inds[[pi_idx]]$numeric_cols <- ind$numeric_cols
+        portfolio_inds[[pi_idx]]$categorical_cols <- ind$categorical_cols
+        portfolio_inds[[pi_idx]]$datetime_cols <- ind$datetime_cols
         portfolio_inds[[pi_idx]]$cat_schema <- ind$cat_schema
         portfolio_inds[[pi_idx]]$train_size <- ind$train_size
       }

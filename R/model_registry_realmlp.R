@@ -7,7 +7,7 @@
 #' @keywords internal
 #' @noRd
 .realmlp_impute_matrix <- function(mat, col_meds = NULL) {
-  if (is.null(mat) || !anyNA(mat)) return(list(mat = mat, col_meds = col_meds))
+  if (is.null(mat)) return(list(mat = NULL, col_meds = col_meds))
   if (is.null(col_meds)) {
     col_meds <- vapply(seq_len(ncol(mat)), function(j) {
       col <- mat[, j]
@@ -16,6 +16,7 @@
       if (length(fin) == 0L) 0.0 else stats::median(fin)
     }, numeric(1))
   }
+  if (!anyNA(mat)) return(list(mat = mat, col_meds = col_meds))
   for (j in seq_len(ncol(mat))) {
     col <- mat[, j]
     if (anyNA(col)) {
@@ -63,6 +64,8 @@
     num_classes_int <- as.integer(length(levels_target))
     if (!is.null(num_class) && num_classes_int < as.integer(num_class)) {
       num_classes_int <- as.integer(num_class)
+      n_pad <- num_classes_int - length(levels_target)
+      levels_target <- c(as.character(levels_target), paste0(".__missing_cls_", seq_len(n_pad)))
     }
     y_num <- as.numeric(factor(y, levels = levels_target)) - 1.0
   } else {
@@ -131,14 +134,25 @@ register_evaluator(
     if (is.null(cs) && !is.null(extra_params$cat_schema)) {
       cs <- extra_params$cat_schema
     }
+    tr_feat_names <- colnames(x_train)
     if (!isTRUE(extra_params$.pre_sanitized)) {
-      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs)
+      x_val <- .sanitize_feature_matrix(x_val, threads = threads, cat_schema = cs, feature_names = tr_feat_names)
+    } else if (!is.null(x_val) && !is.null(tr_feat_names)) {
+      x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
 
-    imp <- .realmlp_impute_matrix(x_train)
-    x_train  <- imp$mat
-    col_meds <- imp$col_meds
-    x_val <- .realmlp_impute_matrix(x_val, col_meds)$mat
+    # Zero-copy fast path when x_train has no NAs: C++ fuse_standardize_matrix_f32 imputes
+    # any x_val / x_new NAs to training x_mean identically across train and predict!
+    if (anyNA(x_train)) {
+      imp <- .realmlp_impute_matrix(x_train)
+      x_train  <- imp$mat
+      col_meds <- imp$col_meds
+      if (!is.null(x_val) && anyNA(x_val)) {
+        x_val <- .realmlp_impute_matrix(x_val, col_meds)$mat
+      }
+    } else {
+      col_meds <- NULL
+    }
 
     t0 <- Sys.time()
 
@@ -180,9 +194,7 @@ register_evaluator(
         rcpp_realmlp_predict(fit_res$model_state, x_val, threads = as.integer(threads))
       }
       if (task == "multiclass") {
-        probs <- as.matrix(raw_preds)
-        colnames(probs) <- as.character(levels_target)
-        preds <- probs
+        preds <- .normalize_multiclass_probs(raw_preds, n_rows = nrow(x_val), num_class = target$num_classes_int, col_names = levels_target)
       } else {
         preds <- as.numeric(raw_preds)
       }
@@ -225,6 +237,7 @@ register_evaluator(
     wrapped_model <- list(
       model_state = fit_res$model_state,
       cat_schema = cs,
+      feature_names = tr_feat_names,
       col_meds = col_meds,
       levels_target = levels_target,
       best_iteration = best_it,
@@ -249,21 +262,18 @@ register_evaluator(
     } else {
       default_threads()
     }
-    if (!isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
-      x_new <- .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema)
+    if (isTRUE(attr(x_new, "sanitized", exact = TRUE))) {
+      x_new <- .align_feature_columns(x_new, model$feature_names)
+    } else {
+      x_new <- .sanitize_feature_matrix(x_new, threads = n_threads, cat_schema = model$cat_schema, feature_names = model$feature_names)
     }
 
-    if (anyNA(x_new)) {
+    if (!is.null(model$col_meds) && anyNA(x_new)) {
       col_meds <- model$col_meds
-      if (is.null(col_meds) && !is.null(model$model_state)) {
-        col_meds <- model$model_state$x_mean
-      }
-      if (!is.null(col_meds)) {
-        for (j in seq_len(ncol(x_new))) {
-          if (j <= length(col_meds)) {
-            col <- x_new[, j]
-            if (anyNA(col)) x_new[is.na(col), j] <- col_meds[j]
-          }
+      for (j in seq_len(ncol(x_new))) {
+        if (j <= length(col_meds)) {
+          col <- x_new[, j]
+          if (anyNA(col)) x_new[is.na(col), j] <- col_meds[j]
         }
       }
     }
@@ -275,11 +285,7 @@ register_evaluator(
     } else if (task == "classification") {
       as.numeric(raw_preds)
     } else if (task == "multiclass") {
-      probs <- as.matrix(raw_preds)
-      if (!is.null(model$levels_target)) {
-        colnames(probs) <- as.character(model$levels_target)
-      }
-      probs
+      .normalize_multiclass_probs(raw_preds, n_rows = nrow(x_new), col_names = model$levels_target)
     }
   },
 

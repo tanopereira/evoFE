@@ -125,8 +125,8 @@ stitch_metacv_baseline_oof <- function(island_baseline_inds, fold_ids, data, tas
     if (!is.null(vp)) {
       if (task == "multiclass") {
         if (!is.matrix(vp)) vp <- matrix(vp, ncol = num_class, byrow = FALSE)
-        oof_base_preds[v_idx, ] <- vp
-      } else {
+        if (nrow(vp) == length(v_idx)) oof_base_preds[v_idx, ] <- vp
+      } else if (length(vp) == length(v_idx)) {
         oof_base_preds[v_idx] <- vp
       }
     }
@@ -148,9 +148,8 @@ stitch_metacv_baseline_oof <- function(island_baseline_inds, fold_ids, data, tas
     baseline_ind$importances <- .normalize_importances(agg_imp)
   }
 
-  if (!is.null(fitness_cache)) {
-    recipe_str <- individual_to_recipe_string(baseline_ind)
-    cache_key <- digest::digest(paste0(evaluator_main, "::", recipe_str), algo = "md5", serialize = FALSE)
+  if (!is.null(fitness_cache) && is.environment(fitness_cache)) {
+    cache_key <- .make_fitness_cache_key(baseline_ind, evaluator = evaluator_main)
     assign(cache_key, baseline_ind, envir = fitness_cache)
   }
 
@@ -185,7 +184,7 @@ stitch_metacv_oof_predictions <- function(island_best_individual, fold_ids, data
       if (!is.null(ind_j$val_preds)) {
         vp <- ind_j$val_preds
         if (!is.matrix(vp)) vp <- matrix(vp, ncol = num_class, byrow = FALSE)
-        stitched_preds[val_idx, ] <- vp
+        if (nrow(vp) == length(val_idx)) stitched_preds[val_idx, ] <- vp
       }
     }
   } else {
@@ -193,14 +192,16 @@ stitch_metacv_oof_predictions <- function(island_best_individual, fold_ids, data
     for (j in seq_len(islands)) {
       ind_j <- island_best_individual[[j]]
       val_idx <- which(fold_ids == j)
-      if (!is.null(ind_j$val_preds)) {
+      if (!is.null(ind_j$val_preds) && length(ind_j$val_preds) == length(val_idx)) {
         stitched_preds[val_idx] <- ind_j$val_preds
       }
     }
   }
 
   y_eval_oof <- if (task == "multiclass") {
-    as.integer(factor(data[[target_col]], levels = classes)) - 1
+    encode_multiclass_target(data[[target_col]], classes)
+  } else if (task == "classification") {
+    encode_binary_target(data[[target_col]])
   } else {
     data[[target_col]]
   }
@@ -260,14 +261,15 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
 
     if (metacv_selection == "fitness") {
       winner_idx <- which.max(island_best_fitness)
-      if (length(winner_idx) == 0 || is.na(winner_idx)) winner_idx <- 1L
+      if (length(winner_idx) == 0L || is.na(winner_idx)) winner_idx <- 1L
     } else {
       b_fits <- vapply(seq_len(islands), function(j) {
         if (!is.null(island_baseline_inds[[j]])) island_baseline_inds[[j]]$fitness else baseline_ind$fitness
       }, numeric(1))
       island_headrooms <- calculate_headroom(island_best_fitness, b_fits, task = task, metric = metric)$headroom_closed
       winner_idx <- which.max(island_headrooms)
-      if (length(winner_idx) == 0 || is.na(winner_idx)) winner_idx <- which.max(island_best_fitness)
+      if (length(winner_idx) == 0L || is.na(winner_idx)) winner_idx <- which.max(island_best_fitness)
+      if (length(winner_idx) == 0L || is.na(winner_idx)) winner_idx <- 1L
     }
     best_ind <- island_best_individual[[winner_idx]]
     best_ind_source <- paste0("Island ", winner_idx)
@@ -287,20 +289,23 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
       message(sprintf("\nRunning MetaCV tournament: evaluating full CV fitness for best individual from each of %d islands...", islands))
     }
 
-    # Deduplicate candidate recipes to avoid re-running identical full CV evaluations
-    cand_recipes <- vapply(island_best_individual, individual_to_recipe_string, character(1))
+    # Deduplicate candidate recipes using exact cache key (never truncated recipe strings)
     cand_evals <- vapply(seq_len(islands), function(j) {
       ind <- island_best_individual[[j]]
       if (!is.null(ind$evaluator)) ind$evaluator else island_evaluators[j]
     }, character(1))
-    cand_keys <- paste0(cand_evals, "::", cand_recipes)
+    cand_keys <- vapply(seq_len(islands), function(j) {
+      .make_fitness_cache_key(island_best_individual[[j]], evaluator = cand_evals[j], metric = metric)
+    }, character(1))
     cv_eval_cache <- list()
     candidates <- vector("list", islands)
 
     for (j in seq_len(islands)) {
       cache_key <- cand_keys[j]
       if (!is.null(cv_eval_cache[[cache_key]])) {
-        candidates[[j]] <- cv_eval_cache[[cache_key]]
+        cand_cached <- cv_eval_cache[[cache_key]]
+        cand_cached$evaluator <- cand_evals[j]
+        candidates[[j]] <- cand_cached
         if (verbose) {
           message(sprintf("  [Island %d] Full CV fitness: %.4f (cached)  Recipe: %s",
                           j, candidates[[j]]$fitness, individual_to_recipe_string(candidates[[j]])))
@@ -337,9 +342,9 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
           ),
           resolved_cand$extra_args
         ))
+        ind$evaluator <- cand_eval
         if (!is.null(fitness_cache) && is.environment(fitness_cache)) {
-          post_f_key <- digest::digest(paste0(resolved_cand$evaluator, "::", individual_to_cache_key(ind)),
-                                       algo = "md5", serialize = FALSE)
+          post_f_key <- .make_fitness_cache_key(ind, evaluator = resolved_cand$evaluator, metric = metric)
           assign(post_f_key, ind, envir = fitness_cache)
         }
         cv_eval_cache[[cache_key]] <- ind
@@ -354,6 +359,7 @@ select_metacv_champion <- function(island_best_individual, metacv_selection,
     island_best_fitness <- vapply(candidates, function(ind) ind$fitness, numeric(1))
     tournament_fitness <- island_best_fitness
     winner_idx <- which.max(tournament_fitness)
+    if (length(winner_idx) == 0L || is.na(winner_idx)) winner_idx <- 1L
     best_ind <- candidates[[winner_idx]]
     best_ind_source <- paste0("Island ", winner_idx)
     oof_preds <- best_ind$val_preds

@@ -215,12 +215,16 @@ shallow_copy_dt <- function(dt) {
   if (is.null(dt)) return(NULL)
   if (!data.table::is.data.table(dt)) return(dt)
   row_id <- attr(dt, ".row_id", exact = TRUE)
+  orig_row_id <- attr(dt, ".orig_row_id", exact = TRUE)
   oof_folds <- attr(dt, ".oof_folds", exact = TRUE)
   gcache <- attr(dt, ".global_state_cache", exact = TRUE)
+  tclasses <- attr(dt, ".target_classes", exact = TRUE)
   out <- data.table::setDT(as.list(dt))
   if (!is.null(row_id)) data.table::setattr(out, ".row_id", row_id)
+  if (!is.null(orig_row_id)) data.table::setattr(out, ".orig_row_id", orig_row_id)
   if (!is.null(oof_folds)) data.table::setattr(out, ".oof_folds", oof_folds)
   if (!is.null(gcache)) data.table::setattr(out, ".global_state_cache", gcache)
+  if (!is.null(tclasses)) data.table::setattr(out, ".target_classes", tclasses)
   out
 }
 
@@ -260,6 +264,16 @@ extract_best_iteration <- function(res_model) {
 #' @return An integer or numeric vector encoded as 0 and 1, preserving NAs.
 #' @keywords internal
 #' @noRd
+.is_zero_one_numeric <- function(y) {
+  if (!is.numeric(y)) return(FALSE)
+  if (length(y) == 0L) return(TRUE)
+  rng <- suppressWarnings(range(y, na.rm = TRUE))
+  if (!all(is.finite(rng))) return(TRUE)
+  if (rng[1L] < 0 || rng[2L] > 1) return(FALSE)
+  if (is.integer(y)) return(TRUE)
+  all(is.na(y) | y == 0 | y == 1)
+}
+
 encode_binary_target <- function(y) {
   if (is.null(y)) return(NULL)
   if (is.factor(y)) {
@@ -268,7 +282,7 @@ encode_binary_target <- function(y) {
     as.integer(as.factor(y)) - 1L
   } else if (is.logical(y)) {
     as.integer(y)
-  } else if (is.numeric(y) && !all(stats::na.omit(y) %in% c(0, 1))) {
+  } else if (is.numeric(y) && !.is_zero_one_numeric(y)) {
     as.integer(as.factor(y)) - 1L
   } else {
     y
@@ -288,11 +302,18 @@ encode_binary_target <- function(y) {
 .encode_binary_target_pair <- function(y_train, y_val = NULL) {
   if (is.factor(y_train)) {
     lv <- levels(y_train)
+    val_enc <- if (is.null(y_val)) {
+      NULL
+    } else if (is.factor(y_val) && identical(levels(y_val), lv)) {
+      as.integer(y_val) - 1L
+    } else {
+      as.integer(factor(y_val, levels = lv)) - 1L
+    }
     list(
       train = as.integer(y_train) - 1L,
-      val = if (is.null(y_val)) NULL else as.integer(factor(y_val, levels = lv)) - 1L
+      val = val_enc
     )
-  } else if (is.character(y_train) || (is.numeric(y_train) && !all(stats::na.omit(y_train) %in% c(0, 1)))) {
+  } else if (is.character(y_train) || (is.numeric(y_train) && !.is_zero_one_numeric(y_train))) {
     y_fac <- as.factor(y_train)
     lv <- levels(y_fac)
     list(
@@ -321,7 +342,10 @@ encode_binary_target <- function(y) {
 encode_multiclass_target <- function(y, classes = NULL) {
   if (is.null(y)) return(NULL)
   if (is.null(classes)) {
-    classes <- if (is.factor(y)) levels(y) else sort(unique(y[!is.na(y)]))
+    if (is.factor(y)) return(as.integer(y) - 1L)
+    classes <- sort(unique(y[!is.na(y)]))
+  } else if (is.factor(y) && identical(levels(y), as.character(classes))) {
+    return(as.integer(y) - 1L)
   }
   as.integer(factor(y, levels = classes)) - 1L
 }
@@ -370,7 +394,7 @@ format_multiclass_predictions <- function(preds, classes) {
     col_names <- as.character(classes)
   }
   if (!is.matrix(preds)) {
-    preds <- matrix(preds, ncol = num_class, byrow = TRUE)
+    preds <- matrix(preds, ncol = num_class, byrow = FALSE)
   }
   if (!is.null(col_names) && ncol(preds) == length(col_names)) {
     colnames(preds) <- col_names
@@ -1131,6 +1155,11 @@ rank_transform_predictions <- function(p) {
 #'
 #' @keywords internal
 #' @noRd
+.as_dgc_sparse <- function(m) {
+  if (inherits(m, "dgCMatrix")) return(m)
+  .to_dgc(as.matrix(m))
+}
+
 .to_dgc <- function(mat) {
   d <- dim(mat)
   nz <- which(mat != 0, arr.ind = TRUE)
@@ -1253,7 +1282,7 @@ rank_transform_predictions <- function(p) {
         if (!is.null(sp_full) && ncol(sp_full) > 1L) {
           has_spline <- TRUE
           knots_vec <- ik
-          sp_B <- methods::as(sp_full[, -1L, drop = FALSE], "dgCMatrix")
+          sp_B <- .as_dgc_sparse(sp_full[, -1L, drop = FALSE])
         }
       }
 
@@ -1341,7 +1370,7 @@ rank_transform_predictions <- function(p) {
       full_knots <- c(rep(sp$bmin, sp$degree + 1L), sp$knots, rep(sp$bmax, sp$degree + 1L))
       sp_full <- splines::splineDesign(knots = full_knots, x = vs_clamp,
                                        ord = sp$degree + 1L, outer.ok = TRUE, sparse = TRUE)
-      blocks[[length(blocks) + 1L]] <- methods::as(sp_full[, -1L, drop = FALSE], "dgCMatrix")
+      blocks[[length(blocks) + 1L]] <- .as_dgc_sparse(sp_full[, -1L, drop = FALSE])
     }
   }
   for (cs in state$cat_specs) {
