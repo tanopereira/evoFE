@@ -1,6 +1,8 @@
 #' @keywords internal
 #' @useDynLib evoFE, .registration = TRUE
 #' @importFrom Rcpp evalCpp
+#' @importFrom genieclust genie
+#' @importFrom uwot umap umap_transform
 "_PACKAGE"
 
 #' evoFE: Evolutionary Feature Engineering

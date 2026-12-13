@@ -919,13 +919,9 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   res
 }
 
-.onLoad <- function(libname, pkgname) {
-  ns <- asNamespace(pkgname)
-  assign(".sanitize_feature_matrix", .fast_sanitize_feature_matrix, envir = ns)
-  assign("sanitize_feature_matrix", .fast_sanitize_feature_matrix, envir = ns)
-  assign(".align_cat_schema", .fast_align_cat_schema, envir = ns)
-  invisible(NULL)
-}
+sanitize_feature_matrix <- .fast_sanitize_feature_matrix
+.sanitize_feature_matrix <- .fast_sanitize_feature_matrix
+.align_cat_schema <- .fast_align_cat_schema
 
 # Combine raw margin predictions with offset and apply link inverse
 .apply_raw_margin_offset <- function(raw_preds, offset_vec, task, n_rows, num_class = NULL) {

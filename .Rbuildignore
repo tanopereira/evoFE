@@ -1,4 +1,5 @@
 ^scratch$
+^\.git$
 ^evoFE\.Rcheck$
 ^\.\.Rcheck$
 ^evoFE_.*\.tar\.gz$

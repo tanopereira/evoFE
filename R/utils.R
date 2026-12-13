@@ -57,38 +57,8 @@ resolve_param_aliases <- function(extra_args, defaults = list()) {
 #'   no alignment is needed.
 #' @keywords internal
 #' @noRd
-.align_cat_schema <- function(dt, cat_schema) {
-  if (is.null(dt) || is.null(cat_schema) || is.null(cat_schema$names) || length(cat_schema$names) == 0L) {
-    return(dt)
-  }
-  if (!is.data.frame(dt)) return(dt)
-  dt_names <- names(dt)
-  schema_levels <- cat_schema$levels
-  if (is.null(dt_names) || is.null(schema_levels)) return(dt)
-
-  target_cols <- intersect(cat_schema$names, dt_names)
-  if (length(target_cols) == 0L) return(dt)
-
-  is_dt <- data.table::is.data.table(dt)
-  out <- NULL
-  for (nm in target_cols) {
-    lvls <- schema_levels[[nm]]
-    if (is.null(lvls)) next
-    col <- dt[[nm]]
-    if (is.logical(col)) next
-    if (is.factor(col)) {
-      if (identical(levels(col), lvls)) next
-      if (is.null(out)) out <- if (is_dt) shallow_copy_dt(dt) else dt
-      aligned <- factor(col, levels = lvls)
-      if (is_dt) data.table::set(out, j = nm, value = aligned) else out[[nm]] <- aligned
-    } else if (is.character(col)) {
-      if (is.null(out)) out <- if (is_dt) shallow_copy_dt(dt) else dt
-      aligned <- factor(col, levels = lvls)
-      if (is_dt) data.table::set(out, j = nm, value = aligned) else out[[nm]] <- aligned
-    }
-  }
-  if (is.null(out)) dt else out
-}
+# .align_cat_schema, sanitize_feature_matrix, and .sanitize_feature_matrix
+# live in R/model_registry.R (single owning module).
 
 #' Fill Missing Feature Columns Using Categorical Schema Levels or Zero
 #'
@@ -112,94 +82,7 @@ resolve_param_aliases <- function(extra_args, defaults = list()) {
   dt
 }
 
-#' Sanitize Input Feature Matrix for C++ and Tree-Based ML Backends
-#'
-#' Converts input data (matrix or data.frame) into a clean double-precision numeric
-#' matrix safe for C++ ML engines (XGBoost, LightGBM, CatBoost, RealMLP).
-#' Converts non-finite numbers (Inf, -Inf, NaN) and values exceeding IEEE 754 32-bit
-#' single-precision float limits (~3.402823e38) to NA_real_, while preserving
-#' \code{1..K} + \code{NA_real_} encoding and \code{attr(mat, "cat_schema")} for
-#' factor and character columns (never converting logical columns to categorical).
-#'
-#' @param x A matrix, data.frame, data.table, or NULL.
-#' @param threads Integer thread count for C++ sanitization.
-#' @param cat_schema Optional categorical schema from training split for level alignment.
-#' @return A numeric matrix of type double with attribute \code{sanitized = TRUE}
-#'   (and \code{cat_schema} when categorical columns are present), or NULL if \code{x} is NULL.
-#' @keywords internal
-#' @noRd
-sanitize_feature_matrix <- function(x, threads = default_threads(), cat_schema = NULL) {
-  if (is.null(x)) return(NULL)
-  if (inherits(x, "sparseMatrix")) return(x)
-  if (isTRUE(attr(x, "sanitized", exact = TRUE))) {
-    if (!is.null(cat_schema) && is.null(attr(x, "cat_schema", exact = TRUE))) {
-      attr(x, "cat_schema") <- cat_schema
-    }
-    return(x)
-  }
-  if (!is.numeric(threads) || is.na(threads) || threads < 1L) threads <- 1L
-  threads <- as.integer(threads)
 
-  was_df <- is.data.frame(x)
-  if (was_df) {
-    if (!is.null(cat_schema)) {
-      x <- .align_cat_schema(x, cat_schema)
-    }
-    char_cols <- names(x)[vapply(x, is.character, logical(1))]
-    if (length(char_cols) > 0L) {
-      is_dt <- data.table::is.data.table(x)
-      if (is_dt) x <- shallow_copy_dt(x)
-      for (cn in char_cols) {
-        col_v <- x[[cn]]
-        lvls <- sort(unique(col_v[!is.na(col_v)]), method = "radix")
-        fac_v <- factor(col_v, levels = lvls)
-        if (is_dt) data.table::set(x, j = cn, value = fac_v) else x[[cn]] <- fac_v
-      }
-    }
-  }
-
-  res <- rcpp_sanitize_feature_matrix(x, threads)
-  if (is.null(res)) {
-    out_schema <- NULL
-    if (was_df) {
-      is_fac <- vapply(x, is.factor, logical(1))
-      cat_idx <- which(is_fac)
-      if (length(cat_idx) > 0L) {
-        cat_names <- names(x)[cat_idx]
-        if (is.null(cat_names)) cat_names <- paste0("V", cat_idx)
-        cat_lvls <- lapply(cat_idx, function(idx) levels(x[[idx]]))
-        names(cat_lvls) <- cat_names
-        cat_cards <- vapply(cat_lvls, length, integer(1))
-        out_schema <- list(
-          cols = as.integer(cat_idx),
-          names = as.character(cat_names),
-          levels = cat_lvls,
-          cardinalities = cat_cards
-        )
-      }
-    }
-    if (!is.matrix(x)) {
-      x <- if (is.data.frame(x)) data.matrix(x) else as.matrix(x)
-    }
-    if (!is.numeric(x)) {
-      storage.mode(x) <- "double"
-    }
-    res <- rcpp_sanitize_feature_matrix(x, threads)
-    if (!is.null(res) && !is.null(out_schema)) {
-      attr(res, "cat_schema") <- out_schema
-    }
-  }
-
-  if (!was_df && is.null(attr(res, "cat_schema", exact = TRUE)) &&
-      !is.null(cat_schema) && !is.null(cat_schema$cols) && length(cat_schema$cols) > 0L) {
-    attr(res, "cat_schema") <- cat_schema
-  }
-  res
-}
-
-#' @keywords internal
-#' @noRd
-.sanitize_feature_matrix <- sanitize_feature_matrix
 
 #' Shallow Copy a data.table Container Preserving evoFE Metadata Attributes
 #'

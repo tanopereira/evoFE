@@ -95,6 +95,7 @@ importFrom(bbotk,
   opt,
   trm
 )
+importFrom(genieclust,genie)
 importFrom(lhs,maximinLHS)
 importFrom(lightgbm,lgb.train)
 importFrom(paradox,
@@ -109,6 +110,10 @@ importFrom(utils,
   head,
   modifyList,
   tail
+)
+importFrom(uwot,
+  umap,
+  umap_transform
 )
 importFrom(xgboost,xgb.train)
 useDynLib(evoFE, .registration = TRUE)
