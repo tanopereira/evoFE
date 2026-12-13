@@ -52,12 +52,103 @@ create_gene <- function(transformer_name, input_cols) {
 #' print(ind)
 #' }
 #' @export
+#' Synchronize raw feature masks and enforce minimum active feature floor
+#' @keywords internal
+#' @noRd
+.ensure_min_active_mask <- function(ind) {
+  if (is.null(ind)) return(ind)
+  if (!is.null(ind$numeric_cols) && anyDuplicated(ind$numeric_cols) > 0L) ind$numeric_cols <- unique(ind$numeric_cols)
+  if (!is.null(ind$categorical_cols) && anyDuplicated(ind$categorical_cols) > 0L) ind$categorical_cols <- unique(ind$categorical_cols)
+  if (!is.null(ind$datetime_cols) && anyDuplicated(ind$datetime_cols) > 0L) ind$datetime_cols <- unique(ind$datetime_cols)
+
+  if (is.null(ind$all_numeric_cols)) ind$all_numeric_cols <- ind$numeric_cols
+  if (is.null(ind$all_categorical_cols)) ind$all_categorical_cols <- ind$categorical_cols
+  if (is.null(ind$all_datetime_cols)) ind$all_datetime_cols <- ind$datetime_cols
+
+  if (!all(ind$numeric_cols %in% ind$all_numeric_cols)) {
+    ind$all_numeric_cols <- unique(c(ind$all_numeric_cols, ind$numeric_cols))
+  }
+  if (!all(ind$categorical_cols %in% ind$all_categorical_cols)) {
+    ind$all_categorical_cols <- unique(c(ind$all_categorical_cols, ind$categorical_cols))
+  }
+  if (!all(ind$datetime_cols %in% ind$all_datetime_cols)) {
+    ind$all_datetime_cols <- unique(c(ind$all_datetime_cols, ind$datetime_cols))
+  }
+
+  all_num <- ind$all_numeric_cols
+  all_cat <- ind$all_categorical_cols
+  all_date <- ind$all_datetime_cols
+  total_avail <- length(all_num) + length(all_cat) + length(all_date)
+  if (total_avail > 0L) {
+    total_active <- length(ind$numeric_cols) + length(ind$categorical_cols) + length(ind$datetime_cols) + length(ind$genes)
+    min_active <- if (total_avail >= 2L) 2L else 1L
+    if (total_active < min_active) {
+      all_cols <- c(all_num, all_cat, all_date)
+      active_cols <- c(ind$numeric_cols, ind$categorical_cols, ind$datetime_cols)
+      inactive_cols <- setdiff(all_cols, active_cols)
+      needed <- min_active - total_active
+      if (length(inactive_cols) > 0L) {
+        n_pick <- min(length(inactive_cols), needed)
+        to_activate <- if (length(inactive_cols) == 1L) inactive_cols else sample(inactive_cols, n_pick)
+        for (col in to_activate) {
+          if (col %in% all_num) ind$numeric_cols <- unique(c(ind$numeric_cols, col))
+          else if (col %in% all_cat) ind$categorical_cols <- unique(c(ind$categorical_cols, col))
+          else if (col %in% all_date) ind$datetime_cols <- unique(c(ind$datetime_cols, col))
+        }
+      }
+    }
+  }
+  ind
+}
+
+#' Clear cached evaluation scores, OOF vectors, and retained models on a mutated child
+#' @keywords internal
+#' @noRd
+.clear_eval_artifacts <- function(ind) {
+  ind$fitness <- NA_real_
+  ind$raw_fitness <- NA_real_
+  ind$penalty <- 0.0
+  ind$val_preds <- NULL
+  ind$val_preds_trans <- NULL
+  ind$y_val <- NULL
+  ind$fold_metrics <- NULL
+  ind$fold_sd <- NULL
+  ind$raw_fold_sd <- NULL
+  ind$sd_penalty_val <- NULL
+  ind$holdout_fitness <- NULL
+  ind$fold_models <- NULL
+  ind$portfolio_inds <- NULL
+  ind
+}
+
 create_individual <- function(genes = list(), numeric_cols = character(0), categorical_cols = character(0), datetime_cols = character(0),
                               all_numeric_cols = NULL, all_categorical_cols = NULL, all_datetime_cols = NULL) {
-  if (is.null(all_numeric_cols)) all_numeric_cols <- numeric_cols
-  if (is.null(all_categorical_cols)) all_categorical_cols <- categorical_cols
-  if (is.null(all_datetime_cols)) all_datetime_cols <- datetime_cols
-  
+  if (anyDuplicated(numeric_cols) > 0L) numeric_cols <- unique(numeric_cols)
+  if (anyDuplicated(categorical_cols) > 0L) categorical_cols <- unique(categorical_cols)
+  if (anyDuplicated(datetime_cols) > 0L) datetime_cols <- unique(datetime_cols)
+
+  if (is.null(all_numeric_cols)) {
+    all_numeric_cols <- numeric_cols
+  } else if (!all(numeric_cols %in% all_numeric_cols)) {
+    all_numeric_cols <- unique(c(all_numeric_cols, numeric_cols))
+  } else if (anyDuplicated(all_numeric_cols) > 0L) {
+    all_numeric_cols <- unique(all_numeric_cols)
+  }
+  if (is.null(all_categorical_cols)) {
+    all_categorical_cols <- categorical_cols
+  } else if (!all(categorical_cols %in% all_categorical_cols)) {
+    all_categorical_cols <- unique(c(all_categorical_cols, categorical_cols))
+  } else if (anyDuplicated(all_categorical_cols) > 0L) {
+    all_categorical_cols <- unique(all_categorical_cols)
+  }
+  if (is.null(all_datetime_cols)) {
+    all_datetime_cols <- datetime_cols
+  } else if (!all(datetime_cols %in% all_datetime_cols)) {
+    all_datetime_cols <- unique(c(all_datetime_cols, datetime_cols))
+  } else if (anyDuplicated(all_datetime_cols) > 0L) {
+    all_datetime_cols <- unique(all_datetime_cols)
+  }
+
   original_cols <- c(all_numeric_cols, all_categorical_cols, all_datetime_cols)
   sorted_genes <- topological_sort_genes(genes, original_cols)
   structure(
@@ -135,12 +226,7 @@ create_individual <- function(genes = list(), numeric_cols = character(0), categ
 #' @export
 strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.global_unsupervised", TRUE),
                                    preserve_transformers = NULL) {
-  ind$fitness <- NA_real_
-  ind$raw_fitness <- NA_real_
-  ind$penalty <- 0.0
-  ind$val_preds <- NULL
-  ind$val_preds_trans <- NULL
-  ind$y_val <- NULL
+  ind <- .clear_eval_artifacts(ind)
   if (length(ind$genes) > 0) {
     clf <- .classify_tainted_genes(ind$genes)
     stripped_cols <- character(0L)
@@ -150,7 +236,7 @@ strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.glo
         isTRUE(keep_unsupervised) ||
           (!is.null(preserve_transformers) &&
            !is.null(g_i$state) &&
-           isTRUE(g_i$transformer %in% preserve_transformers) &&
+           isTRUE(g_i$transformer_name %in% preserve_transformers) &&
            !any(g_i$input_cols %in% stripped_cols))
       )
       if (!keep_this) {
@@ -158,6 +244,11 @@ strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.glo
         if (!is.null(g_i$output_col)) {
           stripped_cols <- c(stripped_cols, g_i$output_col)
         }
+      } else if (is.list(g_i$state)) {
+        g_i$state$loo_train <- NULL
+        g_i$state$loo_train_list <- NULL
+        g_i$state$preds_cache <- NULL
+        ind$genes[[i]]$state <- g_i$state
       }
     }
   }
@@ -272,7 +363,9 @@ initialize_population <- function(pop_size, numeric_cols, categorical_cols, date
                                   initial_genes = 2, task = "classification", importances = NULL,
                                   allowed_transformers = NULL, mask_temp_factor = 0.5,
                                   mask_raw_at_init = FALSE, seed_genes = list()) {
-  pop <- list()
+  pop <- vector("list", pop_size)
+  resolved_allowed <- .resolve_allowed_transformers(allowed_transformers)
+  attr(resolved_allowed, "resolved") <- TRUE
   base_gene_count <- length(seed_genes)
   for (i in 1:pop_size) {
     if (i == 1 || !isTRUE(mask_raw_at_init)) {
@@ -327,7 +420,7 @@ initialize_population <- function(pop_size, numeric_cols, categorical_cols, date
       attempts <- 0
       target_len <- base_gene_count + initial_genes
       while (length(ind$genes) < target_len && attempts < initial_genes * 10) {
-        ind <- mutate(ind, force_add = TRUE, importances = importances, task = task, tested_gene_outputs = character(0), allowed_transformers = allowed_transformers)
+        ind <- mutate(ind, force_add = TRUE, importances = importances, task = task, tested_gene_outputs = character(0), allowed_transformers = resolved_allowed)
         attempts <- attempts + 1
       }
     }

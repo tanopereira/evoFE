@@ -38,6 +38,41 @@ tournament_select <- function(pop, k = 3) {
   }
 }
 
+# Prune dead global unsupervised gene columns accumulated on shared_full across generations
+.gc_shared_full_columns <- function(shared_full, base_cols, pops, extra_inds = NULL,
+                                    extra_genes = NULL, max_cached_cols = 128L) {
+  if (is.null(shared_full) || !data.table::is.data.table(shared_full)) return(invisible(NULL))
+  cur_names <- names(shared_full)
+  if (length(cur_names) <= length(base_cols) + max_cached_cols) return(invisible(NULL))
+
+  collect_ind_cols <- function(ind) {
+    if (is.null(ind) || length(ind$genes) == 0L) return(character(0))
+    unlist(lapply(ind$genes, function(g) c(g$output_col, g$input_cols)), use.names = FALSE)
+  }
+  active_cols <- base_cols
+  for (ind in pops) {
+    active_cols <- c(active_cols, collect_ind_cols(ind))
+  }
+  if (!is.null(extra_inds)) {
+    for (ind in extra_inds) {
+      active_cols <- c(active_cols, collect_ind_cols(ind))
+    }
+  }
+  if (!is.null(extra_genes) && length(extra_genes) > 0L) {
+    active_cols <- c(
+      active_cols,
+      unlist(lapply(extra_genes, function(g) c(g$output_col, g$input_cols)), use.names = FALSE)
+    )
+  }
+  dead_cols <- setdiff(cur_names, unique(active_cols))
+  if (length(dead_cols) > 0L) {
+    for (dc in dead_cols) {
+      data.table::set(shared_full, j = dc, value = NULL)
+    }
+  }
+  invisible(NULL)
+}
+
 # Shared generational breeding step for single- and multi-island evolution
 .breed_next_generation <- function(pop, pop_size, current_pop_size,
                                    stagnation_count, early_stopping_generations,
@@ -51,24 +86,36 @@ tournament_select <- function(pop, k = 3) {
   survivors <- pop[1:num_survivors]
 
   tested_gene_outputs <- unique(unlist(lapply(pop, function(ind) {
-    if (length(ind$genes) == 0) return(character(0))
+    if (length(ind$genes) == 0L) return(character(0))
     vapply(ind$genes, function(g) g$output_col, character(1))
-  })))
+  }), use.names = FALSE))
 
-  global_importances <- list()
-  for (s in survivors) {
-    if (length(s$importances) > 0) {
-      for (feat in names(s$importances)) {
-        if (is.null(global_importances[[feat]])) {
-          global_importances[[feat]] <- c(s$importances[[feat]])
-        } else {
-          global_importances[[feat]] <- c(global_importances[[feat]], s$importances[[feat]])
+  all_imp_feats <- unique(unlist(lapply(survivors, function(s) names(s$importances)), use.names = FALSE))
+  if (length(all_imp_feats) > 0L) {
+    imp_sums <- stats::setNames(numeric(length(all_imp_feats)), all_imp_feats)
+    imp_cnts <- stats::setNames(integer(length(all_imp_feats)), all_imp_feats)
+    for (s in survivors) {
+      if (length(s$importances) > 0L) {
+        nms <- names(s$importances)
+        if (length(nms) > 0L) {
+          imp_sums[nms] <- imp_sums[nms] + as.numeric(s$importances)
+          imp_cnts[nms] <- imp_cnts[nms] + 1L
         }
       }
     }
+    keep_nz <- imp_cnts > 0L
+    global_importances_vec <- imp_sums[keep_nz] / imp_cnts[keep_nz]
+  } else {
+    global_importances_vec <- numeric(0)
   }
 
-  global_importances_vec <- if (length(global_importances) > 0) sapply(global_importances, mean) else numeric(0)
+  resolved_allowed <- if (isTRUE(attr(allowed_transformers, "resolved", exact = TRUE))) {
+    allowed_transformers
+  } else {
+    ra <- .resolve_allowed_transformers(allowed_transformers)
+    attr(ra, "resolved") <- TRUE
+    ra
+  }
 
   stagnation_ratio <- if (!is.null(early_stopping_generations) && early_stopping_generations > 0) {
     min(1, stagnation_count / early_stopping_generations)
@@ -88,11 +135,20 @@ tournament_select <- function(pop, k = 3) {
     target_pop_size <- min(current_pop_size, pop_size * 5L)
   }
 
-  next_gen <- list()
-  next_gen[[1]] <- survivors[[1]]
+  ind_dup_key <- function(ind) {
+    rk <- individual_to_cache_key(ind)
+    es <- .extra_gene_params_signature(ind)
+    if (nzchar(es)) paste0(rk, "|ep:", es) else rk
+  }
 
-  while (length(next_gen) < target_pop_size) {
-    idx <- length(next_gen) + 1
+  next_gen <- vector("list", target_pop_size)
+  next_gen[[1L]] <- survivors[[1L]]
+  n_gen <- 1L
+  existing_keys <- new.env(hash = TRUE, parent = emptyenv())
+  assign(ind_dup_key(survivors[[1L]]), TRUE, envir = existing_keys)
+
+  while (n_gen < target_pop_size) {
+    idx <- n_gen + 1L
     is_expansion <- idx > pop_size
 
     if (is_expansion) {
@@ -100,7 +156,7 @@ tournament_select <- function(pop, k = 3) {
       child <- mutate(
         p, verbose = FALSE, force_add = TRUE, importances = global_importances_vec,
         temperature = 100.0, task = task, tested_gene_outputs = tested_gene_outputs,
-        allowed_transformers = allowed_transformers,
+        allowed_transformers = resolved_allowed,
         migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
         raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
       )
@@ -125,7 +181,7 @@ tournament_select <- function(pop, k = 3) {
         child <- mutate(
           child, verbose = FALSE, importances = global_importances_vec,
           temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs,
-          allowed_transformers = allowed_transformers,
+          allowed_transformers = resolved_allowed,
           migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
           raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
         )
@@ -135,25 +191,28 @@ tournament_select <- function(pop, k = 3) {
       child <- mutate(
         p, verbose = FALSE, importances = global_importances_vec,
         temperature = temperature, task = task, tested_gene_outputs = tested_gene_outputs,
-        allowed_transformers = allowed_transformers,
+        allowed_transformers = resolved_allowed,
         migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
         raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
       )
     }
 
-    attempts <- 0
-    while (is_invalid_individual(child, next_gen, fitness_cache, best_fitness_ref, evaluator = evaluator) && attempts < 15) {
+    attempts <- 0L
+    while (is_invalid_individual(child, next_gen[seq_len(n_gen)], fitness_cache, best_fitness_ref,
+                                 evaluator = evaluator, existing_keys = existing_keys) && attempts < 15L) {
       child <- mutate(
         child, verbose = FALSE, force_add = TRUE, importances = global_importances_vec,
         temperature = if (is_expansion) 100.0 else temperature, task = task,
-        tested_gene_outputs = tested_gene_outputs, allowed_transformers = allowed_transformers,
+        tested_gene_outputs = tested_gene_outputs, allowed_transformers = resolved_allowed,
         migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
         raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob
       )
-      attempts <- attempts + 1
+      attempts <- attempts + 1L
     }
 
-    next_gen <- c(next_gen, list(child))
+    n_gen <- n_gen + 1L
+    next_gen[[n_gen]] <- child
+    assign(ind_dup_key(child), TRUE, envir = existing_keys)
   }
 
   list(next_gen = next_gen, current_pop_size = current_pop_size)
@@ -201,7 +260,7 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
     complexity_floor = complexity_floor,
     complexity_target = complexity_target,
     baseline_fitness = baseline_ind$fitness,
-    n_samples = nrow(data),
+    n_samples = if (!is.null(shared_full)) nrow(shared_full) else nrow(data),
     cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
   )
   pop <- eval_res$pop
@@ -312,6 +371,7 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
   )
   next_gen <- breed_res$next_gen
   current_pop_size <- breed_res$current_pop_size
+  .gc_shared_full_columns(shared_full, names(data), next_gen, extra_genes = historical_best_genes)
 
   list(
     pop = next_gen,
@@ -377,22 +437,23 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
       viewer_send(viewer, "status", list(island = j, status = "evaluating", generation = g))
     }
 
+    use_island_data <- row_split_islands || per_island_validation || evaluation_strategy == "metacv"
     eval_res <- evaluate_pop(pop_list[[j]], data, target_col, task, cv_folds, evaluation_strategy,
       split_ids_val,
-      if (row_split_islands || evaluation_strategy == "metacv") island_shared_splits[[j]] else shared_splits,
+      if (use_island_data) island_shared_splits[[j]] else shared_splits,
       island_evaluators[j],
       fold_ids,
       if (row_split_islands) island_shared_folds[[j]] else shared_folds,
       shared_full,
-      if (row_split_islands || evaluation_strategy == "metacv") island_state_caches[[j]] else state_cache,
-      if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[j]] else fitness_cache,
+      if (use_island_data) island_state_caches[[j]] else state_cache,
+      if (use_island_data) island_fitness_caches[[j]] else fitness_cache,
       threads, verbose, island_best_fitness[j],
       metric = metric, complexity_penalty = complexity_penalty,
       complexity_mode = complexity_mode,
       complexity_floor = complexity_floor,
       complexity_target = complexity_target,
       baseline_fitness = if (!is.null(island_baseline_inds[[j]])) island_baseline_inds[[j]]$fitness else baseline_ind$fitness,
-      n_samples = nrow(data), island = j,
+      n_samples = if (!is.null(shared_full)) nrow(shared_full) else nrow(data), island = j,
       cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
     )
     pop_list[[j]] <- eval_res$pop
@@ -613,12 +674,14 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
   }
 
   # --- BREEDING PHASE ---
+  use_island_data <- row_split_islands || per_island_validation || evaluation_strategy == "metacv"
+  has_multi_eval <- length(unique(island_evaluators)) > 1L
   for (j in seq_len(islands)) {
     if (record) {
       viewer_send(viewer, "status", list(island = j, status = "breeding", generation = g))
     }
-    cur_island_cache <- if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[j]] else fitness_cache
-    cur_island_best_fit <- if (row_split_islands || evaluation_strategy == "metacv") island_best_fitness[j] else global_best_fitness
+    cur_island_cache <- if (use_island_data) island_fitness_caches[[j]] else fitness_cache
+    cur_island_best_fit <- if (use_island_data || has_multi_eval) island_best_fitness[j] else global_best_fitness
     breed_res <- .breed_next_generation(
       pop = pop_list[[j]], pop_size = pop_size,
       current_pop_size = island_current_pop_size[j],
@@ -639,6 +702,11 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
     island_current_pop_size[j] <- breed_res$current_pop_size
     pop_list[[j]] <- breed_res$next_gen
   }
+  .gc_shared_full_columns(
+    shared_full, names(data), unlist(pop_list, recursive = FALSE),
+    extra_inds = c(island_best_individual, list(global_best_individual)),
+    extra_genes = c(historical_best_genes, unlist(migrated_genes_pool, recursive = FALSE))
+  )
 
   list(
     pop_list = pop_list,
@@ -744,7 +812,7 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
         complexity_floor = complexity_floor,
         complexity_target = complexity_target,
         baseline_fitness = baseline_ind$fitness,
-        n_samples = nrow(data),
+        n_samples = if (!is.null(shared_full)) nrow(shared_full) else nrow(data),
         cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
       )
       pop <- eval_res$pop
@@ -850,24 +918,25 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
     }
 
     # Final evaluation on an island only when any individuals remain unevaluated
+    use_island_data <- row_split_islands || per_island_validation || evaluation_strategy == "metacv"
     for (j in seq_len(islands)) {
       if (any(vapply(pop_list[[j]], function(ind) is.na(ind$fitness), logical(1)))) {
         eval_res <- evaluate_pop(pop_list[[j]], data, target_col, task, cv_folds, evaluation_strategy,
           split_ids_val,
-          if (row_split_islands || evaluation_strategy == "metacv") island_shared_splits[[j]] else shared_splits,
+          if (use_island_data) island_shared_splits[[j]] else shared_splits,
           island_evaluators[j],
           fold_ids,
           if (row_split_islands) island_shared_folds[[j]] else shared_folds,
           shared_full,
-          if (row_split_islands || evaluation_strategy == "metacv") island_state_caches[[j]] else state_cache,
-          if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[j]] else fitness_cache,
+          if (use_island_data) island_state_caches[[j]] else state_cache,
+          if (use_island_data) island_fitness_caches[[j]] else fitness_cache,
           threads, verbose, island_best_fitness[j],
           metric = metric, complexity_penalty = complexity_penalty,
           complexity_mode = complexity_mode,
           complexity_floor = complexity_floor,
           complexity_target = complexity_target,
           baseline_fitness = if (!is.null(island_baseline_inds[[j]])) island_baseline_inds[[j]]$fitness else baseline_ind$fitness,
-          n_samples = nrow(data), island = j,
+          n_samples = if (!is.null(shared_full)) nrow(shared_full) else nrow(data), island = j,
           cv_strategy = cv_strategy, time_col = time_col, group_col = group_col, ...
         )
         pop_list[[j]] <- eval_res$pop

@@ -5,30 +5,89 @@
 #' @return A list of topologically sorted genes
 #' @noRd
 topological_sort_genes <- function(genes, original_cols) {
-  if (length(genes) == 0) return(list())
-  
+  n_g <- length(genes)
+  if (n_g == 0L) return(list())
+
+  # Deduplicate duplicate output_col entries (preserving first occurrence)
+  out_cols <- vapply(genes, function(g) g$output_col, character(1))
+  if (anyDuplicated(out_cols) > 0L) {
+    keep_u <- !duplicated(out_cols)
+    genes <- genes[keep_u]
+    out_cols <- out_cols[keep_u]
+    n_g <- length(genes)
+  }
+
+  # Fast O(G) verification pass when genes are already in valid topological order
+  avail_fast <- original_cols
+  already_sorted <- TRUE
+  for (i in seq_len(n_g)) {
+    if (!all(genes[[i]]$input_cols %in% avail_fast)) {
+      already_sorted <- FALSE
+      break
+    }
+    avail_fast <- c(avail_fast, out_cols[i])
+  }
+  if (already_sorted) return(genes)
+
   available <- original_cols
-  sorted_genes <- list()
-  remaining_genes <- genes
-  
-  made_progress <- TRUE
-  while (length(remaining_genes) > 0 && made_progress) {
+  sorted_genes <- vector("list", n_g)
+  n_sorted <- 0L
+  rem_idx <- seq_len(n_g)
+
+  while (length(rem_idx) > 0L) {
     made_progress <- FALSE
-    keep_indices <- c()
-    for (i in seq_along(remaining_genes)) {
-      gene <- remaining_genes[[i]]
+    keep_mask <- logical(length(rem_idx))
+    for (k in seq_along(rem_idx)) {
+      idx <- rem_idx[k]
+      gene <- genes[[idx]]
       if (all(gene$input_cols %in% available)) {
-        sorted_genes <- c(sorted_genes, list(gene))
-        available <- c(available, gene$output_col)
+        n_sorted <- n_sorted + 1L
+        sorted_genes[[n_sorted]] <- gene
+        available <- c(available, out_cols[idx])
         made_progress <- TRUE
       } else {
-        keep_indices <- c(keep_indices, i)
+        keep_mask[k] <- TRUE
       }
     }
-    remaining_genes <- remaining_genes[keep_indices]
+    if (!made_progress) break
+    rem_idx <- rem_idx[keep_mask]
   }
-  
-  sorted_genes
+
+  if (n_sorted == 0L) list() else sorted_genes[seq_len(n_sorted)]
+}
+
+#' Prune Any Global-Unsupervised-Input Genes Tainted by Supervised Ancestors
+#'
+#' Ensures crossover or gene pooling never feeds a supervised/tainted derived
+#' column into a transformer requiring strictly untainted inputs, dropping any
+#' orphaned downstream dependents as well.
+#'
+#' @param genes Topologically sorted list of gene objects.
+#' @param original_cols Character vector of base dataset columns.
+#' @return Filtered, topologically valid list of gene objects.
+#' @noRd
+.prune_tainted_unsupervised_genes <- function(genes, original_cols) {
+  if (length(genes) == 0L) return(genes)
+  tainted_cols <- character(0)
+  kept <- vector("list", length(genes))
+  n_kept <- 0L
+  dropped_any <- FALSE
+  for (i in seq_along(genes)) {
+    g <- genes[[i]]
+    in_tainted <- any(g$input_cols %in% tainted_cols)
+    if (in_tainted && .requires_unsupervised_inputs(g$transformer_name)) {
+      dropped_any <- TRUE
+      next
+    }
+    n_kept <- n_kept + 1L
+    kept[[n_kept]] <- g
+    if ((is_supervised_transformer(g) || in_tainted) && !is.null(g$output_col) && nzchar(g$output_col)) {
+      tainted_cols <- c(tainted_cols, g$output_col)
+    }
+  }
+  if (!dropped_any) return(genes)
+  if (n_kept == 0L) return(list())
+  topological_sort_genes(kept[seq_len(n_kept)], original_cols)
 }
 
 #' Compute Shared Sibling Key for Multi-Component Genes

@@ -16,24 +16,70 @@
 .target_strata <- function(y, n_bins = 10L) {
   n <- length(y)
   if (n <= 1L) return(factor(rep(1L, n)))
-  u_vals <- unique(y[!is.na(y)])
-  if (length(u_vals) <= 1L) return(factor(rep(1L, n)))
-  if (!is.numeric(y) || length(u_vals) <= 10L) {
+
+  if (is.factor(y)) {
+    has_na <- anyNA(y)
+    tab <- tabulate(as.integer(y), nbins = nlevels(y))
+    n_present <- sum(tab > 0L)
+    if (n_present <= 1L && !has_na) return(factor(rep(1L, n)))
+    if (n_present < nlevels(y)) y <- droplevels(y)
+    if (has_na) {
+      yf <- addNA(y, ifany = TRUE)
+      lv <- levels(yf)
+      lv[is.na(lv)] <- ".NA_STRATUM"
+      levels(yf) <- lv
+      return(yf)
+    }
+    return(y)
+  }
+
+  if (!is.numeric(y)) {
+    u_vals <- unique(y[!is.na(y)])
+    if (length(u_vals) <= 1L) return(factor(rep(1L, n)))
     fac <- as.character(y)
-    fac[is.na(fac)] <- ".NA_STRATUM"
+    if (anyNA(fac)) fac[is.na(fac)] <- ".NA_STRATUM"
     return(as.factor(fac))
   }
+
+  # Numeric target: fast prefix probe avoids hashing 500k+ continuous doubles
+  is_low_card <- TRUE
+  if (n > 256L) {
+    head_v <- y[seq_len(256L)]
+    if (length(unique(head_v[!is.na(head_v)])) > 10L) {
+      is_low_card <- FALSE
+    }
+  }
+  if (is_low_card) {
+    u_vals <- unique(y[!is.na(y)])
+    if (length(u_vals) <= 1L) return(factor(rep(1L, n)))
+    if (length(u_vals) <= 10L) {
+      fac <- as.character(y)
+      if (anyNA(fac)) fac[is.na(fac)] <- ".NA_STRATUM"
+      return(as.factor(fac))
+    }
+  }
+
   valid <- !is.na(y) & is.finite(y)
   n_valid <- sum(valid)
   b <- as.integer(min(as.integer(n_bins), max(2L, floor(n_valid / 5L))))
   if (b <= 1L || n_valid <= 2L) return(factor(rep(1L, n)))
-  bins <- integer(n)
-  r <- rank(y[valid], ties.method = "first")
-  bins[valid] <- as.integer(ceiling(r / n_valid * b))
-  bins[bins < 1L] <- 1L
-  bins[bins > b] <- b
-  if (any(!valid)) bins[!valid] <- b + 1L
-  as.factor(bins)
+
+  y_val <- if (n_valid == n) y else y[valid]
+  ord <- order(y_val, method = "radix")
+  r <- integer(n_valid)
+  r[ord] <- seq_len(n_valid)
+  bins_v <- as.integer(ceiling(r / n_valid * b))
+  bins_v[bins_v < 1L] <- 1L
+  bins_v[bins_v > b] <- b
+
+  if (n_valid == n) {
+    structure(bins_v, levels = as.character(seq_len(b)), class = "factor")
+  } else {
+    bins <- integer(n)
+    bins[valid] <- bins_v
+    bins[!valid] <- b + 1L
+    structure(bins, levels = as.character(seq_len(b + 1L)), class = "factor")
+  }
 }
 
 #' Allocate integer counts across strata using Hamilton's largest-remainder method
@@ -155,8 +201,8 @@ stratified_split <- function(y, ratio, group = NULL, weights = NULL) {
 
   strata <- .target_strata(y, n_bins = 10L)
   levels_y <- levels(strata)
-  lvl_indices <- lapply(levels_y, function(lvl) which(strata == lvl))
-  lvl_sizes <- vapply(lvl_indices, length, integer(1))
+  lvl_indices <- split(seq_len(n), strata)
+  lvl_sizes <- lengths(lvl_indices)
 
   train_quotas <- .hamilton_quota(lvl_sizes, n_train_total)
   rem_sizes <- lvl_sizes - train_quotas
@@ -230,10 +276,15 @@ stratified_split <- function(y, ratio, group = NULL, weights = NULL) {
                             target_col = NULL, task = NULL,
                             shuffle_groups = FALSE) {
   n <- nrow(data)
+  if (n == 0L) return(integer(0))
+  k_eff <- min(as.integer(cv_folds), n)
+  if (k_eff <= 1L) return(rep(1L, n))
   if (strategy == "time") {
-    ord <- order(data[[time_col]], method = "radix")
+    t_vec <- data[[time_col]]
+    if (inherits(t_vec, "POSIXlt")) t_vec <- as.POSIXct(t_vec)
+    ord <- order(t_vec, method = "radix")
     f <- integer(n)
-    f[ord] <- as.integer(cut(seq_len(n), breaks = cv_folds, labels = FALSE))
+    f[ord] <- as.integer(cut(seq_len(n), breaks = k_eff, labels = FALSE))
     return(f)
   }
   if (strategy %in% c("group", "stratified_group")) {
@@ -245,7 +296,9 @@ stratified_split <- function(y, ratio, group = NULL, weights = NULL) {
     fold_load <- integer(cv_folds)
     gfold <- integer(n_g)
     g_order <- if (isTRUE(shuffle_groups) && n_g > 1L) {
-      order(gsizes, sample.int(n_g), decreasing = TRUE)
+      # Jitter ordering across distinct group sizes while keeping min-load placement
+      # so confirm_top_k Split-2 creates genuinely independent group folds
+      order(gsizes * stats::runif(n_g, 0.75, 1.25), sample.int(n_g), decreasing = TRUE)
     } else {
       order(gsizes, decreasing = TRUE)
     }
@@ -360,16 +413,16 @@ stratified_kfold_ids <- function(y, k, task = "regression") {
   n <- length(y)
   if (k <= 1L || n <= 1L) return(rep(1L, n))
   strata <- if (task %in% c("classification", "multiclass")) {
-    as.factor(y)
+    if (is.factor(y) && !anyNA(y)) y else .target_strata(y, n_bins = 10L)
   } else {
     .target_strata(y, n_bins = min(20L, max(2L, floor(n / max(5L, 2L * k)))))
   }
   fid <- integer(n)
-  # Randomize initial fold offset per stratum so strata whose size is not divisible by k
+  lvl_indices <- split(seq_len(n), strata)
+  # Advance fold offset per stratum so strata whose size is not divisible by k
   # distribute remainder items evenly across all k folds
   rem_offset <- 0L
-  for (lv in levels(strata)) {
-    ids <- which(strata == lv)
+  for (ids in lvl_indices) {
     m <- length(ids)
     if (m > 0L) {
       shuffled <- if (m == 1L) ids else sample(ids)
@@ -427,8 +480,16 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     n_te_sub <- min(n_te, 50000L)
     tr_sub_idx <- if (n_tr > n_tr_sub) as.integer(round(seq.int(1, n_tr, length.out = n_tr_sub))) else seq_len(n_tr)
     te_sub_idx <- if (n_te > n_te_sub) as.integer(round(seq.int(1, n_te, length.out = n_te_sub))) else seq_len(n_te)
-    tr_work <- data.table::as.data.table(train_data)[tr_sub_idx, shared_cols, with = FALSE]
-    te_work <- data.table::as.data.table(test_data)[te_sub_idx, shared_cols, with = FALSE]
+    tr_work <- if (data.table::is.data.table(train_data)) {
+      train_data[tr_sub_idx, shared_cols, with = FALSE]
+    } else {
+      train_data[tr_sub_idx, shared_cols, drop = FALSE]
+    }
+    te_work <- if (data.table::is.data.table(test_data)) {
+      test_data[te_sub_idx, shared_cols, with = FALSE]
+    } else {
+      test_data[te_sub_idx, shared_cols, drop = FALSE]
+    }
   } else {
     tr_work <- train_data
     te_work <- test_data
@@ -454,17 +515,35 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
   for (col in shared_cols) {
     v_tr <- tr_work[[col]]
     v_te <- te_work[[col]]
-    is_num_col <- is.numeric(v_tr) || is.numeric(v_te) || inherits(v_tr, c("Date", "POSIXt"))
+    is_num_col <- is.numeric(v_tr) || is.numeric(v_te) ||
+      (is.logical(v_tr) && is.logical(v_te)) ||
+      inherits(v_tr, c("Date", "POSIXt"))
     if (is_num_col) {
-      vec <- c(as.numeric(v_tr), as.numeric(v_te))
+      vec <- c(suppressWarnings(as.numeric(v_tr)), suppressWarnings(as.numeric(v_te)))
       cat_keys <- NULL
       cat_rates <- NULL
     } else {
-      c_all <- c(as.character(v_tr), as.character(v_te))
-      c_all[is.na(c_all)] <- ".NA"
-      u_c <- unique(c_all)
-      m_c <- match(c_all, u_c)
-      K_u <- length(u_c)
+      if (is.factor(v_tr) && is.factor(v_te)) {
+        lv_tr <- levels(v_tr)
+        lv_te <- levels(v_te)
+        u_lv <- unique(c(lv_tr, lv_te))
+        has_na_cat <- anyNA(v_tr) || anyNA(v_te)
+        u_c <- if (has_na_cat) c(u_lv, ".NA") else u_lv
+        K_u <- length(u_c)
+        map_tr <- match(lv_tr, u_c)[as.integer(v_tr)]
+        map_te <- match(lv_te, u_c)[as.integer(v_te)]
+        if (has_na_cat) {
+          if (anyNA(map_tr)) map_tr[is.na(map_tr)] <- K_u
+          if (anyNA(map_te)) map_te[is.na(map_te)] <- K_u
+        }
+        m_c <- c(map_tr, map_te)
+      } else {
+        c_all <- c(as.character(v_tr), as.character(v_te))
+        c_all[is.na(c_all)] <- ".NA"
+        u_c <- unique(c_all)
+        m_c <- match(c_all, u_c)
+        K_u <- length(u_c)
+      }
       vec <- numeric(n_tot)
       for (f in 1:3) {
         tr_f <- tr_mask_f[[f]]
@@ -491,8 +570,8 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     } else {
       z <- pmin(pmax((vec - mu) / s, -10.0), 10.0)
       x_list[[col]] <- z
-      # Mann-Whitney U statistic for single-feature drift AUC
-      r_sum <- sum(rank(z, ties.method = "average")[(n_w_tr + 1L):n_tot])
+      # Mann-Whitney U statistic via C radix rank for single-feature drift AUC
+      r_sum <- sum(data.table::frankv(z, ties.method = "average")[(n_w_tr + 1L):n_tot])
       u_stat <- r_sum - (as.numeric(n_w_te) * (as.numeric(n_w_te) + 1.0)) / 2.0
       auc_raw <- u_stat / (as.numeric(n_w_tr) * as.numeric(n_w_te))
       feat_aucs[[col]] <- max(auc_raw, 1.0 - auc_raw)
@@ -533,8 +612,8 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     oof_pred[va_f] <- as.numeric(X[va_f, , drop = FALSE] %*% beta)
   }
 
-  # Compute OOF adversarial ROC-AUC
-  r_all <- rank(oof_pred, ties.method = "average")
+  # Compute OOF adversarial ROC-AUC via C radix rank
+  r_all <- data.table::frankv(oof_pred, ties.method = "average")
   u_oof <- sum(r_all[(n_w_tr + 1L):n_tot]) - (as.numeric(n_w_te) * (as.numeric(n_w_te) + 1.0)) / 2.0
   adv_auc <- u_oof / (as.numeric(n_w_tr) * as.numeric(n_w_te))
   if (!is.finite(adv_auc)) adv_auc <- 0.5
@@ -548,7 +627,15 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
       sp <- col_specs[[col]]
       raw_c <- train_data[[col]]
       if (sp$is_num) {
-        v_full <- as.numeric(raw_c)
+        v_full <- suppressWarnings(as.numeric(raw_c))
+      } else if (is.factor(raw_c)) {
+        lvl_rates <- sp$cat_rates[match(levels(raw_c), sp$cat_keys)]
+        v_full <- lvl_rates[as.integer(raw_c)]
+        if (anyNA(raw_c)) {
+          na_pos <- match(".NA", sp$cat_keys)
+          na_rate <- if (!is.na(na_pos)) sp$cat_rates[na_pos] else sp$mu
+          v_full[is.na(raw_c)] <- na_rate
+        }
       } else {
         ch_full <- as.character(raw_c)
         ch_full[is.na(ch_full)] <- ".NA"
@@ -643,7 +730,9 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
       if (is.null(time_col) || length(time_col) != 1L || !time_col %in% names(data)) {
         stop("'cv_strategy = \"time\"' requires 'time_col' to name an existing column in 'data'.")
       }
-      ord <- order(data[[time_col]], method = "radix")
+      t_vec <- data[[time_col]]
+      if (inherits(t_vec, "POSIXlt")) t_vec <- as.POSIXct(t_vec)
+      ord <- order(t_vec, method = "radix")
       return(utils::tail(ord, max_rows))
     }
 
@@ -664,13 +753,13 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
       all(is.finite(eff_w)) && any(eff_w > 0) && stats::sd(eff_w) > 1e-9
 
     if (cv_strategy %in% c("group", "stratified_group") || has_group) {
-      g_chr <- as.character(data[[group_col]])
-      g_chr[is.na(g_chr)] <- ".NA_GROUP"
-      grp_split <- split(seq_len(n), g_chr)
-      n_grp <- length(grp_split)
-      grp_sz <- lengths(grp_split)
+      g_raw <- data[[group_col]]
+      ux_g <- unique(g_raw)
+      g_id <- match(g_raw, ux_g)
+      n_grp <- length(ux_g)
+      grp_sz <- tabulate(g_id, nbins = n_grp)
       grp_w <- if (use_w) {
-        vapply(grp_split, function(rows) mean(pmax(1e-9, eff_w[rows])), numeric(1L))
+        as.numeric(rowsum(pmax(1e-9, eff_w), g_id, reorder = FALSE)) / pmax(1L, grp_sz)
       } else {
         rep(1.0, n_grp)
       }
@@ -687,30 +776,42 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
         }
       }
 
+      # Precompute integer class mapping & group x class count matrix in a single C tabulate pass
+      u_cls <- NULL
+      cls_idx <- NULL
+      grp_cls_cnt <- NULL
+      if (task %in% c("classification", "multiclass")) {
+        if (is.factor(y) && !anyNA(y)) {
+          u_cls <- levels(y)
+          cls_idx <- as.integer(y)
+        } else {
+          y_chr <- as.character(y)
+          if (anyNA(y_chr)) y_chr[is.na(y_chr)] <- ".NA_STRATUM"
+          u_cls <- unique(y_chr)
+          cls_idx <- match(y_chr, u_cls)
+        }
+        n_cls <- length(u_cls)
+        grp_cls_cnt <- matrix(
+          tabulate((cls_idx - 1L) * n_grp + g_id, nbins = n_grp * n_cls),
+          nrow = n_grp, ncol = n_cls
+        )
+      }
+
       # Preserve rare minority classes up to min_minority_count using whole groups
       if (task %in% c("classification", "multiclass") &&
           is.numeric(min_minority_count) && length(min_minority_count) == 1L &&
           !is.na(min_minority_count) && min_minority_count > 0) {
-        y_chr <- as.character(y)
-        y_chr[is.na(y_chr)] <- ".NA_STRATUM"
-        u_cls <- unique(y_chr)
-        cls_idx <- match(y_chr, u_cls)
-        cls_cnt <- tabulate(cls_idx, nbins = length(u_cls))
+        cls_cnt <- colSums(grp_cls_cnt)
         min_req <- pmin(cls_cnt, as.integer(min_minority_count))
         rare_cls_ids <- which((cls_cnt * (max_rows / n)) < min_req)
         if (length(rare_cls_ids) > 0L) {
           rare_cls_ids <- rare_cls_ids[order(cls_cnt[rare_cls_ids])]
-          grp_cls_cnt <- matrix(0L, nrow = n_grp, ncol = length(u_cls))
-          for (gi in seq_len(n_grp)) {
-            grp_cls_cnt[gi, ] <- tabulate(cls_idx[grp_split[[gi]]], nbins = length(u_cls))
-          }
           cur_cnt <- integer(length(u_cls))
           rare_cap <- as.integer(floor(0.5 * max_rows))
           for (rc in rare_cls_ids) {
             if (cur_cnt[rc] >= min_req[rc] || kept_rows >= rare_cap) next
             rc_cands <- which(!chosen_grp & grp_cls_cnt[, rc] > 0L)
             if (length(rc_cands) == 0L) next
-            # Order weighted or uniform; prefer groups with target rare class
             rc_ord <- if (use_w) {
               rc_cands[sample.int(length(rc_cands), size = length(rc_cands), replace = FALSE,
                                   prob = pmax(1e-9, grp_w[rc_cands] * grp_cls_cnt[rc_cands, rc]))]
@@ -729,22 +830,20 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
         }
       }
 
-      # Fill remaining budget across whole groups using dominant group stratum + adversarial weights
+      # Fill remaining budget across whole groups using vectorized dominant group stratum + adversarial weights
       rem_cands <- which(!chosen_grp)
       if (length(rem_cands) > 0L && kept_rows < max_rows) {
         if (task %in% c("classification", "multiclass")) {
-          y_chr <- as.character(y)
-          y_chr[is.na(y_chr)] <- ".NA_STRATUM"
-          grp_st <- vapply(grp_split[rem_cands], function(rows) {
-            tb <- table(y_chr[rows])
-            names(tb)[which.max(tb)]
-          }, character(1L))
+          dom_col <- max.col(grp_cls_cnt[rem_cands, , drop = FALSE], ties.method = "first")
+          grp_st <- u_cls[dom_col]
         } else {
-          grp_means <- vapply(grp_split[rem_cands], function(rows) {
-            v <- suppressWarnings(as.numeric(y[rows]))
-            fin <- v[is.finite(v)]
-            if (length(fin) > 0L) mean(fin) else 0.0
-          }, numeric(1L))
+          y_num <- suppressWarnings(as.numeric(y))
+          fin <- is.finite(y_num)
+          y_clean <- ifelse(fin, y_num, 0.0)
+          g_sum <- as.numeric(rowsum(y_clean, g_id, reorder = FALSE))
+          g_cnt <- tabulate(g_id[fin], nbins = n_grp)
+          grp_means_all <- ifelse(g_cnt > 0L, g_sum / g_cnt, 0.0)
+          grp_means <- grp_means_all[rem_cands]
           qs <- unique(stats::quantile(grp_means, probs = seq(0, 1, length.out = 6L), na.rm = TRUE, names = FALSE))
           grp_st <- if (length(qs) >= 2L) {
             as.character(cut(grp_means, breaks = qs, include.lowest = TRUE, labels = FALSE))
@@ -787,39 +886,62 @@ subsample_for_discovery <- function(data, target_col, max_rows = 200000L,
       if (!any(chosen_grp)) {
         chosen_grp[sample.int(n_grp, 1L, prob = if (use_w) pmax(1e-9, grp_w) else NULL)] <- TRUE
       }
-      return(sort(unlist(grp_split[chosen_grp], use.names = FALSE)))
+      return(which(chosen_grp[g_id]))
     }
 
     # Rule 3 & 4: Stratified / quantile sampling + rare-class floor + adversarial shift weights
     strata <- if (task %in% c("classification", "multiclass")) {
-      fac <- as.character(y)
-      fac[is.na(fac)] <- ".NA_STRATUM"
-      as.factor(fac)
+      .target_strata(y, n_bins = 10L)
     } else {
       .target_strata(y, n_bins = 10L)
     }
 
     levels_y <- levels(strata)
-    lvl_indices <- lapply(levels_y, function(lvl) which(strata == lvl))
-    lvl_sizes <- vapply(lvl_indices, length, integer(1L))
+    lvl_indices <- split(seq_len(n), strata)
+    lvl_sizes <- lengths(lvl_indices)
     quotas <- .hamilton_quota(lvl_sizes, max_rows)
 
     if (task %in% c("classification", "multiclass") &&
         is.numeric(min_minority_count) && length(min_minority_count) == 1L &&
         !is.na(min_minority_count) && min_minority_count > 0) {
       min_floor <- pmin(lvl_sizes, as.integer(min_minority_count))
-      is_rare <- quotas < min_floor
-      if (any(is_rare) && any(!is_rare)) {
-        rare_cap <- as.integer(floor(0.5 * max_rows))
-        rare_targets <- min_floor[is_rare]
-        if (sum(rare_targets) > rare_cap && rare_cap > 0L) {
-          rare_targets <- .hamilton_quota(rare_targets, rare_cap)
+      deficit <- pmax(0L, min_floor - quotas)
+      surplus <- pmax(0L, quotas - min_floor)
+      rare_cap <- as.integer(floor(0.5 * max_rows))
+      transfer <- min(sum(deficit), sum(surplus), rare_cap)
+      if (transfer > 0L) {
+        r_idx <- which(deficit > 0L)
+        q_r <- quotas[r_idx]
+        cap_r <- min_floor[r_idx]
+        add_q <- integer(length(quotas))
+        if (transfer >= sum(deficit[r_idx])) {
+          add_q[r_idx] <- deficit[r_idx]
+        } else {
+          lo <- as.numeric(min(q_r))
+          hi <- as.numeric(max(cap_r))
+          for (it in 1:40) {
+            mid <- 0.5 * (lo + hi)
+            if (sum(pmin(cap_r, pmax(q_r, mid)) - q_r) < transfer) lo <- mid else hi <- mid
+          }
+          exact_add <- pmin(cap_r, pmax(q_r, 0.5 * (lo + hi))) - q_r
+          add_r <- pmin(cap_r - q_r, as.integer(floor(exact_add)))
+          rem <- as.integer(transfer - sum(add_r))
+          if (rem > 0L) {
+            frac <- exact_add - add_r
+            frac[add_r >= (cap_r - q_r)] <- -1.0
+            ord_r <- order(-frac, q_r + add_r)
+            for (oi in ord_r) {
+              if (rem <= 0L) break
+              if (add_r[oi] < (cap_r[oi] - q_r[oi])) {
+                add_r[oi] <- add_r[oi] + 1L
+                rem <- rem - 1L
+              }
+            }
+          }
+          add_q[r_idx] <- add_r
         }
-        rem_budget <- max_rows - sum(rare_targets)
-        if (rem_budget > 0L && sum(lvl_sizes[!is_rare]) >= rem_budget) {
-          quotas[is_rare] <- rare_targets
-          quotas[!is_rare] <- .hamilton_quota(lvl_sizes[!is_rare], rem_budget)
-        }
+        sub_q <- .hamilton_quota(surplus, sum(add_q))
+        quotas <- quotas + add_q - sub_q
       }
     }
 

@@ -276,41 +276,47 @@ execute_island_migration <- function(migration_txs, pop_list, old_pop_list,
 
         data_differs <- row_split_islands || per_island_validation || evaluation_strategy == "metacv"
         eval_differs <- island_evaluators[src] != island_evaluators[dest]
+        same_base_eval <- identical(unwrap_evaluator(island_evaluators[src]), unwrap_evaluator(island_evaluators[dest]))
 
         if (data_differs || eval_differs) {
           if (data_differs) {
-            # Data partition differs: strip both fitness and transformer states to prevent cross-split leakage
+            # Data partition differs: strip both fitness and supervised transformer states to prevent cross-split leakage
             migrant_inds <- lapply(migrant_inds, strip_individual_state)
           } else {
             # Data partition is identical, only evaluator differs:
-            # Feature transformations are data-dependent and model-agnostic; preserve states and only reset fitness
+            # Feature transformations are data-dependent and model-agnostic; preserve states and clear model eval artifacts
+            migrant_inds <- lapply(migrant_inds, .clear_eval_artifacts)
+          }
+          if (eval_differs) {
             migrant_inds <- lapply(migrant_inds, function(ind) {
-              ind$fitness <- NA_real_
-              ind$raw_fitness <- NA_real_
-              ind$val_preds <- NULL
-              ind$y_val <- NULL
+              ind$best_iteration <- NULL
+              if (!same_base_eval) ind$best_params <- NULL
+              ind$evaluator <- island_evaluators[dest]
               ind
             })
           }
           eval_migrant <- evaluate_pop(migrant_inds, data, target_col, task, cv_folds, evaluation_strategy,
             split_ids_val,
-            if (row_split_islands || evaluation_strategy == "metacv") island_shared_splits[[dest]] else shared_splits,
+            if (data_differs) island_shared_splits[[dest]] else shared_splits,
             island_evaluators[dest],
             fold_ids,
             if (row_split_islands) island_shared_folds[[dest]] else shared_folds,
             shared_full,
-            if (row_split_islands || evaluation_strategy == "metacv") island_state_caches[[dest]] else state_cache,
-            if (row_split_islands || evaluation_strategy == "metacv") island_fitness_caches[[dest]] else fitness_cache,
+            if (data_differs) island_state_caches[[dest]] else state_cache,
+            if (data_differs) island_fitness_caches[[dest]] else fitness_cache,
             threads, verbose, island_best_fitness[dest],
             metric = metric, complexity_penalty = complexity_penalty,
             complexity_mode = complexity_mode,
             complexity_floor = complexity_floor,
             complexity_target = complexity_target,
             baseline_fitness = if (!is.null(island_baseline_inds[[dest]])) island_baseline_inds[[dest]]$fitness else baseline_ind$fitness,
-            n_samples = nrow(data), island = dest,
+            n_samples = if (!is.null(shared_full)) nrow(shared_full) else nrow(data), island = dest,
             ind_indices = worst_start:worst_end, ...
           )
           migrant_inds <- eval_migrant$pop
+        }
+        for (m_i in seq_along(migrant_inds)) {
+          migrant_inds[[m_i]]$evaluator <- island_evaluators[dest]
         }
 
         # Replace the worst individuals of the target population
@@ -324,6 +330,8 @@ execute_island_migration <- function(migration_txs, pop_list, old_pop_list,
 
         # Update best tracking immediately for destination island and global best
         new_dest_best <- pop_list[[dest]][[1]]
+        new_dest_best$evaluator <- island_evaluators[dest]
+        pop_list[[dest]][[1]] <- new_dest_best
         is_new_dest_best <- FALSE
         is_new_global_best <- FALSE
 
@@ -461,17 +469,21 @@ execute_island_migration <- function(migration_txs, pop_list, old_pop_list,
 
   # Re-sort all island populations descending by fitness so migrated elites participate in survivor selection & elitism
   for (k in seq_len(islands)) {
-    fitness_vals <- sapply(pop_list[[k]], function(ind) ind$fitness)
+    fitness_vals <- vapply(pop_list[[k]], function(ind) {
+      if (!is.null(ind$fitness) && !is.na(ind$fitness)) ind$fitness else -Inf
+    }, numeric(1))
     pop_list[[k]] <- pop_list[[k]][order(fitness_vals, decreasing = TRUE)]
     top_fit <- pop_list[[k]][[1]]$fitness
     if (!is.na(top_fit)) {
       if (is.na(island_best_fitness[k]) || top_fit > island_best_fitness[k]) {
+        pop_list[[k]][[1]]$evaluator <- island_evaluators[k]
         island_best_fitness[k] <- top_fit
         island_best_individual[[k]] <- pop_list[[k]][[1]]
         island_gens_without_improvement[k] <- 0
         island_improved_by_migration[k] <- TRUE
       }
       if (top_fit > global_best_fitness) {
+        pop_list[[k]][[1]]$evaluator <- island_evaluators[k]
         global_best_fitness <- top_fit
         global_best_individual <- pop_list[[k]][[1]]
         best_ind_source <- paste0("Island ", k)

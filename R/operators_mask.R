@@ -95,7 +95,7 @@ recalculate_mask <- function(ind, importances = numeric(0), temperature = 1.0, v
     ind$numeric_cols <- new_num
     ind$categorical_cols <- new_cat
     ind$datetime_cols <- new_date
-    ind$fitness <- NA_real_
+    ind <- .clear_eval_artifacts(ind)
     if (verbose) {
       message("  Recalculated active mask based on feature importances.")
     }
@@ -192,7 +192,7 @@ toggle_raw_feature <- function(ind, importances = numeric(0), temperature = 1.0,
   }
   
   if (length(toggled_active) > 0 || length(toggled_inactive) > 0) {
-    ind$fitness <- NA_real_
+    ind <- .clear_eval_artifacts(ind)
     if (verbose) {
       msg <- "    [Mutation] Toggled raw features:"
       if (length(toggled_active) > 0) {

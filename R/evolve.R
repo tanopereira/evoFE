@@ -549,8 +549,8 @@ evolve_features <- function(data, target_col, task = "classification",
   classes <- NULL
   num_class <- NULL
   if (task == "multiclass") {
-    target_factor <- as.factor(data[[target_col]])
-    classes <- levels(target_factor)
+    y_mc_col <- data[[target_col]]
+    classes <- if (is.factor(y_mc_col)) levels(y_mc_col) else levels(as.factor(y_mc_col))
     num_class <- length(classes)
   }
 
@@ -587,7 +587,7 @@ evolve_features <- function(data, target_col, task = "classification",
     }
   }
 
-  shared_full <- shallow_copy_dt(data.table::as.data.table(data))
+  shared_full <- NULL
 
   # Pre-calculate fixed CV folds or split IDs
   fold_ids <- NULL
@@ -598,6 +598,7 @@ evolve_features <- function(data, target_col, task = "classification",
   island_shared_folds <- NULL
 
   if (evaluation_strategy == "cv") {
+    shared_full <- shallow_copy_dt(data.table::as.data.table(data))
     if (!is.null(user_fold_ids)) {
       fold_ids <- as.integer(factor(user_fold_ids))
       cv_folds <- length(unique(fold_ids))
@@ -624,6 +625,7 @@ evolve_features <- function(data, target_col, task = "classification",
       shared_folds <- .build_shared_folds(data, fold_ids)
     }
   } else if (evaluation_strategy == "metacv") {
+    shared_full <- shallow_copy_dt(data.table::as.data.table(data))
     if (!is.null(user_fold_ids)) {
       fold_ids <- as.integer(factor(user_fold_ids))
       if (length(unique(fold_ids)) != islands) {
@@ -649,17 +651,34 @@ evolve_features <- function(data, target_col, task = "classification",
       split_ids_val <- split_ids
     }
 
+    has_split_holdout <- ("holdout" %in% split_ids_val)
+    non_ho_idx <- if (has_split_holdout) which(split_ids_val != "holdout") else NULL
+    shared_full <- if (has_split_holdout) {
+      shallow_copy_dt(data.table::as.data.table(data[non_ho_idx, ]))
+    } else {
+      shallow_copy_dt(data.table::as.data.table(data))
+    }
+
+    tag_split_rows <- function(dt_sub, orig_idx) {
+      if (has_split_holdout) {
+        data.table::setattr(dt_sub, ".row_id", match(orig_idx, non_ho_idx))
+        data.table::setattr(dt_sub, ".orig_row_id", orig_idx)
+      } else {
+        data.table::setattr(dt_sub, ".row_id", orig_idx)
+      }
+      dt_sub
+    }
+
     tr_idx <- which(split_ids_val == "train")
     va_idx <- which(split_ids_val == "val")
-    global_train_dt <- data.table::as.data.table(data[tr_idx, ])
-    global_val_dt   <- data.table::as.data.table(data[va_idx, ])
-    data.table::setattr(global_train_dt, ".row_id", tr_idx)
-    data.table::setattr(global_val_dt, ".row_id", va_idx)
+    global_train_dt <- tag_split_rows(data.table::as.data.table(data[tr_idx, ]), tr_idx)
+    global_val_dt   <- tag_split_rows(data.table::as.data.table(data[va_idx, ]), va_idx)
     global_holdout_dt <- NULL
-    if ("holdout" %in% split_ids_val) {
+    if (has_split_holdout) {
       ho_idx <- which(split_ids_val == "holdout")
       global_holdout_dt <- data.table::as.data.table(data[ho_idx, ])
       data.table::setattr(global_holdout_dt, ".row_id", ho_idx)
+      data.table::setattr(global_holdout_dt, ".orig_row_id", ho_idx)
     }
 
     if (row_split_islands) {
@@ -667,21 +686,37 @@ evolve_features <- function(data, target_col, task = "classification",
       train_indices <- sample(train_indices)
       split_indices <- split(train_indices, cut(seq_along(train_indices), islands, labels = FALSE))
       island_shared_splits <- list()
+      local_split_frac <- if (!is.null(split_ids)) {
+        sum(split_ids_val == "train") / max(1L, sum(split_ids_val %in% c("train", "val")))
+      } else {
+        split_ratio[1] / sum(split_ratio[1:2])
+      }
       for (j in seq_len(islands)) {
         if (per_island_validation) {
-          local_split_frac <- split_ratio[1] / sum(split_ratio[1:2])
-          n_j <- length(split_indices[[j]])
-          n_local_train <- max(1L, floor(local_split_frac * n_j))
-          local_train_idx <- split_indices[[j]][seq_len(n_local_train)]
-          local_val_idx <- split_indices[[j]][seq(n_local_train + 1L, n_j)]
-          tr_dt <- data.table::as.data.table(data[local_train_idx, ])
-          va_dt <- data.table::as.data.table(data[local_val_idx, ])
-          data.table::setattr(tr_dt, ".row_id", local_train_idx)
-          data.table::setattr(va_dt, ".row_id", local_val_idx)
+          idx_j <- split_indices[[j]]
+          n_j <- length(idx_j)
+          if (n_j >= 4L && task %in% c("classification", "multiclass")) {
+            loc_lbl <- stratified_split(data[[target_col]][idx_j], c(local_split_frac, 1 - local_split_frac))
+            local_train_idx <- idx_j[loc_lbl == "train"]
+            local_val_idx <- idx_j[loc_lbl == "val"]
+            if (length(local_train_idx) == 0L || length(local_val_idx) == 0L) {
+              n_local_train <- min(n_j - 1L, max(1L, floor(local_split_frac * n_j)))
+              local_train_idx <- idx_j[seq_len(n_local_train)]
+              local_val_idx <- idx_j[seq.int(n_local_train + 1L, n_j)]
+            }
+          } else if (n_j >= 2L) {
+            n_local_train <- min(n_j - 1L, max(1L, floor(local_split_frac * n_j)))
+            local_train_idx <- idx_j[seq_len(n_local_train)]
+            local_val_idx <- idx_j[seq.int(n_local_train + 1L, n_j)]
+          } else {
+            local_train_idx <- idx_j
+            local_val_idx <- idx_j
+          }
+          tr_dt <- tag_split_rows(data.table::as.data.table(data[local_train_idx, ]), local_train_idx)
+          va_dt <- tag_split_rows(data.table::as.data.table(data[local_val_idx, ]), local_val_idx)
           island_shared_splits[[j]] <- list(train = tr_dt, val = va_dt)
         } else {
-          tr_dt <- data.table::as.data.table(data[split_indices[[j]], ])
-          data.table::setattr(tr_dt, ".row_id", split_indices[[j]])
+          tr_dt <- tag_split_rows(data.table::as.data.table(data[split_indices[[j]], ]), split_indices[[j]])
           island_shared_splits[[j]] <- list(train = tr_dt, val = global_val_dt)
         }
         if (!is.null(global_holdout_dt)) {
@@ -701,6 +736,13 @@ evolve_features <- function(data, target_col, task = "classification",
       )
     }
   }
+  if (is.null(shared_full)) {
+    shared_full <- shallow_copy_dt(data.table::as.data.table(data))
+  }
+  if (!is.null(classes)) {
+    data.table::setattr(shared_full, ".target_classes", classes)
+  }
+  n_eval_samples <- nrow(shared_full)
 
   # Fitness and state caches
   fitness_cache <- new.env(hash = TRUE, parent = emptyenv())
@@ -870,7 +912,7 @@ evolve_features <- function(data, target_col, task = "classification",
       complexity_floor = complexity_floor,
       complexity_target = complexity_target,
       baseline_fitness = NULL, running_best_fitness = NULL,
-      n_samples = nrow(data), sd_penalty = 0, seed = seed,
+      n_samples = n_eval_samples, sd_penalty = 0, seed = seed,
       retain_fold_models = retain_gen0_folds, ...
     )
     baseline_ind$fold_sd <- 0.0
@@ -884,8 +926,10 @@ evolve_features <- function(data, target_col, task = "classification",
       message(sprintf("  Tested Individual 1 -> Fitness: %.4f", baseline_ind$fitness))
     }
 
-    recipe_str <- individual_to_recipe_string(baseline_ind)
-    cache_key <- digest::digest(paste0(evaluator_main, "::", recipe_str), algo = "md5", serialize = FALSE)
+    cache_key <- .make_fitness_cache_key(
+      baseline_ind, evaluator = evaluator_main, metric = metric,
+      target_transform = if (identical(task, "regression")) target_transform else "none"
+    )
     assign(cache_key, baseline_ind, envir = fitness_cache)
   } else {
     if (verbose) {
@@ -925,7 +969,7 @@ evolve_features <- function(data, target_col, task = "classification",
           task = task, cv_folds = cv_folds,
           evaluation_strategy = evaluation_strategy,
           split_ids = split_ids_val,
-          shared_splits = if (row_split_islands || evaluation_strategy == "metacv") island_shared_splits[[j]] else shared_splits,
+          shared_splits = if (row_split_islands || per_island_validation || evaluation_strategy == "metacv") island_shared_splits[[j]] else shared_splits,
           evaluator = eval_j,
           fold_ids = fold_ids,
           shared_folds = if (row_split_islands) island_shared_folds[[j]] else shared_folds,
@@ -937,22 +981,22 @@ evolve_features <- function(data, target_col, task = "classification",
           complexity_floor = complexity_floor,
           complexity_target = complexity_target,
           baseline_fitness = NULL, running_best_fitness = NULL,
-          n_samples = nrow(data), seed = seed, ...
+          n_samples = n_eval_samples, seed = seed, ...
         )
         local_baseline$evaluator <- eval_j
-        if (!row_split_islands && evaluation_strategy != "metacv") {
+        if (!row_split_islands && !per_island_validation && evaluation_strategy != "metacv") {
           evaluated_baselines[[eval_j]] <- local_baseline
         }
       }
       island_baseline_inds[[j]] <- local_baseline
-      local_recipe_str <- individual_to_recipe_string(local_baseline)
-      local_cache_key <- digest::digest(paste0(eval_j, "::", local_recipe_str), algo = "md5", serialize = FALSE)
-      assign(local_cache_key, local_baseline, envir = island_fitness_caches[[j]])
-
-      rec_key <- individual_to_cache_key(local_baseline)
-      cache_key_rec <- digest::digest(paste0(eval_j, "::", rec_key), algo = "md5", serialize = FALSE)
+      cache_key_rec <- .make_fitness_cache_key(
+        local_baseline, evaluator = eval_j, metric = metric,
+        target_transform = if (identical(task, "regression")) target_transform else "none"
+      )
       assign(cache_key_rec, local_baseline, envir = island_fitness_caches[[j]])
-      assign(cache_key_rec, local_baseline, envir = fitness_cache)
+      if (!row_split_islands && !per_island_validation && evaluation_strategy != "metacv") {
+        assign(cache_key_rec, local_baseline, envir = fitness_cache)
+      }
 
       if (verbose) {
         message(sprintf("  [Island %d Baseline] (%s) -> Fitness: %.4f", j, eval_j, local_baseline$fitness))
@@ -1124,10 +1168,11 @@ evolve_features <- function(data, target_col, task = "classification",
             complexity_target = complexity_target,
             baseline_fitness = baseline_ind$fitness,
             running_best_fitness = global_best_fitness,
-            n_samples = nrow(data)
+            n_samples = n_eval_samples
           ),
           resolved_cand$extra_args
         ))
+        ind$evaluator <- cand_eval
         if (verbose) {
           message(sprintf("  [Island %d] Global fitness: %.4f  Recipe: %s", j, ind$fitness, individual_to_recipe_string(ind)))
         }
@@ -1135,6 +1180,7 @@ evolve_features <- function(data, target_col, task = "classification",
       })
       tournament_fitness <- vapply(candidates, function(ind) ind$fitness, numeric(1))
       winner_idx <- which.max(tournament_fitness)
+      if (length(winner_idx) == 0L || is.na(winner_idx)) winner_idx <- 1L
       best_ind <- candidates[[winner_idx]]
       island_best_individual <- candidates
       best_ind_source <- paste0("Island ", winner_idx)
@@ -1150,7 +1196,7 @@ evolve_features <- function(data, target_col, task = "classification",
         ind_j$fitness <- NA_real_
         cand_eval <- if (!is.null(ind_j$evaluator)) ind_j$evaluator else island_evaluators[j]
         resolved_cand <- resolve_tuned_evaluator(cand_eval, ind_j$best_params, list(...))
-        do.call(evaluate_fitness, .merge_call_args(
+        res_j <- do.call(evaluate_fitness, .merge_call_args(
           list(
             ind_j, data = data, target_col = target_col,
             task = task, cv_folds = cv_folds,
@@ -1167,12 +1213,15 @@ evolve_features <- function(data, target_col, task = "classification",
             complexity_target = complexity_target,
             baseline_fitness = baseline_ind$fitness,
             running_best_fitness = global_best_fitness,
-            n_samples = nrow(data)
+            n_samples = n_eval_samples
           ),
           resolved_cand$extra_args
         ))
+        res_j$evaluator <- cand_eval
+        res_j
       })
-      winner_idx <- which.max(sapply(island_best_individual, function(ind) ind$fitness))
+      winner_idx <- which.max(vapply(island_best_individual, function(ind) ind$fitness, numeric(1)))
+      if (length(winner_idx) == 0L || is.na(winner_idx)) winner_idx <- 1L
       best_ind <- island_best_individual[[winner_idx]]
       best_ind_source <- paste0("Island ", winner_idx)
       if (verbose) {
@@ -1305,8 +1354,27 @@ evolve_features <- function(data, target_col, task = "classification",
             best_ind <- isl_pool_res$best_ind
             winner_idx <- j
             best_ind_source <- paste0("Island ", j, " (Pooled)")
-            oof_preds <- isl_pool_res$oof_preds
+            if (evaluation_strategy != "metacv") {
+              oof_preds <- isl_pool_res$oof_preds
+            } else if (identical(metacv_selection, "tournament") &&
+                       !is.null(isl_pool_res$oof_preds) &&
+                       NROW(isl_pool_res$oof_preds) == nrow(data)) {
+              oof_preds <- isl_pool_res$oof_preds
+            }
           }
+        }
+      }
+      if (any_adopted && evaluation_strategy == "metacv") {
+        oof_res_pool <- stitch_metacv_oof_predictions(
+          island_best_individual = island_best_individual,
+          fold_ids = fold_ids, data = data, target_col = target_col,
+          task = task, metric = metric, num_class = num_class, classes = classes,
+          threads = threads
+        )
+        metacv_island_oof_preds <- oof_res_pool$metacv_island_oof_preds
+        ensemble_oof_fitness <- oof_res_pool$ensemble_oof_fitness
+        if (!identical(metacv_selection, "tournament")) {
+          oof_preds <- metacv_island_oof_preds
         }
       }
       if (isTRUE(record)) {
@@ -1413,7 +1481,8 @@ evolve_features <- function(data, target_col, task = "classification",
         if (exists("candidates") && !is.null(candidates)) candidates else list()
       )
       conf_res <- confirm_top_k_candidates(
-        confirm_top_k = confirm_top_k, best_ind = best_ind, pop = pop,
+        confirm_top_k = confirm_top_k, best_ind = best_ind,
+        pop = if (row_split_islands) NULL else pop,
         island_best_individual = if (exists("island_best_individual")) island_best_individual else NULL,
         extra_candidates = extra_cands_pool, data = data, target_col = target_col,
         task = task, cv_folds = cv_folds, cv_strategy = cv_strategy,
@@ -1525,14 +1594,12 @@ evolve_features <- function(data, target_col, task = "classification",
   res_full <- NULL
 
   if (isTRUE(train_final_model) || isTRUE(record) || .individual_needs_state_fit(best_ind)) {
-    train_full_dt <- if (evaluation_strategy == "split" && !is.null(split_ids_val) && "holdout" %in% split_ids_val) {
-      tr_ho_idx <- which(split_ids_val != "holdout")
-      tr_ho_dt <- data.table::as.data.table(data[tr_ho_idx, ])
-      data.table::setattr(tr_ho_dt, ".row_id", tr_ho_idx)
-      tr_ho_dt
+    tr_ho_idx <- if (evaluation_strategy == "split" && !is.null(split_ids_val) && "holdout" %in% split_ids_val) {
+      which(split_ids_val != "holdout")
     } else {
-      shallow_copy_dt(shared_full)
+      NULL
     }
+    train_full_dt <- shallow_copy_dt(shared_full)
     res_full <- apply_individual(best_ind, train_full_dt, NULL, target_col,
                                  state_cache = state_cache, full_data = shared_full,
                                  validate_genes = FALSE)
@@ -1675,7 +1742,7 @@ evolve_features <- function(data, target_col, task = "classification",
           preds_conf <- format_multiclass_predictions(preds_conf, classes)
           conf_fitness <- compute_metric(y_conf_enc, preds_conf, task, metric, num_class, threads = threads)
         } else if (task == "classification") {
-          y_conf_enc <- encode_binary_target(y_conf)
+          y_conf_enc <- .encode_binary_target_pair(data[[target_col]], y_conf)$val
           conf_fitness <- compute_metric(y_conf_enc, preds_conf, task, metric, threads = threads)
         } else {
           conf_fitness <- compute_metric(y_conf, preds_conf, task, metric, threads = threads)
@@ -1822,6 +1889,8 @@ evolve_features <- function(data, target_col, task = "classification",
     adversarial_auc = if (!is.null(adv_info)) adv_info$adversarial_auc else NULL,
     drifting_features = if (!is.null(adv_info)) adv_info$drifting_features else NULL,
     cv_strategy = cv_strategy,
+    group_col = group_col,
+    time_col = time_col,
     evaluation_strategy = evaluation_strategy,
     metacv_selection = if (evaluation_strategy == "metacv") metacv_selection else NULL,
     fold_ids = if (evaluation_strategy %in% c("cv", "metacv")) fold_ids else NULL,
