@@ -85,24 +85,25 @@ public:
                std::vector<Eigen::MatrixXf>& cache_Z,
                std::vector<Eigen::MatrixXf>& cache_Theta,
                bool save_cache) const {
+    (void)save_cache;
     int B = static_cast<int>(x.rows());
     constexpr float TWO_PI_F = static_cast<float>(2.0 * M_PI);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 8192u)
+#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 16384u)
 #endif
     for (int j = 0; j < n_features; ++j) {
       int out_col_start = j * (1 + d_proj);
-      const float* x_col = x.col(j).data();
-      std::memcpy(E.col(out_col_start).data(), x_col, B * sizeof(float));
+      const float* __restrict__ x_col = x.col(j).data();
+      std::memcpy(E.col(out_col_start).data(), x_col, static_cast<size_t>(B) * sizeof(float));
 
-      const float* om_col = omega.val.col(j).data();
-      const float* bp_col = b_phase.val.col(j).data();
+      const float* __restrict__ om_col = omega.val.col(j).data();
+      const float* __restrict__ bp_col = b_phase.val.col(j).data();
       // 1. Theta = 2*pi * x_j * omega_j + b_j and Z = cos(Theta)
       for (int k = 0; k < k_freq; ++k) {
-        float two_pi_om = TWO_PI_F * om_col[k];
-        float b_ph = bp_col[k];
-        float* th_col = cache_Theta[j].col(k).data();
+        const float two_pi_om = TWO_PI_F * om_col[k];
+        const float b_ph = bp_col[k];
+        float* __restrict__ th_col = cache_Theta[j].col(k).data();
         for (int i = 0; i < B; ++i) {
           th_col[i] = two_pi_om * x_col[i] + b_ph;
         }
@@ -115,19 +116,45 @@ public:
         }
       }
 
-      // 2. Fused U = Z * W_j + beta_j (zero sgemm, zero OpenMP lock contention)
-      const float* bt_col = beta_proj.val.col(j).data();
-      for (int c = 0; c < d_proj; ++c) {
-        float b_val = bt_col[c];
-        float* out_col = E.col(out_col_start + 1 + c).data();
+      // 2. Register-fused U = Z * W_j + beta_j (streams cache_Z once when d_proj == 4)
+      const float* __restrict__ bt_col = beta_proj.val.col(j).data();
+      if (d_proj == 4) {
+        float* __restrict__ out0 = E.col(out_col_start + 1).data();
+        float* __restrict__ out1 = E.col(out_col_start + 2).data();
+        float* __restrict__ out2 = E.col(out_col_start + 3).data();
+        float* __restrict__ out3 = E.col(out_col_start + 4).data();
+        const float b0 = bt_col[0], b1 = bt_col[1], b2 = bt_col[2], b3 = bt_col[3];
         for (int i = 0; i < B; ++i) {
-          out_col[i] = b_val;
+          out0[i] = b0;
+          out1[i] = b1;
+          out2[i] = b2;
+          out3[i] = b3;
         }
+        const Eigen::MatrixXf& Wj = W_proj[j].val;
         for (int k = 0; k < k_freq; ++k) {
-          float w_val = W_proj[j].val(k, c);
-          const float* z_col = cache_Z[j].col(k).data();
+          const float w0 = Wj(k, 0), w1 = Wj(k, 1), w2 = Wj(k, 2), w3 = Wj(k, 3);
+          const float* __restrict__ z_col = cache_Z[j].col(k).data();
           for (int i = 0; i < B; ++i) {
-            out_col[i] += w_val * z_col[i];
+            const float z = z_col[i];
+            out0[i] += w0 * z;
+            out1[i] += w1 * z;
+            out2[i] += w2 * z;
+            out3[i] += w3 * z;
+          }
+        }
+      } else {
+        for (int c = 0; c < d_proj; ++c) {
+          float b_val = bt_col[c];
+          float* __restrict__ out_col = E.col(out_col_start + 1 + c).data();
+          for (int i = 0; i < B; ++i) {
+            out_col[i] = b_val;
+          }
+          for (int k = 0; k < k_freq; ++k) {
+            float w_val = W_proj[j].val(k, c);
+            const float* __restrict__ z_col = cache_Z[j].col(k).data();
+            for (int i = 0; i < B; ++i) {
+              out_col[i] += w_val * z_col[i];
+            }
           }
         }
       }
@@ -143,9 +170,11 @@ public:
     if (E.rows() < B || E.cols() < out_dim) {
       E.resize(B, out_dim);
     }
+    const bool use_omp = (n_features >= 2 &&
+        static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 16384u);
     int max_t = 1;
 #if defined(_OPENMP)
-    max_t = std::max(1, omp_get_max_threads());
+    if (use_omp) max_t = std::max(1, omp_get_max_threads());
 #endif
     if (static_cast<int>(thread_Z_buf.size()) < max_t) {
       thread_Z_buf.resize(max_t);
@@ -159,25 +188,25 @@ public:
     constexpr float TWO_PI_F = static_cast<float>(2.0 * M_PI);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 8192u)
+#pragma omp parallel for schedule(static) if (use_omp)
 #endif
     for (int j = 0; j < n_features; ++j) {
 #if defined(_OPENMP)
-      int tid = omp_get_thread_num();
+      int tid = use_omp ? omp_get_thread_num() : 0;
 #else
       int tid = 0;
 #endif
       int out_col_start = j * (1 + d_proj);
-      const float* x_col = x.col(j).data();
-      std::memcpy(E.col(out_col_start).data(), x_col, B * sizeof(float));
+      const float* __restrict__ x_col = x.col(j).data();
+      std::memcpy(E.col(out_col_start).data(), x_col, static_cast<size_t>(B) * sizeof(float));
 
       auto& Z_buf = thread_Z_buf[tid];
-      const float* om_col = omega.val.col(j).data();
-      const float* bp_col = b_phase.val.col(j).data();
+      const float* __restrict__ om_col = omega.val.col(j).data();
+      const float* __restrict__ bp_col = b_phase.val.col(j).data();
       for (int k = 0; k < k_freq; ++k) {
-        float two_pi_om = TWO_PI_F * om_col[k];
-        float b_ph = bp_col[k];
-        float* z_col = Z_buf.col(k).data();
+        const float two_pi_om = TWO_PI_F * om_col[k];
+        const float b_ph = bp_col[k];
+        float* __restrict__ z_col = Z_buf.col(k).data();
         for (int i = 0; i < B; ++i) {
           z_col[i] = two_pi_om * x_col[i] + b_ph;
         }
@@ -190,19 +219,45 @@ public:
         }
       }
 
-      // Fused U = Z * W_j + beta_j
-      const float* bt_col = beta_proj.val.col(j).data();
-      for (int c = 0; c < d_proj; ++c) {
-        float b_val = bt_col[c];
-        float* out_col = E.col(out_col_start + 1 + c).data();
+      // Register-fused U = Z * W_j + beta_j
+      const float* __restrict__ bt_col = beta_proj.val.col(j).data();
+      if (d_proj == 4) {
+        float* __restrict__ out0 = E.col(out_col_start + 1).data();
+        float* __restrict__ out1 = E.col(out_col_start + 2).data();
+        float* __restrict__ out2 = E.col(out_col_start + 3).data();
+        float* __restrict__ out3 = E.col(out_col_start + 4).data();
+        const float b0 = bt_col[0], b1 = bt_col[1], b2 = bt_col[2], b3 = bt_col[3];
         for (int i = 0; i < B; ++i) {
-          out_col[i] = b_val;
+          out0[i] = b0;
+          out1[i] = b1;
+          out2[i] = b2;
+          out3[i] = b3;
         }
+        const Eigen::MatrixXf& Wj = W_proj[j].val;
         for (int k = 0; k < k_freq; ++k) {
-          float w_val = W_proj[j].val(k, c);
-          const float* z_col = Z_buf.col(k).data();
+          const float w0 = Wj(k, 0), w1 = Wj(k, 1), w2 = Wj(k, 2), w3 = Wj(k, 3);
+          const float* __restrict__ z_col = Z_buf.col(k).data();
           for (int i = 0; i < B; ++i) {
-            out_col[i] += w_val * z_col[i];
+            const float z = z_col[i];
+            out0[i] += w0 * z;
+            out1[i] += w1 * z;
+            out2[i] += w2 * z;
+            out3[i] += w3 * z;
+          }
+        }
+      } else {
+        for (int c = 0; c < d_proj; ++c) {
+          float b_val = bt_col[c];
+          float* __restrict__ out_col = E.col(out_col_start + 1 + c).data();
+          for (int i = 0; i < B; ++i) {
+            out_col[i] = b_val;
+          }
+          for (int k = 0; k < k_freq; ++k) {
+            float w_val = W_proj[j].val(k, c);
+            const float* __restrict__ z_col = Z_buf.col(k).data();
+            for (int i = 0; i < B; ++i) {
+              out_col[i] += w_val * z_col[i];
+            }
           }
         }
       }
@@ -241,7 +296,7 @@ public:
     constexpr float TWO_PI_F = static_cast<float>(2.0 * M_PI);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 8192u)
+#pragma omp parallel for schedule(static) if (n_features >= 2 && static_cast<size_t>(B) * static_cast<size_t>(n_features) * static_cast<size_t>(k_freq) >= 16384u)
 #endif
     for (int j = 0; j < n_features; ++j) {
 #if defined(_OPENMP)
@@ -250,92 +305,164 @@ public:
       int tid = 0;
 #endif
       auto& grad_W = grad_W_tls[tid];
-      auto& grad_Z = grad_Z_tls[tid];
       auto& grad_Th = grad_Th_tls[tid];
 
       int out_col_start = j * (1 + d_proj);
 
       // 1. grad_beta = sum(grad_U) and update beta_proj in contiguous column j
-      float* bt_val = beta_proj.val.col(j).data();
-      float* bt_m = beta_proj.m.col(j).data();
-      float* bt_v = beta_proj.v.col(j).data();
-      for (int c = 0; c < d_proj; ++c) {
-        const float* u_col = grad_E.col(out_col_start + 1 + c).data();
-        float sum = 0.0f;
-        for (int i = 0; i < B; ++i) sum += u_col[i];
-        evofe::nn::adam_scalar_step(
-            bt_val[c], bt_m[c], bt_v[c],
-            sum, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
-      }
+      float* __restrict__ bt_val = beta_proj.val.col(j).data();
+      float* __restrict__ bt_m = beta_proj.m.col(j).data();
+      float* __restrict__ bt_v = beta_proj.v.col(j).data();
 
-      // 2. grad_W = cache_Z[j]^T * grad_U (compute before updating W_proj)
-      for (int c = 0; c < d_proj; ++c) {
-        const float* u_col = grad_E.col(out_col_start + 1 + c).data();
+      if (d_proj == 4) {
+        const float* __restrict__ u0 = grad_E.col(out_col_start + 1).data();
+        const float* __restrict__ u1 = grad_E.col(out_col_start + 2).data();
+        const float* __restrict__ u2 = grad_E.col(out_col_start + 3).data();
+        const float* __restrict__ u3 = grad_E.col(out_col_start + 4).data();
+
+        float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f, sb3 = 0.0f;
+        for (int i = 0; i < B; ++i) {
+          sb0 += u0[i];
+          sb1 += u1[i];
+          sb2 += u2[i];
+          sb3 += u3[i];
+        }
+        evofe::nn::adam_scalar_step(bt_val[0], bt_m[0], bt_v[0], sb0, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+        evofe::nn::adam_scalar_step(bt_val[1], bt_m[1], bt_v[1], sb1, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+        evofe::nn::adam_scalar_step(bt_val[2], bt_m[2], bt_v[2], sb2, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+        evofe::nn::adam_scalar_step(bt_val[3], bt_m[3], bt_v[3], sb3, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+
+        // 2. Single-pass grad_W = cache_Z[j]^T * grad_U
         for (int k = 0; k < k_freq; ++k) {
-          const float* z_col = cache_Z[j].col(k).data();
+          const float* __restrict__ z_col = cache_Z[j].col(k).data();
+          float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+          for (int i = 0; i < B; ++i) {
+            const float z = z_col[i];
+            d0 += z * u0[i];
+            d1 += z * u1[i];
+            d2 += z * u2[i];
+            d3 += z * u3[i];
+          }
+          grad_W(k, 0) = d0;
+          grad_W(k, 1) = d1;
+          grad_W(k, 2) = d2;
+          grad_W(k, 3) = d3;
+        }
+
+        // 3. Fused sin(Theta) + grad_Z + grad_Th + b_phase + omega update (using pre-update W_proj)
+        if (B == cache_Theta[j].rows()) {
+          evofe::nn::vsin_f32(B * k_freq, cache_Theta[j].data(), grad_Th.data());
+        } else {
+          for (int k = 0; k < k_freq; ++k) {
+            evofe::nn::vsin_f32(B, cache_Theta[j].col(k).data(), grad_Th.col(k).data());
+          }
+        }
+
+        const float* __restrict__ x_col = x.col(j).data();
+        float* __restrict__ bp_val = b_phase.val.col(j).data();
+        float* __restrict__ bp_m = b_phase.m.col(j).data();
+        float* __restrict__ bp_v = b_phase.v.col(j).data();
+        float* __restrict__ om_val = omega.val.col(j).data();
+        float* __restrict__ om_m = omega.m.col(j).data();
+        float* __restrict__ om_v = omega.v.col(j).data();
+        const Eigen::MatrixXf& Wj = W_proj[j].val;
+
+        for (int k = 0; k < k_freq; ++k) {
+          const float w0 = Wj(k, 0), w1 = Wj(k, 1), w2 = Wj(k, 2), w3 = Wj(k, 3);
+          const float* __restrict__ sin_col = grad_Th.col(k).data();
+          float sum_b = 0.0f;
+          float dot_om = 0.0f;
+          for (int i = 0; i < B; ++i) {
+            const float gz = w0 * u0[i] + w1 * u1[i] + w2 * u2[i] + w3 * u3[i];
+            const float gth = -gz * sin_col[i];
+            sum_b += gth;
+            dot_om += x_col[i] * gth;
+          }
+          evofe::nn::adam_scalar_step(
+              bp_val[k], bp_m[k], bp_v[k],
+              sum_b, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+          evofe::nn::adam_scalar_step(
+              om_val[k], om_m[k], om_v[k],
+              TWO_PI_F * dot_om, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+        }
+
+        W_proj[j].update_serial(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr);
+      } else {
+        auto& grad_Z = grad_Z_tls[tid];
+        for (int c = 0; c < d_proj; ++c) {
+          const float* u_col = grad_E.col(out_col_start + 1 + c).data();
+          float sum = 0.0f;
+          for (int i = 0; i < B; ++i) sum += u_col[i];
+          evofe::nn::adam_scalar_step(
+              bt_val[c], bt_m[c], bt_v[c],
+              sum, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+        }
+
+        for (int c = 0; c < d_proj; ++c) {
+          const float* u_col = grad_E.col(out_col_start + 1 + c).data();
+          for (int k = 0; k < k_freq; ++k) {
+            const float* z_col = cache_Z[j].col(k).data();
+            float dot = 0.0f;
+            for (int i = 0; i < B; ++i) {
+              dot += z_col[i] * u_col[i];
+            }
+            grad_W(k, c) = dot;
+          }
+        }
+
+        for (int k = 0; k < k_freq; ++k) {
+          float* gz_col = grad_Z.col(k).data();
+          for (int i = 0; i < B; ++i) gz_col[i] = 0.0f;
+          for (int c = 0; c < d_proj; ++c) {
+            float w_val = W_proj[j].val(k, c);
+            const float* u_col = grad_E.col(out_col_start + 1 + c).data();
+            for (int i = 0; i < B; ++i) {
+              gz_col[i] += w_val * u_col[i];
+            }
+          }
+        }
+
+        W_proj[j].update_serial(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr);
+
+        if (B == cache_Theta[j].rows()) {
+          evofe::nn::vsin_f32(B * k_freq, cache_Theta[j].data(), grad_Th.data());
+        } else {
+          for (int k = 0; k < k_freq; ++k) {
+            evofe::nn::vsin_f32(B, cache_Theta[j].col(k).data(), grad_Th.col(k).data());
+          }
+        }
+        float* bp_val = b_phase.val.col(j).data();
+        float* bp_m = b_phase.m.col(j).data();
+        float* bp_v = b_phase.v.col(j).data();
+        for (int k = 0; k < k_freq; ++k) {
+          const float* gz_col = grad_Z.col(k).data();
+          float* gth_col = grad_Th.col(k).data();
+          float sum_b = 0.0f;
+          for (int i = 0; i < B; ++i) {
+            float gth = -gz_col[i] * gth_col[i];
+            gth_col[i] = gth;
+            sum_b += gth;
+          }
+          evofe::nn::adam_scalar_step(
+              bp_val[k], bp_m[k], bp_v[k],
+              sum_b, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
+        }
+
+        const float* x_col = x.col(j).data();
+        float* om_val = omega.val.col(j).data();
+        float* om_m = omega.m.col(j).data();
+        float* om_v = omega.v.col(j).data();
+        for (int k = 0; k < k_freq; ++k) {
+          const float* gth_col = grad_Th.col(k).data();
           float dot = 0.0f;
           for (int i = 0; i < B; ++i) {
-            dot += z_col[i] * u_col[i];
+            dot += x_col[i] * gth_col[i];
           }
-          grad_W(k, c) = dot;
+          float g_om = TWO_PI_F * dot;
+          evofe::nn::adam_scalar_step(
+              om_val[k], om_m[k], om_v[k],
+              g_om, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
         }
-      }
-
-      // 3. grad_Z = grad_U * W_j^T (must use pre-update W_proj[j].val)
-      for (int k = 0; k < k_freq; ++k) {
-        float* gz_col = grad_Z.col(k).data();
-        for (int i = 0; i < B; ++i) gz_col[i] = 0.0f;
-        for (int c = 0; c < d_proj; ++c) {
-          float w_val = W_proj[j].val(k, c);
-          const float* u_col = grad_E.col(out_col_start + 1 + c).data();
-          for (int i = 0; i < B; ++i) {
-            gz_col[i] += w_val * u_col[i];
-          }
-        }
-      }
-
-      W_proj[j].update_serial(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr);
-
-      // 4. grad_Th = -grad_Z * sin(cache_Theta), and accumulate/update b_phase in contiguous column j
-      if (B == cache_Theta[j].rows()) {
-        evofe::nn::vsin_f32(B * k_freq, cache_Theta[j].data(), grad_Th.data());
-      } else {
-        for (int k = 0; k < k_freq; ++k) {
-          evofe::nn::vsin_f32(B, cache_Theta[j].col(k).data(), grad_Th.col(k).data());
-        }
-      }
-      float* bp_val = b_phase.val.col(j).data();
-      float* bp_m = b_phase.m.col(j).data();
-      float* bp_v = b_phase.v.col(j).data();
-      for (int k = 0; k < k_freq; ++k) {
-        const float* gz_col = grad_Z.col(k).data();
-        float* gth_col = grad_Th.col(k).data();
-        float sum_b = 0.0f;
-        for (int i = 0; i < B; ++i) {
-          float gth = -gz_col[i] * gth_col[i];
-          gth_col[i] = gth;
-          sum_b += gth;
-        }
-        evofe::nn::adam_scalar_step(
-            bp_val[k], bp_m[k], bp_v[k],
-            sum_b, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
-      }
-
-      // 5. grad_omega = 2*pi * x.col(j)^T * grad_Th and update omega in contiguous column j
-      const float* x_col = x.col(j).data();
-      float* om_val = omega.val.col(j).data();
-      float* om_m = omega.m.col(j).data();
-      float* om_v = omega.v.col(j).data();
-      for (int k = 0; k < k_freq; ++k) {
-        const float* gth_col = grad_Th.col(k).data();
-        float dot = 0.0f;
-        for (int i = 0; i < B; ++i) {
-          dot += x_col[i] * gth_col[i];
-        }
-        float g_om = TWO_PI_F * dot;
-        evofe::nn::adam_scalar_step(
-            om_val[k], om_m[k], om_v[k],
-            g_om, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
       }
     }
   }
@@ -540,45 +667,57 @@ public:
     forward_from_a1(A1, cur_B, H1, A2, H2, A3, H3, Out);
   }
 
-  // Shared output-head postprocessing (destandardization / sigmoid / softmax)
+  // Shared output-head postprocessing (destandardization / sigmoid / softmax, NaN/Inf safe)
   static void logits_to_preds(const Eigen::MatrixXf& Out, int N,
                               const std::string& task_name, int out_dim,
                               double ym_val, double ys_val,
-                              Eigen::MatrixXd& out_preds) {
+                              Eigen::MatrixXd& out_preds,
+                              int row_offset = 0) {
     if (N <= 0) return;
     if (task_name == "regression") {
       double ys = (std::isfinite(ys_val) && ys_val > 1e-8) ? ys_val : 1.0;
       double ym = std::isfinite(ym_val) ? ym_val : 0.0;
+      const float* __restrict__ o0 = Out.col(0).data();
+      double* __restrict__ p0 = out_preds.col(0).data() + row_offset;
       for (int i = 0; i < N; ++i) {
-        double z = std::clamp(static_cast<double>(Out(i, 0)), -50.0, 50.0);
-        out_preds(i, 0) = z * ys + ym;
+        const double raw = static_cast<double>(o0[i]);
+        const double z = std::isfinite(raw) ? std::clamp(raw, -50.0, 50.0) : 0.0;
+        p0[i] = z * ys + ym;
       }
     } else if (task_name == "classification") {
+      const float* __restrict__ o0 = Out.col(0).data();
+      double* __restrict__ p0 = out_preds.col(0).data() + row_offset;
       for (int i = 0; i < N; ++i) {
-        double z = std::clamp(static_cast<double>(Out(i, 0)), -30.0, 30.0);
-        out_preds(i, 0) = 1.0 / (1.0 + std::exp(-z));
+        const double raw = static_cast<double>(o0[i]);
+        const double z = std::isfinite(raw) ? std::clamp(raw, -30.0, 30.0) : 0.0;
+        p0[i] = 1.0 / (1.0 + std::exp(-z));
       }
     } else {
+      const double unif = 1.0 / static_cast<double>(std::max(1, out_dim));
       for (int i = 0; i < N; ++i) {
-        double max_val = static_cast<double>(Out(i, 0));
+        const double raw0 = static_cast<double>(Out(i, 0));
+        double max_val = std::isfinite(raw0) ? std::clamp(raw0, -50.0, 50.0) : 0.0;
         for (int c = 1; c < out_dim; ++c) {
-          double v = static_cast<double>(Out(i, c));
+          const double raw = static_cast<double>(Out(i, c));
+          const double v = std::isfinite(raw) ? std::clamp(raw, -50.0, 50.0) : 0.0;
           if (v > max_val) max_val = v;
         }
         double sum_exp = 0.0;
         for (int c = 0; c < out_dim; ++c) {
-          double ep = std::exp(static_cast<double>(Out(i, c)) - max_val);
-          out_preds(i, c) = ep;
+          const double raw = static_cast<double>(Out(i, c));
+          const double v = std::isfinite(raw) ? std::clamp(raw, -50.0, 50.0) : 0.0;
+          const double ep = std::exp(v - max_val);
+          out_preds(row_offset + i, c) = ep;
           sum_exp += ep;
         }
-        if (sum_exp > 0.0) {
-          double inv_sum = 1.0 / sum_exp;
+        if (sum_exp > 0.0 && std::isfinite(sum_exp)) {
+          const double inv_sum = 1.0 / sum_exp;
           for (int c = 0; c < out_dim; ++c) {
-            out_preds(i, c) *= inv_sum;
+            out_preds(row_offset + i, c) *= inv_sum;
           }
         } else {
           for (int c = 0; c < out_dim; ++c) {
-            out_preds(i, c) = 0.0;
+            out_preds(row_offset + i, c) = unif;
           }
         }
       }
@@ -609,35 +748,108 @@ public:
     forward_predict_inplace(E_in, N, task, output_dim, y_mean, y_std, ws, out_preds);
   }
 
-  // Standardized prediction helper (zero-copy when input is already standardized FP32)
+  // Standardized prediction helper (L3-cache chunked to cap memory at <= 2048 rows)
   Eigen::MatrixXd predict_standardized(const Eigen::Ref<const Eigen::MatrixXf>& X_norm) const {
-    int B = static_cast<int>(X_norm.rows());
-    if (B <= 0) return Eigen::MatrixXd(0, output_dim);
-    Eigen::MatrixXf E = embedder.forward_nocache(X_norm);
-    Eigen::MatrixXf H0(B, E.cols()), A1(B, hidden_dim), H1(B, hidden_dim);
-    Eigen::MatrixXf A2(B, hidden_dim), H2(B, hidden_dim), A3(B, hidden_dim), H3(B, hidden_dim);
-    Eigen::MatrixXf Out(B, output_dim);
-    forward_mlp(E, B, H0, A1, H1, A2, H2, A3, H3, Out);
+    const int N_total = static_cast<int>(X_norm.rows());
+    if (N_total <= 0) return Eigen::MatrixXd(0, output_dim);
+    constexpr int CHUNK_ROWS = 2048;
+    const int cap = std::min(N_total, CHUNK_ROWS);
+    const int embed_dim = embedder.total_out_dim();
 
-    Eigen::MatrixXd result(B, output_dim);
-    logits_to_preds(Out, B, task, output_dim, y_mean, y_std, result);
+    Eigen::MatrixXf E(cap, embed_dim);
+    std::vector<Eigen::MatrixXf> local_Z_buf;
+    Eigen::MatrixXf H0(cap, embed_dim), A1(cap, hidden_dim), H1(cap, hidden_dim);
+    Eigen::MatrixXf A2(cap, hidden_dim), H2(cap, hidden_dim), A3(cap, hidden_dim), H3(cap, hidden_dim);
+    Eigen::MatrixXf Out(cap, output_dim);
+    Eigen::MatrixXd result(N_total, output_dim);
+
+    for (int start = 0; start < N_total; start += cap) {
+      const int cur_B = std::min(cap, N_total - start);
+      embedder.forward_nocache(X_norm.middleRows(start, cur_B), E, local_Z_buf);
+      forward_mlp(E, cur_B, H0, A1, H1, A2, H2, A3, H3, Out);
+      logits_to_preds(Out, cur_B, task, output_dim, y_mean, y_std, result, start);
+    }
     return result;
   }
 
-  // Full prediction on test data
+  // Full prediction on test data (bounded-memory L3-chunked standardization + MLP forward)
   Eigen::MatrixXd predict(const Eigen::Ref<const Eigen::MatrixXd>& X_raw, bool normalize_input = true) const {
     if (n_features > 0 && X_raw.cols() != n_features) {
       Rcpp::stop("Input matrix column count does not match model n_features.");
     }
-    int D = static_cast<int>(X_raw.cols());
+    const int N_total = static_cast<int>(X_raw.rows());
+    const int D = static_cast<int>(X_raw.cols());
+    if (N_total <= 0) return Eigen::MatrixXd(0, output_dim);
 
-    if (normalize_input && x_mean.size() == D && x_std.size() == D) {
-      Eigen::MatrixXf X_norm = fuse_standardize_matrix_f32(X_raw, x_mean, x_std);
-      return predict_standardized(X_norm);
-    } else {
-      Eigen::MatrixXf X_f = X_raw.cast<float>();
-      return predict_standardized(X_f);
+    constexpr int CHUNK_ROWS = 2048;
+    const int cap = std::min(N_total, CHUNK_ROWS);
+    const int embed_dim = embedder.total_out_dim();
+    const bool do_norm = (normalize_input && x_mean.size() == D && x_std.size() == D);
+
+    Eigen::VectorXd x_inv_std;
+    if (do_norm) {
+      x_inv_std.resize(D);
+      for (int j = 0; j < D; ++j) {
+        const double s = x_std(j);
+        x_inv_std(j) = (s < 1e-5 || !std::isfinite(s)) ? 1.0 : (1.0 / s);
+      }
     }
+
+    Eigen::MatrixXf X_chunk(cap, D);
+    Eigen::MatrixXf E(cap, embed_dim);
+    std::vector<Eigen::MatrixXf> local_Z_buf;
+    Eigen::MatrixXf H0(cap, embed_dim), A1(cap, hidden_dim), H1(cap, hidden_dim);
+    Eigen::MatrixXf A2(cap, hidden_dim), H2(cap, hidden_dim), A3(cap, hidden_dim), H3(cap, hidden_dim);
+    Eigen::MatrixXf Out(cap, output_dim);
+    Eigen::MatrixXd result(N_total, output_dim);
+    const bool is_col_contig = (X_raw.innerStride() == 1);
+    const size_t raw_stride = static_cast<size_t>(X_raw.outerStride());
+    const double* raw_base = X_raw.data();
+
+    for (int start = 0; start < N_total; start += cap) {
+      const int cur_B = std::min(cap, N_total - start);
+      if (do_norm) {
+        if (is_col_contig) {
+          for (int j = 0; j < D; ++j) {
+            const double* __restrict__ src_col = raw_base + static_cast<size_t>(j) * raw_stride + start;
+            float* __restrict__ dst_col = X_chunk.col(j).data();
+            const double m = x_mean(j);
+            const double inv_s = x_inv_std(j);
+            for (int i = 0; i < cur_B; ++i) {
+              const double v = src_col[i];
+              dst_col[i] = std::isfinite(v)
+                  ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+                  : 0.0f;
+            }
+          }
+        } else {
+          for (int j = 0; j < D; ++j) {
+            float* __restrict__ dst_col = X_chunk.col(j).data();
+            const double m = x_mean(j);
+            const double inv_s = x_inv_std(j);
+            for (int i = 0; i < cur_B; ++i) {
+              const double v = X_raw(start + i, j);
+              dst_col[i] = std::isfinite(v)
+                  ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+                  : 0.0f;
+            }
+          }
+        }
+      } else {
+        for (int j = 0; j < D; ++j) {
+          float* __restrict__ dst_col = X_chunk.col(j).data();
+          for (int i = 0; i < cur_B; ++i) {
+            const double v = X_raw(start + i, j);
+            dst_col[i] = std::isfinite(v) ? static_cast<float>(v) : 0.0f;
+          }
+        }
+      }
+
+      embedder.forward_nocache(X_chunk.topRows(cur_B), E, local_Z_buf);
+      forward_mlp(E, cur_B, H0, A1, H1, A2, H2, A3, H3, Out);
+      logits_to_preds(Out, cur_B, task, output_dim, y_mean, y_std, result, start);
+    }
+    return result;
   }
 
   // Compute feature importances via Mean Occlusion in PBLD Embedding Space using pre-allocated workspace

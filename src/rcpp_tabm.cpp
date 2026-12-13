@@ -443,10 +443,13 @@ List rcpp_tabm_train(NumericMatrix x_train,
   } else {
     Y_tr.setZero();
     for (int i = 0; i < N; ++i) {
-      if (!std::isfinite(y_train[i])) stop("y_train contains non-finite values.");
-      int c = static_cast<int>(std::lround(y_train[i]));
-      if (c >= 0 && c < out_dim) {
-        Y_tr(i, c) = 1.0f;
+      double yv = y_train[i];
+      if (!std::isfinite(yv)) stop("y_train contains non-finite values.");
+      if (yv >= -0.5 && yv < static_cast<double>(out_dim) - 0.5) {
+        int c = static_cast<int>(std::lround(yv));
+        if (c >= 0 && c < out_dim) {
+          Y_tr(i, c) = 1.0f;
+        }
       }
     }
   }
@@ -680,6 +683,7 @@ List rcpp_tabm_train(NumericMatrix x_train,
   // Feature importances via mean occlusion in embedding space mapped to ncol(x_train)
   std::vector<double> importances;
   if (compute_importances) {
+    evofe::nn::BlasThreadGuard blas_st(max_omp_threads > 1 ? 1 : 0);
     bool use_val_imp = (has_val && N_val > 0 && y_v_ptr != nullptr);
     const Eigen::MatrixXf& X_num_imp_src = use_val_imp ? X_num_val : X_num_tr;
     const Eigen::MatrixXi& X_cat_imp_src = use_val_imp ? X_cat_val : X_cat_tr;

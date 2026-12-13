@@ -1,69 +1,45 @@
 #' Regression performance metrics and target transformations
 #'
 #' @noRd
-compute_mae <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  valid_y <- is.finite(yt)
-  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(Inf)
-  mean(abs(yt[valid_y] - yp[valid_y]))
+compute_mae <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "mae", as.integer(threads))
 }
 
 #' @noRd
-compute_rmse <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  valid_y <- is.finite(yt)
-  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(Inf)
-  sqrt(mean((yt[valid_y] - yp[valid_y])^2))
+compute_rmse <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "rmse", as.integer(threads))
 }
 
 #' @noRd
-compute_rmsle <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  valid_y <- is.finite(yt)
-  if (!any(valid_y) || any(!is.finite(yp[valid_y]))) return(Inf)
-  sqrt(mean((log1p(pmax(0.0, yt[valid_y])) - log1p(pmax(0.0, yp[valid_y])))^2))
+compute_rmsle <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "rmsle", as.integer(threads))
 }
 
 #' @noRd
-compute_r2 <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  keep <- is.finite(yt) & is.finite(yp)
-  if (sum(keep) < 2L) return(0.0)
-  yt_k <- yt[keep]
-  yp_k <- yp[keep]
-  ss_res <- sum((yt_k - yp_k)^2)
-  ss_tot <- sum((yt_k - mean(yt_k))^2)
-  if (!is.finite(ss_tot) || ss_tot <= 1e-15) {
-    return(if (is.finite(ss_res) && ss_res <= 1e-15) 1.0 else 0.0)
-  }
-  1.0 - ss_res / ss_tot
+compute_r2 <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "r2", as.integer(threads))
 }
 
 #' @noRd
-compute_mape <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  keep <- is.finite(yt) & is.finite(yp)
-  if (!any(keep)) return(0.0)
-  denom <- pmax(abs(yt[keep]), 1e-8)
-  mean(abs(yt[keep] - yp[keep]) / denom)
+compute_mape <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "mape", as.integer(threads))
 }
 
 #' @noRd
-compute_smape <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  keep <- is.finite(yt) & is.finite(yp)
-  if (!any(keep)) return(0.0)
-  yt_k <- yt[keep]
-  yp_k <- yp[keep]
-  den <- abs(yt_k) + abs(yp_k)
-  ratio <- ifelse(den > 1e-12, (2.0 * abs(yt_k - yp_k)) / den, 0.0)
-  mean(ratio)
+compute_smape <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "smape", as.integer(threads))
 }
 
 #' Shared O(N) Quadratic Weighted Kappa on integer ratings (exact concordance identity)
@@ -84,16 +60,10 @@ compute_qwk_from_ints <- function(y_int, p_int) {
 }
 
 #' @noRd
-compute_qwk_regression <- function(y_true, y_pred) {
-  yt <- as.numeric(y_true)
-  yp <- as.numeric(y_pred)
-  keep <- is.finite(yt) & is.finite(yp)
-  if (!any(keep)) return(0.0)
-  yt_int <- round(yt[keep])
-  min_y <- min(yt_int)
-  max_y <- max(yt_int)
-  yp_int <- pmin(pmax(round(yp[keep]), min_y), max_y)
-  compute_qwk_from_ints(yt_int, yp_int)
+compute_qwk_regression <- function(y_true, y_pred, threads = 1L) {
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_regression_metric(yt, yp, "qwk", as.integer(threads))
 }
 
 #' Fit a Forward Target Transformation on Regression Training Targets
@@ -238,7 +208,7 @@ compute_qwk_regression <- function(y_true, y_pred) {
   } else if (state$method == "yeo_johnson") {
     w <- p_num * state$sd + state$mean
     lam <- state$lambda
-    out <- numeric(length(w))
+    out <- rep(NA_real_, length(w))
     pos <- !is.na(w) & w >= 0
     neg <- !is.na(w) & w < 0
     if (any(pos)) {
@@ -259,7 +229,8 @@ compute_qwk_regression <- function(y_true, y_pred) {
       }
     }
     fallback_m <- if (!is.null(state$raw_mean) && is.finite(state$raw_mean)) state$raw_mean else state$mean
-    out[!is.finite(out)] <- fallback_m
+    bad_fin <- !is.na(p_num) & !is.finite(out)
+    if (any(bad_fin)) out[bad_fin] <- fallback_m
     out
   } else if (state$method == "rank_gauss") {
     if (length(state$knots) < 2L) return(p_num)

@@ -36,14 +36,13 @@ compute_ts_refinement <- function(y_true, y_pred, task = "classification", num_c
   if (is.na(th) || th < 1L) th <- 1L
 
   if (task == "classification") {
-    y_true <- encode_binary_target(y_true)
-    y_true <- as.numeric(y_true)
-    y_pred <- as.numeric(y_pred)
+    y_true <- as.double(encode_binary_target(y_true))
+    y_pred <- if (is.double(y_pred)) y_pred else as.double(y_pred)
 
     rcpp_compute_ts_refinement_binary(
       y_true = y_true,
       y_pred = y_pred,
-      alpha = as.numeric(alpha),
+      alpha = as.double(alpha),
       is_logits = isTRUE(is_logits),
       threads = th
     )
@@ -53,7 +52,9 @@ compute_ts_refinement <- function(y_true, y_pred, task = "classification", num_c
     }
 
     if (!is.matrix(y_pred)) {
-      y_pred <- matrix(y_pred, ncol = num_class, byrow = FALSE)
+      y_pred <- matrix(as.double(y_pred), ncol = num_class, byrow = FALSE)
+    } else if (!is.double(y_pred)) {
+      storage.mode(y_pred) <- "double"
     }
 
     y_true_0 <- .encode_multiclass_zero_index(y_true, num_class)
@@ -62,7 +63,7 @@ compute_ts_refinement <- function(y_true, y_pred, task = "classification", num_c
       y_true = y_true_0,
       y_pred = y_pred,
       num_class = as.integer(num_class),
-      alpha = as.numeric(alpha),
+      alpha = as.double(alpha),
       is_logits = isTRUE(is_logits),
       threads = th
     )
@@ -79,14 +80,12 @@ compute_ts_refinement <- function(y_true, y_pred, task = "classification", num_c
 #' @return Numeric calibrated RMSE score.
 #' @export
 compute_calibrated_rmse <- function(y_true, y_pred) {
-  y_true <- as.numeric(y_true)
-  y_pred <- as.numeric(y_pred)
-
   if (length(y_true) == 0L || length(y_pred) == 0L) {
     return(0.0)
   }
-
-  rcpp_compute_calibrated_rmse(y_true, y_pred)
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_calibrated_rmse(yt, yp)
 }
 
 #' Compute Calibrated MAE
@@ -99,14 +98,12 @@ compute_calibrated_rmse <- function(y_true, y_pred) {
 #' @return Numeric calibrated MAE score.
 #' @export
 compute_calibrated_mae <- function(y_true, y_pred) {
-  y_true <- as.numeric(y_true)
-  y_pred <- as.numeric(y_pred)
-
   if (length(y_true) == 0L || length(y_pred) == 0L) {
     return(0.0)
   }
-
-  rcpp_compute_calibrated_mae(y_true, y_pred)
+  yt <- if (is.double(y_true)) y_true else as.double(y_true)
+  yp <- if (is.double(y_pred)) y_pred else as.double(y_pred)
+  rcpp_compute_calibrated_mae(yt, yp)
 }
 
 #' Build a Pre-Encoded Calibration Evaluation Closure for Iterative Learners
@@ -218,7 +215,7 @@ make_calibration_eval_fn <- function(y_val, custom_eval_type, task = "classifica
                           num_class = n_cls, threads = threads),
       error = function(e) NULL
     )
-    p_cal_te <- if (!is.null(cal_f)) apply_post_calibrator(p_te, cal_f) else p_te
+    p_cal_te <- if (!is.null(cal_f)) apply_post_calibrator(p_te, cal_f, threads = threads) else p_te
     if (is.matrix(cal_oof)) {
       cal_oof[te, ] <- p_cal_te
     } else {
@@ -324,46 +321,20 @@ fit_post_calibrator <- function(y_true, y_pred, task = "classification", metric 
 #' @return Calibrated predictions with the same dimensions and dimnames as \code{preds}.
 #' @keywords internal
 #' @noRd
-apply_post_calibrator <- function(preds, calibrator) {
+apply_post_calibrator <- function(preds, calibrator, threads = NULL) {
   if (is.null(calibrator) || is.null(preds) || is.null(calibrator$type)) {
     return(preds)
   }
-  if (calibrator$type == "ts_binary") {
-    beta <- as.numeric(calibrator$beta)
-    if (!is.finite(beta) || beta <= 0) return(preds)
-    p <- pmin(pmax(as.numeric(preds), 1e-15), 1.0 - 1e-15)
-    z <- pmin(pmax(log(p / (1.0 - p)), -35.0), 35.0)
-    z[!is.finite(z)] <- 0.0
-    out <- 1.0 / (1.0 + exp(-beta * z))
-    pmin(pmax(out, 1e-15), 1.0 - 1e-15)
-  } else if (calibrator$type == "threshold_shift") {
-    tau <- as.numeric(calibrator$threshold)
-    if (!is.finite(tau) || tau <= 0 || tau >= 1 || abs(tau - 0.5) < 1e-6) {
-      return(preds)
-    }
-    p <- pmin(pmax(as.numeric(preds), 1e-15), 1.0 - 1e-15)
-    odds_p <- p / tau
-    odds_neg <- (1.0 - p) / (1.0 - tau)
-    out <- odds_p / (odds_p + odds_neg)
-    pmin(pmax(out, 1e-15), 1.0 - 1e-15)
-  } else if (calibrator$type == "ts_multiclass") {
-    beta <- as.numeric(calibrator$beta)
-    if (!is.finite(beta) || beta <= 0 || !is.matrix(preds)) return(preds)
-    p <- pmin(pmax(preds, 1e-15), 1.0 - 1e-15)
-    z <- pmin(pmax(log(p), -35.0), 35.0)
-    z[!is.finite(z)] <- 0.0
-    row_max <- apply(z, 1L, max)
-    z_centered <- sweep(z, 1L, row_max, "-")
-    exp_z <- exp(beta * z_centered)
-    out <- exp_z / rowSums(exp_z)
-    dimnames(out) <- dimnames(preds)
-    out
-  } else if (calibrator$type == "linear") {
-    a <- as.numeric(calibrator$a)
-    b <- as.numeric(calibrator$b)
-    if (!is.finite(a) || !is.finite(b)) return(preds)
-    a + b * as.numeric(preds)
-  } else {
-    preds
+  ctype <- as.character(calibrator$type)
+  if (!ctype %in% c("ts_binary", "threshold_shift", "ts_multiclass", "linear")) {
+    return(preds)
   }
+  th <- if (!is.null(threads)) as.integer(threads) else as.integer(getOption("evoFE.threads", 1L))
+  if (is.na(th) || th < 1L) th <- 1L
+
+  if (ctype == "ts_multiclass") {
+    if (!is.matrix(preds)) return(preds)
+    if (!is.double(preds)) storage.mode(preds) <- "double"
+  }
+  rcpp_apply_post_calibrator(preds, calibrator, th)
 }

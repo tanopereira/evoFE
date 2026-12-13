@@ -32,6 +32,41 @@ rcpp_fit_post_calibrator <- function(y_true, y_pred, task, metric, num_class = 0
     .Call(`_evoFE_rcpp_fit_post_calibrator`, y_true, y_pred, task, metric, num_class, alpha, is_logits, threads)
 }
 
+#' Fast C++ Binary Classification Metric Kernel (Zero R Temporary Allocations)
+#' @keywords internal
+#' @noRd
+rcpp_compute_binary_metric <- function(y_true, y_pred, metric, threshold = 0.5, threads = 1L) {
+    .Call(`_evoFE_rcpp_compute_binary_metric`, y_true, y_pred, metric, threshold, threads)
+}
+
+#' Fast C++ Optimal Binary Decision Threshold Search
+#' @keywords internal
+#' @noRd
+rcpp_optimize_threshold <- function(y_true, y_pred, metric) {
+    .Call(`_evoFE_rcpp_optimize_threshold`, y_true, y_pred, metric)
+}
+
+#' Fast C++ Multiclass Classification Metric Kernel (Zero R Temporary Allocations)
+#' @keywords internal
+#' @noRd
+rcpp_compute_multiclass_metric <- function(y_true, y_pred, num_class, metric, threads = 1L) {
+    .Call(`_evoFE_rcpp_compute_multiclass_metric`, y_true, y_pred, num_class, metric, threads)
+}
+
+#' Fast C++ Regression Metric Kernel (Zero R Temporary Allocations)
+#' @keywords internal
+#' @noRd
+rcpp_compute_regression_metric <- function(y_true, y_pred, metric, threads = 1L) {
+    .Call(`_evoFE_rcpp_compute_regression_metric`, y_true, y_pred, metric, threads)
+}
+
+#' Fast C++ Post-Hoc Calibrator Application
+#' @keywords internal
+#' @noRd
+rcpp_apply_post_calibrator <- function(preds, calibrator, threads = 1L) {
+    .Call(`_evoFE_rcpp_apply_post_calibrator`, preds, calibrator, threads)
+}
+
 #' Train RealMLP Model in C++
 #'
 #' @param x_train Numeric matrix of training features.

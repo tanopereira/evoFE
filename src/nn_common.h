@@ -33,22 +33,7 @@ namespace evofe {
 namespace nn {
 
 using evofe::clamp_omp_threads;
-
-// Fast SIMD-vectorizable IEEE-754 + 5th-degree minimax polynomial expf (relative error < 2e-7, NaN-safe)
-static inline float fast_expf(float x) noexcept {
-  if (!(x >= -87.3f)) return 0.0f;
-  if (x > 88.0f) x = 88.0f;
-  float z = x * 1.4426950408889634f;
-  float k = std::nearbyintf(z);
-  // Two-step Cody-Waite range reduction for ln(2)
-  float f = (x - k * 0.693145751953125f) - k * 1.428606765330187e-6f;
-  float p = 1.0f + f * (1.0f + f * (0.5000009f + f * (0.1666680f + f * (0.0416520f + f * 0.0083298f))));
-  int32_t ki = static_cast<int32_t>(k) + 127;
-  uint32_t bits = static_cast<uint32_t>(ki) << 23;
-  float scale;
-  std::memcpy(&scale, &bits, sizeof(float));
-  return p * scale;
-}
+using evofe::fast_expf;
 
 // Raw-pointer ColMajor FP32 GEMM wrapper: dispatches to Apple Accelerate cblas_sgemm$NEWLAPACK
 // on macOS (bypassing Fortran sgemm_ shadowing by R's libopenblas), with Eigen fallback elsewhere.
@@ -270,12 +255,11 @@ static inline float eval_act_scalar(float z) noexcept {
   if constexpr (Act == ActType::SELU) {
     return (z > 0.0f) ? (SELU_LAMBDA * z) : (SELU_LAMBDA_ALPHA * (fast_expf(z) - 1.0f));
   } else {
-    if (z > 20.0f) return z;
-    if (z < -20.0f) return z * fast_expf(z);
-    float ez = fast_expf(z);
-    float w = 1.0f + ez;
-    float tsp = 1.0f - 2.0f / (w * w + 1.0f);
-    return z * tsp;
+    // Cancellation-free branchless Mish: tanh(ln(1 + e^z)) = n / (n + 2), n = e^z * (2 + e^z)
+    const float zc = (z < 20.0f) ? z : 20.0f;
+    const float ez = fast_expf(zc);
+    const float n = ez * (2.0f + ez);
+    return z * (n / (n + 2.0f));
   }
 }
 
@@ -284,13 +268,14 @@ static inline float eval_act_grad_scalar(float a) noexcept {
   if constexpr (Act == ActType::SELU) {
     return (a > 0.0f) ? SELU_LAMBDA : (SELU_LAMBDA_ALPHA * fast_expf(a));
   } else {
-    if (a > 20.0f) return 1.0f;
-    if (a < -20.0f) return fast_expf(a) * (1.0f + a);
-    float ea = fast_expf(a);
-    float w = 1.0f + ea;
-    float tsp = 1.0f - 2.0f / (w * w + 1.0f);
-    float sig = ea / w;
-    return tsp + a * sig * (1.0f - tsp * tsp);
+    const float ac = (a < 20.0f) ? a : 20.0f;
+    const float ea = fast_expf(ac);
+    const float n = ea * (2.0f + ea);
+    const float inv_np2 = 1.0f / (n + 2.0f);
+    const float tsp = n * inv_np2;
+    const float sig = ea / (1.0f + ea);
+    const float sech2 = 4.0f * (n + 1.0f) * inv_np2 * inv_np2;
+    return (a > 20.0f) ? 1.0f : (tsp + a * sig * sech2);
   }
 }
 

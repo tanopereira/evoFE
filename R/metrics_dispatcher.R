@@ -145,48 +145,45 @@ compute_metric <- function(y_true, y_pred, task, metric, num_class = NULL, threa
 
   validate_metric(metric, task)
   metric <- canonical_metric_name(metric, task)
+  th <- if (!is.null(threads)) as.integer(threads) else as.integer(getOption("evoFE.threads", 1L))
+  if (length(th) != 1L || is.na(th) || th < 1L) th <- 1L
 
   if (task == "classification") {
     switch(metric,
-      ts_refinement = exp(-compute_ts_refinement(y_true, y_pred, task = task, is_logits = FALSE, threads = threads)),
-      auc = compute_auc(y_true, y_pred),
-      aucpr = compute_aucpr(y_true, y_pred),
-      f1 = compute_f1(y_true, y_pred),
-      mcc = compute_mcc(y_true, y_pred),
-      balanced_accuracy = compute_balanced_accuracy(y_true, y_pred),
-      accuracy = compute_accuracy(y_true, y_pred),
-      qwk = compute_qwk_binary(y_true, y_pred),
-      logloss = compute_exp_neg_logloss(y_true, y_pred)
+      ts_refinement = exp(-compute_ts_refinement(y_true, y_pred, task = task, is_logits = FALSE, threads = th)),
+      auc = compute_auc(y_true, y_pred, threads = th),
+      aucpr = compute_aucpr(y_true, y_pred, threads = th),
+      f1 = compute_f1(y_true, y_pred, threads = th),
+      mcc = compute_mcc(y_true, y_pred, threads = th),
+      balanced_accuracy = compute_balanced_accuracy(y_true, y_pred, threads = th),
+      accuracy = compute_accuracy(y_true, y_pred, threads = th),
+      qwk = compute_qwk_binary(y_true, y_pred, threads = th),
+      logloss = compute_exp_neg_logloss(y_true, y_pred, threads = th)
     )
   } else if (task == "multiclass") {
     switch(metric,
-      ts_refinement = exp(-compute_ts_refinement(y_true, y_pred, task = task, num_class = num_class, is_logits = FALSE, threads = threads)),
-      auc = {
-        if (!is.matrix(y_pred)) {
-          y_pred <- matrix(y_pred, ncol = num_class, byrow = FALSE)
-        }
-        compute_multiclass_auc(y_true, y_pred, num_class)
-      },
-      macro_f1 = compute_macro_f1(y_true, y_pred, num_class),
-      accuracy = compute_multiclass_accuracy(y_true, y_pred, num_class),
-      qwk = compute_qwk_multiclass(y_true, y_pred, num_class),
-      logloss = compute_exp_neg_multiclass_logloss(y_true, y_pred, num_class)
+      ts_refinement = exp(-compute_ts_refinement(y_true, y_pred, task = task, num_class = num_class, is_logits = FALSE, threads = th)),
+      auc = compute_multiclass_auc(y_true, y_pred, num_class, threads = th),
+      macro_f1 = compute_macro_f1(y_true, y_pred, num_class, threads = th),
+      accuracy = compute_multiclass_accuracy(y_true, y_pred, num_class, threads = th),
+      qwk = compute_qwk_multiclass(y_true, y_pred, num_class, threads = th),
+      logloss = compute_exp_neg_multiclass_logloss(y_true, y_pred, num_class, threads = th)
     )
   } else {
     if (metric == "r2") {
-      return(compute_r2(y_true, y_pred))
+      return(compute_r2(y_true, y_pred, threads = th))
     }
     if (metric == "qwk") {
-      return(compute_qwk_regression(y_true, y_pred))
+      return(compute_qwk_regression(y_true, y_pred, threads = th))
     }
     val_score <- switch(metric,
-      mae = compute_mae(y_true, y_pred),
-      rmsle = compute_rmsle(y_true, y_pred),
-      mape = compute_mape(y_true, y_pred),
-      smape = compute_smape(y_true, y_pred),
+      mae = compute_mae(y_true, y_pred, threads = th),
+      rmsle = compute_rmsle(y_true, y_pred, threads = th),
+      mape = compute_mape(y_true, y_pred, threads = th),
+      smape = compute_smape(y_true, y_pred, threads = th),
       cal_rmse = compute_calibrated_rmse(y_true, y_pred),
       cal_mae = compute_calibrated_mae(y_true, y_pred),
-      rmse = compute_rmse(y_true, y_pred)
+      rmse = compute_rmse(y_true, y_pred, threads = th)
     )
     -val_score
   }

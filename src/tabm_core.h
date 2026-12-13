@@ -1381,24 +1381,30 @@ struct TabMModel {
     int out_stride = static_cast<int>(Out_k_buf.outerStride());
     if (task == "regression") {
       for (int i = 0; i < cur_B; ++i) {
-        float z = std::clamp(out_data[i], -50.0f, 50.0f);
+        const float raw = out_data[i];
+        const float z = std::isfinite(raw) ? std::clamp(raw, -50.0f, 50.0f) : 0.0f;
         preds_acc[i] += static_cast<double>(z);
       }
     } else if (task == "classification") {
       for (int i = 0; i < cur_B; ++i) {
-        float z = std::clamp(out_data[i], -30.0f, 30.0f);
+        const float raw = out_data[i];
+        const float z = std::isfinite(raw) ? std::clamp(raw, -30.0f, 30.0f) : 0.0f;
         preds_acc[i] += static_cast<double>(1.0f / (1.0f + evofe::nn::fast_expf(-z)));
       }
     } else {
       for (int i = 0; i < cur_B; ++i) {
-        float max_v = out_data[i];
+        const float raw0 = out_data[i];
+        float max_v = std::isfinite(raw0) ? std::clamp(raw0, -50.0f, 50.0f) : 0.0f;
         for (int c = 1; c < output_dim; ++c) {
-          float v = out_data[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)];
+          const float raw = out_data[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)];
+          const float v = std::isfinite(raw) ? std::clamp(raw, -50.0f, 50.0f) : 0.0f;
           if (v > max_v) max_v = v;
         }
         float sum_e = 0.0f;
         for (int c = 0; c < output_dim; ++c) {
-          float ep = evofe::nn::fast_expf(out_data[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)] - max_v);
+          const float raw = out_data[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)];
+          const float v = std::isfinite(raw) ? std::clamp(raw, -50.0f, 50.0f) : 0.0f;
+          const float ep = evofe::nn::fast_expf(v - max_v);
           soft_exps[c] = ep;
           sum_e += ep;
         }
@@ -1910,23 +1916,27 @@ struct TabMModel {
         if (task == "regression") {
           double k_loss = 0.0;
           for (int i = 0; i < cur_B; ++i) {
-            float diff = out_ptr[i] - y_data[i];
-            k_loss += static_cast<double>(diff) * static_cast<double>(diff);
-            // Per-sample gradient clipping (batch-size invariant; Huber bound at |diff| = 10 SD)
-            float clamped_diff = std::clamp(diff, -10.0f, 10.0f);
-            g_ptr[i] = two_inv_KB * clamped_diff;
+            const float diff = out_ptr[i] - y_data[i];
+            if (std::isfinite(diff)) {
+              k_loss += static_cast<double>(diff) * static_cast<double>(diff);
+              const float clamped_diff = std::clamp(diff, -10.0f, 10.0f);
+              g_ptr[i] = two_inv_KB * clamped_diff;
+            } else {
+              g_ptr[i] = 0.0f;
+            }
           }
           k_loss_acc += k_loss;
         } else if (task == "classification") {
           double k_loss = 0.0;
           for (int i = 0; i < cur_B; ++i) {
-            float z = std::clamp(out_ptr[i], -30.0f, 30.0f);
-            float az = (z >= 0.0f) ? z : -z;
-            float ez = evofe::nn::fast_expf(-az);
-            float p = (z >= 0.0f) ? (1.0f / (1.0f + ez)) : (ez / (1.0f + ez));
-            float y = y_data[i];
+            const float raw = out_ptr[i];
+            const float z = std::isfinite(raw) ? std::clamp(raw, -30.0f, 30.0f) : 0.0f;
+            const float az = (z >= 0.0f) ? z : -z;
+            const float ez = evofe::nn::fast_expf(-az);
+            const float p = (z >= 0.0f) ? (1.0f / (1.0f + ez)) : (ez / (1.0f + ez));
+            const float y = y_data[i];
             g_ptr[i] = inv_KB_f * (p - y);
-            float pos_z = (z > 0.0f) ? z : 0.0f;
+            const float pos_z = (z > 0.0f) ? z : 0.0f;
             k_loss += static_cast<double>(pos_z - y * z + std::log1pf(ez));
           }
           k_loss_acc += k_loss;
@@ -1934,14 +1944,18 @@ struct TabMModel {
           double k_loss = 0.0;
           float unif = 1.0f / static_cast<float>(output_dim);
           for (int i = 0; i < cur_B; ++i) {
-            float max_v = out_ptr[i];
+            const float raw0 = out_ptr[i];
+            float max_v = std::isfinite(raw0) ? std::clamp(raw0, -50.0f, 50.0f) : 0.0f;
             for (int c = 1; c < output_dim; ++c) {
-              float v = out_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)];
+              const float raw = out_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)];
+              const float v = std::isfinite(raw) ? std::clamp(raw, -50.0f, 50.0f) : 0.0f;
               if (v > max_v) max_v = v;
             }
             float sum_e = 0.0f;
             for (int c = 0; c < output_dim; ++c) {
-              float ep = evofe::nn::fast_expf(out_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)] - max_v);
+              const float raw = out_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(out_stride)];
+              const float v = std::isfinite(raw) ? std::clamp(raw, -50.0f, 50.0f) : 0.0f;
+              const float ep = evofe::nn::fast_expf(v - max_v);
               g_ptr[i + static_cast<size_t>(c) * static_cast<size_t>(g_stride)] = ep;
               sum_e += ep;
             }

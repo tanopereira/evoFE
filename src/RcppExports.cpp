@@ -84,6 +84,76 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// rcpp_compute_binary_metric
+double rcpp_compute_binary_metric(SEXP y_true, NumericVector y_pred, std::string metric, double threshold, int threads);
+RcppExport SEXP _evoFE_rcpp_compute_binary_metric(SEXP y_trueSEXP, SEXP y_predSEXP, SEXP metricSEXP, SEXP thresholdSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type y_true(y_trueSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type y_pred(y_predSEXP);
+    Rcpp::traits::input_parameter< std::string >::type metric(metricSEXP);
+    Rcpp::traits::input_parameter< double >::type threshold(thresholdSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_compute_binary_metric(y_true, y_pred, metric, threshold, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_optimize_threshold
+List rcpp_optimize_threshold(SEXP y_true, NumericVector y_pred, std::string metric);
+RcppExport SEXP _evoFE_rcpp_optimize_threshold(SEXP y_trueSEXP, SEXP y_predSEXP, SEXP metricSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type y_true(y_trueSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type y_pred(y_predSEXP);
+    Rcpp::traits::input_parameter< std::string >::type metric(metricSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_optimize_threshold(y_true, y_pred, metric));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_compute_multiclass_metric
+double rcpp_compute_multiclass_metric(SEXP y_true, NumericMatrix y_pred, int num_class, std::string metric, int threads);
+RcppExport SEXP _evoFE_rcpp_compute_multiclass_metric(SEXP y_trueSEXP, SEXP y_predSEXP, SEXP num_classSEXP, SEXP metricSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type y_true(y_trueSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type y_pred(y_predSEXP);
+    Rcpp::traits::input_parameter< int >::type num_class(num_classSEXP);
+    Rcpp::traits::input_parameter< std::string >::type metric(metricSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_compute_multiclass_metric(y_true, y_pred, num_class, metric, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_compute_regression_metric
+double rcpp_compute_regression_metric(NumericVector y_true, NumericVector y_pred, std::string metric, int threads);
+RcppExport SEXP _evoFE_rcpp_compute_regression_metric(SEXP y_trueSEXP, SEXP y_predSEXP, SEXP metricSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericVector >::type y_true(y_trueSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type y_pred(y_predSEXP);
+    Rcpp::traits::input_parameter< std::string >::type metric(metricSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_compute_regression_metric(y_true, y_pred, metric, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_apply_post_calibrator
+SEXP rcpp_apply_post_calibrator(SEXP preds, List calibrator, int threads);
+RcppExport SEXP _evoFE_rcpp_apply_post_calibrator(SEXP predsSEXP, SEXP calibratorSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type preds(predsSEXP);
+    Rcpp::traits::input_parameter< List >::type calibrator(calibratorSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_apply_post_calibrator(preds, calibrator, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // rcpp_realmlp_train
 List rcpp_realmlp_train(NumericMatrix x_train, NumericVector y_train, Nullable<NumericMatrix> x_val, Nullable<NumericVector> y_val, std::string task, int n_epochs, int batch_size, double lr, int early_stopping_rounds, int seed, int verbose, int num_classes, int threads, std::string metric, int hidden_dim, int n_cycles, int stop_epoch, bool compute_importances);
 RcppExport SEXP _evoFE_rcpp_realmlp_train(SEXP x_trainSEXP, SEXP y_trainSEXP, SEXP x_valSEXP, SEXP y_valSEXP, SEXP taskSEXP, SEXP n_epochsSEXP, SEXP batch_sizeSEXP, SEXP lrSEXP, SEXP early_stopping_roundsSEXP, SEXP seedSEXP, SEXP verboseSEXP, SEXP num_classesSEXP, SEXP threadsSEXP, SEXP metricSEXP, SEXP hidden_dimSEXP, SEXP n_cyclesSEXP, SEXP stop_epochSEXP, SEXP compute_importancesSEXP) {
@@ -417,6 +487,11 @@ static const R_CallMethodDef CallEntries[] = {
     {"_evoFE_rcpp_compute_calibrated_rmse", (DL_FUNC) &_evoFE_rcpp_compute_calibrated_rmse, 2},
     {"_evoFE_rcpp_compute_calibrated_mae", (DL_FUNC) &_evoFE_rcpp_compute_calibrated_mae, 2},
     {"_evoFE_rcpp_fit_post_calibrator", (DL_FUNC) &_evoFE_rcpp_fit_post_calibrator, 8},
+    {"_evoFE_rcpp_compute_binary_metric", (DL_FUNC) &_evoFE_rcpp_compute_binary_metric, 5},
+    {"_evoFE_rcpp_optimize_threshold", (DL_FUNC) &_evoFE_rcpp_optimize_threshold, 3},
+    {"_evoFE_rcpp_compute_multiclass_metric", (DL_FUNC) &_evoFE_rcpp_compute_multiclass_metric, 5},
+    {"_evoFE_rcpp_compute_regression_metric", (DL_FUNC) &_evoFE_rcpp_compute_regression_metric, 4},
+    {"_evoFE_rcpp_apply_post_calibrator", (DL_FUNC) &_evoFE_rcpp_apply_post_calibrator, 3},
     {"_evoFE_rcpp_realmlp_train", (DL_FUNC) &_evoFE_rcpp_realmlp_train, 18},
     {"_evoFE_rcpp_realmlp_predict", (DL_FUNC) &_evoFE_rcpp_realmlp_predict, 3},
     {"_evoFE_rcpp_rff_train", (DL_FUNC) &_evoFE_rcpp_rff_train, 19},

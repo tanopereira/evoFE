@@ -196,8 +196,10 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     base_lr = (is_cls || is_multi) ? 0.04 : 0.20;
   }
 
-  // RAII thread state management across OpenMP, Eigen, and OpenBLAS
-  ThreadGuard thread_guard(threads);
+  // RAII thread state management: keep BLAS/Eigen inline (1 thread) when minibatch matrices are small
+  // so Apple Accelerate GCD dispatch never collides with OpenMP worker threads across 8 GEMMs/batch.
+  const bool inline_blas = (hidden_dim <= 512);
+  ThreadGuard thread_guard(threads, inline_blas, inline_blas);
 
   // Fast single-pass fused standardization into FP32
   const double* x_train_ptr = x_train.begin();
@@ -257,9 +259,11 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     for (int i = 0; i < N; ++i) {
       double yv = y_train[i];
       if (!std::isfinite(yv)) Rcpp::stop("y_train contains non-finite values.");
-      int c = static_cast<int>(yv);
-      if (c >= 0 && c < out_dim) {
-        Y_tr(i, c) += (1.0f - eps_smooth);
+      if (yv >= -0.5 && yv < static_cast<double>(out_dim) - 0.5) {
+        int c = static_cast<int>(std::lround(yv));
+        if (c >= 0 && c < out_dim) {
+          Y_tr(i, c) += (1.0f - eps_smooth);
+        }
       }
     }
   }
@@ -382,19 +386,24 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   for (int epoch = 0; epoch < max_epochs; ++epoch) {
     Clock::time_point t_sh0{};
     if (do_prof) t_sh0 = Clock::now();
-    // Shuffle dataset once per epoch: column-contiguous for hardware prefetching
+    // Shuffle dataset once per epoch: column-contiguous raw pointers for hardware prefetching
     std::shuffle(perm.begin(), perm.end(), shuffle_rng);
+    const int* __restrict__ p_idx = perm.data();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (D >= 4 && static_cast<size_t>(N) * static_cast<size_t>(D) >= 32768u)
 #endif
     for (int j = 0; j < D; ++j) {
+      const float* __restrict__ src = X_tr.col(j).data();
+      float* __restrict__ dst = ws.X_shuf.col(j).data();
       for (int i = 0; i < N; ++i) {
-        ws.X_shuf(i, j) = X_tr(perm[i], j);
+        dst[i] = src[p_idx[i]];
       }
     }
     for (int c = 0; c < out_dim; ++c) {
+      const float* __restrict__ src = Y_tr.col(c).data();
+      float* __restrict__ dst = ws.Y_shuf.col(c).data();
       for (int i = 0; i < N; ++i) {
-        ws.Y_shuf(i, c) = Y_tr(perm[i], c);
+        dst[i] = src[p_idx[i]];
       }
     }
     if (do_prof) t_shuf_s += std::chrono::duration<double>(Clock::now() - t_sh0).count();
@@ -448,7 +457,8 @@ List rcpp_realmlp_train(NumericMatrix x_train,
         float inv_B_f = static_cast<float>(inv_B);
 
         for (int i = 0; i < cur_B; ++i) {
-          double z = std::clamp(static_cast<double>(Out_b(i, 0)), -30.0, 30.0);
+          double raw_z = static_cast<double>(Out_b(i, 0));
+          double z = std::isfinite(raw_z) ? std::clamp(raw_z, -30.0, 30.0) : 0.0;
           double ez = std::exp(-std::abs(z));
           double inv_1p = 1.0 / (1.0 + ez);
           double p = (z >= 0.0) ? inv_1p : (ez * inv_1p);
@@ -460,18 +470,22 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       } else {
         auto P_b = ws.P.topRows(cur_B);
         for (int i = 0; i < cur_B; ++i) {
-          double max_val = static_cast<double>(Out_b(i, 0));
+          double raw0 = static_cast<double>(Out_b(i, 0));
+          double max_val = std::isfinite(raw0) ? std::clamp(raw0, -50.0, 50.0) : 0.0;
           for (int c = 1; c < out_dim; ++c) {
-            double v = static_cast<double>(Out_b(i, c));
+            double raw = static_cast<double>(Out_b(i, c));
+            double v = std::isfinite(raw) ? std::clamp(raw, -50.0, 50.0) : 0.0;
             if (v > max_val) max_val = v;
           }
           double sum_exp = 0.0;
           for (int c = 0; c < out_dim; ++c) {
-            double ep = std::exp(static_cast<double>(Out_b(i, c)) - max_val);
+            double raw = static_cast<double>(Out_b(i, c));
+            double v = std::isfinite(raw) ? std::clamp(raw, -50.0, 50.0) : 0.0;
+            double ep = std::exp(v - max_val);
             P_b(i, c) = static_cast<float>(ep);
             sum_exp += ep;
           }
-          if (sum_exp > 0.0) {
+          if (sum_exp > 0.0 && std::isfinite(sum_exp)) {
             float inv_sum = static_cast<float>(1.0 / sum_exp);
             for (int c = 0; c < out_dim; ++c) {
               P_b(i, c) *= inv_sum;
@@ -484,15 +498,24 @@ List rcpp_realmlp_train(NumericMatrix x_train,
           }
           double dot_yz = 0.0;
           for (int c = 0; c < out_dim; ++c) {
-            dot_yz += static_cast<double>(Y_batch(i, c)) * (static_cast<double>(Out_b(i, c)) - max_val);
+            double raw = static_cast<double>(Out_b(i, c));
+            double v = std::isfinite(raw) ? std::clamp(raw, -50.0, 50.0) : 0.0;
+            dot_yz += static_cast<double>(Y_batch(i, c)) * (v - max_val);
           }
-          batch_loss += (sum_exp > 0.0 ? std::log(sum_exp) : std::log(static_cast<double>(out_dim))) - dot_yz;
+          batch_loss += ((sum_exp > 0.0 && std::isfinite(sum_exp)) ? std::log(sum_exp) : std::log(static_cast<double>(out_dim))) - dot_yz;
         }
         batch_loss /= cur_B;
         grad_out_b.noalias() = (1.0f / static_cast<float>(cur_B)) * (P_b - Y_batch);
       }
       float max_g = grad_out_b.array().abs().maxCoeff();
-      if (max_g > 10.0f) {
+      if (!std::isfinite(max_g)) {
+        for (int c = 0; c < out_dim; ++c) {
+          float* g_col = grad_out_b.col(c).data();
+          for (int i = 0; i < cur_B; ++i) {
+            g_col[i] = std::isfinite(g_col[i]) ? std::clamp(g_col[i], -10.0f, 10.0f) : 0.0f;
+          }
+        }
+      } else if (max_g > 10.0f) {
         grad_out_b *= (10.0f / max_g);
       }
 
@@ -753,7 +776,8 @@ List rcpp_realmlp_train(NumericMatrix x_train,
 //' @return A NumericMatrix of predictions.
 // [[Rcpp::export]]
 NumericMatrix rcpp_realmlp_predict(List model_state, NumericMatrix x_new, int threads = 0) {
-  ThreadGuard guard(threads);
+  const bool inline_blas = (x_new.nrow() <= 4096);
+  ThreadGuard guard(threads, inline_blas, inline_blas);
   RealMLPModel model = list_to_model(model_state);
   Eigen::Map<const Eigen::MatrixXd> X_map(x_new.begin(), x_new.nrow(), x_new.ncol());
   Eigen::MatrixXd preds = model.predict(X_map);

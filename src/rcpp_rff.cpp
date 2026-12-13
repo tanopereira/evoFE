@@ -156,6 +156,9 @@ List rcpp_rff_train(
 
   const int N = x_train.nrow();
   const int D = x_train.ncol();
+  if (N <= 0 || D <= 0) {
+    stop("x_train must have positive dimensions.");
+  }
   if (y_train.size() != N) {
     stop("Length of 'y_train' (%d) does not match nrow(x_train) (%d).",
          static_cast<int>(y_train.size()), N);
@@ -287,7 +290,8 @@ List rcpp_rff_train(
   model.init_basis(X_tr_f32, N, seed);
 
   RFFWorkspace ws;
-  ws.init(model.d_in, model.p_cols, model.k_freq, model.m_landmarks, model.out_dim, true);
+  ws.init(model.d_in, model.p_cols, model.k_freq, model.m_landmarks, model.out_dim, true,
+          std::max(1, std::max(N, N_val)));
 
   ValidationContext val_ctx;
   if (has_x_val && N_val > 0) {
@@ -369,10 +373,11 @@ NumericMatrix rcpp_rff_predict(
     Nullable<NumericVector> offset_new = R_NilValue,
     int threads = 0) {
 
-  ThreadGuard guard(threads);
+  const int N_new = x_new.nrow();
+  const bool inline_blas = (N_new <= 1024);
+  ThreadGuard guard(threads, inline_blas, inline_blas);
   RFFModel model = list_to_rff_model(model_state);
 
-  const int N_new = x_new.nrow();
   if (x_new.ncol() != model.d_in) {
     stop("Number of columns in 'x_new' (%d) does not match model d_in (%d).",
          x_new.ncol(), model.d_in);
@@ -382,7 +387,8 @@ NumericMatrix rcpp_rff_predict(
       offset_new, off_holder, N_new, model.out_dim, "offset_new");
 
   RFFWorkspace ws;
-  ws.init(model.d_in, model.p_cols, model.k_freq, model.m_landmarks, model.out_dim, false);
+  ws.init(model.d_in, model.p_cols, model.k_freq, model.m_landmarks, model.out_dim, false,
+          std::max(1, N_new));
 
   Eigen::MatrixXd preds = model.predict_raw(x_new.begin(), N_new, x_new.ncol(), off_ptr, ws);
   return to_rcpp(preds);

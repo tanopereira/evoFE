@@ -87,8 +87,9 @@ struct RFFWorkspace {
     }
   }
 
-  void init(int d_in, int p_cols, int k_freq, int m_landmarks, int out_dim, bool for_train) {
-    chunk_size = RFF_CHUNK_SIZE;
+  void init(int d_in, int p_cols, int k_freq, int m_landmarks, int out_dim, bool for_train,
+            int max_rows = RFF_CHUNK_SIZE) {
+    chunk_size = std::clamp(max_rows, 1, RFF_CHUNK_SIZE);
     if (d_in > 0) {
       X_c.resize(chunk_size, d_in);
     }
@@ -365,29 +366,36 @@ struct RFFModel {
                               Eigen::MatrixXd& out_preds) {
     if (task_str == "regression") {
       for (int i = 0; i < B; ++i) {
-        out_preds(row_offset + i, 0) = static_cast<double>(eta_ptr[i]);
+        const double v = static_cast<double>(eta_ptr[i]);
+        out_preds(row_offset + i, 0) = std::isfinite(v) ? v : 0.0;
       }
     } else if (task_str == "classification") {
       for (int i = 0; i < B; ++i) {
-        const double e = std::clamp(static_cast<double>(eta_ptr[i]), -34.0, 34.0);
+        const double raw = static_cast<double>(eta_ptr[i]);
+        const double e = std::isfinite(raw) ? std::clamp(raw, -34.0, 34.0) : 0.0;
         out_preds(row_offset + i, 0) = 1.0 / (1.0 + std::exp(-e));
       }
     } else {
       for (int i = 0; i < B; ++i) {
-        float max_e = eta_ptr[i];
+        const float raw0 = eta_ptr[i];
+        float max_e = std::isfinite(raw0) ? std::clamp(raw0, -80.0f, 80.0f) : 0.0f;
         for (int c = 1; c < out_dim_in; ++c) {
-          const float ec = eta_ptr[static_cast<size_t>(c) * ld_eta + i];
+          const float raw = eta_ptr[static_cast<size_t>(c) * ld_eta + i];
+          const float ec = std::isfinite(raw) ? std::clamp(raw, -80.0f, 80.0f) : 0.0f;
           if (ec > max_e) max_e = ec;
         }
         double sum_exp = 0.0;
         for (int c = 0; c < out_dim_in; ++c) {
-          const float ec = eta_ptr[static_cast<size_t>(c) * ld_eta + i];
+          const float raw = eta_ptr[static_cast<size_t>(c) * ld_eta + i];
+          const float ec = std::isfinite(raw) ? std::clamp(raw, -80.0f, 80.0f) : 0.0f;
           const float diff = std::clamp(ec - max_e, -80.0f, 0.0f);
           const double ev = static_cast<double>(evofe::nn::fast_expf(diff));
           out_preds(row_offset + i, c) = ev;
           sum_exp += ev;
         }
-        const double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : (1.0 / out_dim_in);
+        const double inv_sum = (sum_exp > 0.0 && std::isfinite(sum_exp))
+                                   ? (1.0 / sum_exp)
+                                   : (1.0 / static_cast<double>(out_dim_in));
         for (int c = 0; c < out_dim_in; ++c) {
           out_preds(row_offset + i, c) *= inv_sum;
         }
@@ -949,17 +957,14 @@ struct RFFModel {
       rff_scale = 1.0f / std::sqrt(static_cast<float>(k_freq));
       W_rff.setZero(d_in, k_freq);
 
-      int k_1d = 0, n_pairs = 0, k_2d = 0, k_glob = 0;
+      int k_1d = 0, n_pairs = 0;
       if (d_in == 1) {
         k_1d = k_freq;
       } else if (k_freq < 6) {
         k_1d = k_freq / 2;
-        k_glob = k_freq - k_1d;
       } else {
         k_1d = static_cast<int>(std::floor(0.40 * k_freq));
         n_pairs = static_cast<int>(std::floor(0.22 * k_freq));
-        k_2d = 2 * n_pairs;
-        k_glob = k_freq - k_1d - k_2d;
       }
 
       const double mults[3] = { 0.5, 1.0, 2.0 };
@@ -1175,32 +1180,58 @@ struct RFFModel {
     if (p <= 768) {
       const Eigen::MatrixXd& Lmat = ldlt.matrixLDLT();
       const Eigen::VectorXd pen_perm = ldlt.transpositionsP() * pen;
+      constexpr int BW = 16;
+      const int n_blocks = (p + BW - 1) / BW;
       double trace_val = 0.0;
 #if defined(_OPENMP)
 #pragma omp parallel reduction(+:trace_val) if (p >= 64)
 #endif
       {
-        Eigen::VectorXd col(p);
+        Eigen::Matrix<double, Eigen::Dynamic, BW, Eigen::RowMajor> B_mat(p, BW);
 #if defined(_OPENMP)
-#pragma omp for schedule(dynamic, 16)
+#pragma omp for schedule(static, 1)
 #endif
-        for (int j = 0; j < p; ++j) {
-          const double pj = pen_perm(j);
-          if (pj <= 0.0) continue;
-          col.setZero();
-          col(j) = 1.0;
-          for (int k = j; k < p - 1; ++k) {
-            const double ck = col(k);
-            if (ck != 0.0) {
-              const int len = p - 1 - k;
-              col.segment(k + 1, len).noalias() -= ck * Lmat.col(k).segment(k + 1, len);
+        for (int blk = 0; blk < n_blocks; ++blk) {
+          const int j0 = blk * BW;
+          const int bw = std::min(BW, p - j0);
+          const int len = p - j0;
+          bool any_pen = false;
+          for (int c = 0; c < bw; ++c) {
+            if (pen_perm(j0 + c) > 0.0) {
+              any_pen = true;
+              break;
             }
           }
-          double qnorm = 0.0;
-          for (int i = j; i < p; ++i) {
-            qnorm += invD(i) * col(i) * col(i);
+          if (!any_pen) continue;
+
+          std::memset(B_mat.data(), 0, static_cast<size_t>(len) * BW * sizeof(double));
+          for (int c = 0; c < bw; ++c) {
+            B_mat(c, c) = 1.0;
           }
-          trace_val += pj * qnorm;
+
+          for (int k = 0; k < len - 1; ++k) {
+            const int c_lim = std::min(bw, k + 1);
+            const double* __restrict__ b_k = &B_mat(k, 0);
+            const double* __restrict__ L_col = Lmat.col(j0 + k).data() + j0;
+            for (int i = k + 1; i < len; ++i) {
+              const double L_ik = L_col[i];
+              double* __restrict__ b_i = &B_mat(i, 0);
+              for (int c = 0; c < c_lim; ++c) {
+                b_i[c] -= L_ik * b_k[c];
+              }
+            }
+          }
+
+          for (int c = 0; c < bw; ++c) {
+            const double pj = pen_perm(j0 + c);
+            if (pj <= 0.0) continue;
+            double qnorm = 0.0;
+            for (int i = c; i < len; ++i) {
+              const double v = B_mat(i, c);
+              qnorm += invD(j0 + i) * v * v;
+            }
+            trace_val += pj * qnorm;
+          }
         }
       }
       return trace_val;

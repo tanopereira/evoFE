@@ -3,11 +3,122 @@
 
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
 namespace evofe {
+
+// Branchless SIMD-vectorizable IEEE-754 + 5th-degree minimax polynomial expf (relative error < 2e-7, NaN-safe)
+static inline float fast_expf(float x) noexcept {
+  const bool valid = (x >= -87.3f);
+  const float xc = valid ? ((x < 88.0f) ? x : 88.0f) : -87.3f;
+  const float z = xc * 1.4426950408889634f;
+  const float k = std::rint(z);
+  const float f = (xc - k * 0.693145751953125f) - k * 1.428606765330187e-6f;
+  const float p = 1.0f + f * (1.0f + f * (0.5000009f + f * (0.1666680f + f * (0.0416520f + f * 0.0083298f))));
+  const int32_t ki = static_cast<int32_t>(k) + 127;
+  const uint32_t bits = static_cast<uint32_t>(ki) << 23;
+  float scale;
+  std::memcpy(&scale, &bits, sizeof(float));
+  return valid ? (p * scale) : 0.0f;
+}
+
+// Order-preserving bijection from finite IEEE-754 double to sortable uint64_t (-0.0 normalized to +0.0)
+inline uint64_t double_to_sortable_u64(double v) noexcept {
+  if (v == 0.0) v = 0.0;
+  uint64_t u;
+  std::memcpy(&u, &v, sizeof(uint64_t));
+  const uint64_t mask = (static_cast<uint64_t>(-static_cast<int64_t>(u >> 63))) | (1ULL << 63);
+  return u ^ mask;
+}
+
+// Exact inverse of double_to_sortable_u64
+inline double sortable_u64_to_double(uint64_t key) noexcept {
+  const uint64_t inv_mask = ((key >> 63) - 1ULL) | (1ULL << 63);
+  const uint64_t u = key ^ inv_mask;
+  double v;
+  std::memcpy(&v, &u, sizeof(double));
+  return v;
+}
+
+// Fast O(N) LSD radix sort on uint64_t keys with paired uint8_t payload (ascending by key).
+// Uses stack-resident 8 KB L1 histograms and skips constant-byte passes automatically.
+inline void sort_u64_u8_asc(uint64_t* __restrict__ keys, uint8_t* __restrict__ vals, int n) {
+  if (n <= 1) return;
+  if (n < 512) {
+    struct KV {
+      uint64_t k;
+      uint8_t v;
+    };
+    KV buf[512];
+    for (int i = 0; i < n; ++i) {
+      buf[i] = { keys[i], vals[i] };
+    }
+    std::sort(buf, buf + n, [](const KV& a, const KV& b) noexcept { return a.k < b.k; });
+    for (int i = 0; i < n; ++i) {
+      keys[i] = buf[i].k;
+      vals[i] = buf[i].v;
+    }
+    return;
+  }
+
+  uint32_t hist[8][256];
+  std::memset(hist, 0, sizeof(hist));
+  for (int i = 0; i < n; ++i) {
+    const uint64_t k = keys[i];
+    hist[0][k & 0xFFu]++;
+    hist[1][(k >> 8) & 0xFFu]++;
+    hist[2][(k >> 16) & 0xFFu]++;
+    hist[3][(k >> 24) & 0xFFu]++;
+    hist[4][(k >> 32) & 0xFFu]++;
+    hist[5][(k >> 40) & 0xFFu]++;
+    hist[6][(k >> 48) & 0xFFu]++;
+    hist[7][(k >> 56) & 0xFFu]++;
+  }
+
+  std::vector<uint64_t> tmp_k(static_cast<size_t>(n));
+  std::vector<uint8_t> tmp_v(static_cast<size_t>(n));
+  uint64_t* src_k = keys;
+  uint8_t* src_v = vals;
+  uint64_t* dst_k = tmp_k.data();
+  uint8_t* dst_v = tmp_v.data();
+  const uint32_t un = static_cast<uint32_t>(n);
+
+  for (int pass = 0; pass < 8; ++pass) {
+    uint32_t* h = hist[pass];
+    bool trivial = false;
+    uint32_t acc = 0;
+    for (int b = 0; b < 256; ++b) {
+      const uint32_t cnt = h[b];
+      if (cnt == un) {
+        trivial = true;
+        break;
+      }
+      h[b] = acc;
+      acc += cnt;
+    }
+    if (trivial) continue;
+
+    const int shift = pass * 8;
+    for (int i = 0; i < n; ++i) {
+      const uint64_t k = src_k[i];
+      const uint32_t pos = h[(k >> shift) & 0xFFu]++;
+      dst_k[pos] = k;
+      dst_v[pos] = src_v[i];
+    }
+    std::swap(src_k, dst_k);
+    std::swap(src_v, dst_v);
+  }
+
+  if (src_k != keys) {
+    std::memcpy(keys, src_k, static_cast<size_t>(n) * sizeof(uint64_t));
+    std::memcpy(vals, src_v, static_cast<size_t>(n) * sizeof(uint8_t));
+  }
+}
 
 // Active OpenMP max thread count (1 when OpenMP is disabled)
 inline int active_omp_threads() {

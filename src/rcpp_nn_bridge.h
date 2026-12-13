@@ -19,11 +19,12 @@
 namespace evofe {
 namespace nn {
 
-// Dynamic OpenBLAS / Apple Accelerate thread control
+// Dynamic OpenBLAS / Apple Accelerate thread control (function pointers resolved once per process)
 static inline int get_openblas_threads() {
 #if !defined(_WIN32)
   typedef int (*openblas_get_threads_fn)();
-  openblas_get_threads_fn fn = (openblas_get_threads_fn)dlsym(RTLD_DEFAULT, "openblas_get_num_threads");
+  static const openblas_get_threads_fn fn =
+      reinterpret_cast<openblas_get_threads_fn>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
   if (fn) {
     return fn();
   }
@@ -35,7 +36,8 @@ static inline void set_openblas_threads(int num_threads) {
 #if !defined(_WIN32)
   if (num_threads <= 0) return;
   typedef void (*openblas_set_threads_fn)(int);
-  openblas_set_threads_fn fn = (openblas_set_threads_fn)dlsym(RTLD_DEFAULT, "openblas_set_num_threads");
+  static const openblas_set_threads_fn fn =
+      reinterpret_cast<openblas_set_threads_fn>(dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
   if (fn) {
     fn(num_threads);
   }
@@ -45,7 +47,8 @@ static inline void set_openblas_threads(int num_threads) {
 static inline int get_accelerate_threading() {
 #if defined(__APPLE__)
   typedef int (*blas_get_threading_fn)();
-  blas_get_threading_fn fn = (blas_get_threading_fn)dlsym(RTLD_DEFAULT, "BLASGetThreading");
+  static const blas_get_threading_fn fn =
+      reinterpret_cast<blas_get_threading_fn>(dlsym(RTLD_DEFAULT, "BLASGetThreading"));
   if (fn) {
     return fn();
   }
@@ -56,8 +59,9 @@ static inline int get_accelerate_threading() {
 static inline void set_accelerate_threading(int mode) {
 #if defined(__APPLE__)
   if (mode < 0) return;
-  typedef int (*blas_set_threading_fn)(int);
-  blas_set_threading_fn fn = (blas_set_threading_fn)dlsym(RTLD_DEFAULT, "BLASSetThreading");
+  typedef void (*blas_set_threading_fn)(int);
+  static const blas_set_threading_fn fn =
+      reinterpret_cast<blas_set_threading_fn>(dlsym(RTLD_DEFAULT, "BLASSetThreading"));
   if (fn) {
     fn(mode);
   }
@@ -73,12 +77,19 @@ struct BlasThreadGuard {
 
   explicit BlasThreadGuard(int blas_threads) {
     if (blas_threads <= 0) return;
-    old_openblas = get_openblas_threads();
-    set_openblas_threads(blas_threads);
+    int cur_ob = get_openblas_threads();
+    if (cur_ob > 0 && cur_ob != blas_threads) {
+      old_openblas = cur_ob;
+      set_openblas_threads(blas_threads);
+    }
 
-    old_accelerate = get_accelerate_threading();
     // BLAS_THREADING_MULTI_THREADED = 0, BLAS_THREADING_SINGLE_THREADED = 1
-    set_accelerate_threading((blas_threads == 1) ? 1 : 0);
+    int target_acc = (blas_threads == 1) ? 1 : 0;
+    int cur_acc = get_accelerate_threading();
+    if (cur_acc >= 0 && cur_acc != target_acc) {
+      old_accelerate = cur_acc;
+      set_accelerate_threading(target_acc);
+    }
   }
 
   ~BlasThreadGuard() {
@@ -103,13 +114,20 @@ struct ThreadGuard {
   explicit ThreadGuard(int threads, bool blas_single_thread = false, bool eigen_single_thread = false)
     : blas_guard(blas_single_thread ? 1 : threads) {
     if (eigen_single_thread || threads > 0) {
-      old_eigen = Eigen::nbThreads();
-      Eigen::setNbThreads(eigen_single_thread ? 1 : threads);
+      int target_eigen = eigen_single_thread ? 1 : threads;
+      int cur_eigen = Eigen::nbThreads();
+      if (cur_eigen != target_eigen) {
+        old_eigen = cur_eigen;
+        Eigen::setNbThreads(target_eigen);
+      }
     }
     if (threads <= 0) return;
 #ifdef _OPENMP
-    old_omp = omp_get_max_threads();
-    omp_set_num_threads(threads);
+    int cur_omp = omp_get_max_threads();
+    if (cur_omp != threads) {
+      old_omp = cur_omp;
+      omp_set_num_threads(threads);
+    }
 #endif
   }
 
@@ -182,16 +200,7 @@ struct MetricResult {
 inline double compute_qwk_concordance_cpp(
     double sum_err2, double sum_y, double sum_p,
     double sum_y2, double sum_p2, int N) {
-  if (N <= 0) return 0.0;
-  double invN = 1.0 / static_cast<double>(N);
-  double num = sum_err2 * invN;
-  double my = sum_y * invN;
-  double mp = sum_p * invN;
-  double den = sum_y2 * invN + sum_p2 * invN - 2.0 * my * mp;
-  if (!std::isfinite(den) || den <= 1e-15) {
-    return (std::isfinite(num) && num <= 1e-15) ? 1.0 : 0.0;
-  }
-  return 1.0 - num / den;
+  return evofe::compute_qwk_concordance(sum_err2, sum_y, sum_p, sum_y2, sum_p2, N);
 }
 
 namespace detail {
@@ -201,21 +210,24 @@ inline int fill_binary_auc_pairs(
     const double* __restrict__ y_v_ptr,
     int N_val,
     std::vector<std::pair<double, int>>& pairs,
+    int& out_n_valid,
     int n_threads) {
   if (static_cast<int>(pairs.size()) < N_val) {
     pairs.resize(N_val);
   }
   int n_pos = 0;
-#if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:n_pos) schedule(static) if (n_threads > 1 && N_val >= 65536)
-#endif
+  int n_valid = 0;
   for (int i = 0; i < N_val; ++i) {
-    int y = (y_v_ptr[i] > 0.0) ? 1 : 0;
+    const double yv = y_v_ptr[i];
+    if (!std::isfinite(yv)) continue;
+    const int y = (yv > 0.0) ? 1 : 0;
     n_pos += y;
-    double pv = p0[i];
-    double p = std::isfinite(pv) ? pv : -1e300;
-    pairs[i] = { p, y };
+    const double pv = p0[i];
+    const double p = std::isfinite(pv) ? pv : -1e300;
+    pairs[n_valid++] = { p, y };
   }
+  (void)n_threads;
+  out_n_valid = n_valid;
   return n_pos;
 }
 
@@ -441,18 +453,20 @@ inline MetricResult compute_val_metric(
       std::vector<std::pair<double, int>> local_pairs;
       std::vector<std::pair<double, int>>& pairs =
           (auc_pairs_buf != nullptr) ? *auc_pairs_buf : local_pairs;
-      int n_pos = detail::fill_binary_auc_pairs(p0, y_v_ptr, N_val, pairs, n_threads);
-      if (n_pos == 0) return { 0.0, "Val PR-AUC", true };
-      if (n_pos == N_val) return { 1.0, "Val PR-AUC", true };
-      std::sort(pairs.begin(), pairs.begin() + N_val, [](const auto& a, const auto& b) {
+      int n_valid = 0;
+      int n_pos = detail::fill_binary_auc_pairs(p0, y_v_ptr, N_val, pairs, n_valid, n_threads);
+      if (n_valid <= 0 || n_pos == 0) return { 0.0, "Val PR-AUC", true };
+      if (n_pos == n_valid) return { 1.0, "Val PR-AUC", true };
+      std::sort(pairs.begin(), pairs.begin() + n_valid, [](const auto& a, const auto& b) {
         return a.first > b.first;
       });
       double ap_sum = 0.0;
       double cum_tp = 0.0;
       size_t i = 0;
-      while (i < static_cast<size_t>(N_val)) {
+      const size_t nv = static_cast<size_t>(n_valid);
+      while (i < nv) {
         size_t j = i + 1;
-        while (j < static_cast<size_t>(N_val) && std::abs(pairs[j].first - pairs[i].first) <= 1e-12) {
+        while (j < nv && std::abs(pairs[j].first - pairs[j - 1].first) <= 1e-12) {
           j++;
         }
         double delta_tp = 0.0;
@@ -471,17 +485,19 @@ inline MetricResult compute_val_metric(
       std::vector<std::pair<double, int>> local_pairs;
       std::vector<std::pair<double, int>>& pairs =
           (auc_pairs_buf != nullptr) ? *auc_pairs_buf : local_pairs;
-      int n_pos = detail::fill_binary_auc_pairs(p0, y_v_ptr, N_val, pairs, n_threads);
-      int n_neg = N_val - n_pos;
+      int n_valid = 0;
+      int n_pos = detail::fill_binary_auc_pairs(p0, y_v_ptr, N_val, pairs, n_valid, n_threads);
+      int n_neg = n_valid - n_pos;
       if (n_pos == 0 || n_neg == 0) return { 0.5, "Val AUC", true };
-      std::sort(pairs.begin(), pairs.begin() + N_val, [](const auto& a, const auto& b) {
+      std::sort(pairs.begin(), pairs.begin() + n_valid, [](const auto& a, const auto& b) {
         return a.first < b.first;
       });
       double pos_rank_sum = 0.0;
       size_t i = 0;
-      while (i < static_cast<size_t>(N_val)) {
+      const size_t nv = static_cast<size_t>(n_valid);
+      while (i < nv) {
         size_t j = i + 1;
-        while (j < static_cast<size_t>(N_val) && std::abs(pairs[j].first - pairs[i].first) <= 1e-12) {
+        while (j < nv && pairs[j].first == pairs[i].first) {
           j++;
         }
         double avg_rank = 0.5 * ((i + 1) + j);
@@ -502,19 +518,29 @@ inline MetricResult compute_val_metric(
     }
     // Default for binary classification: logloss (1 log call per row)
     double ll_sum = 0.0;
+    int n_valid = 0;
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(n_threads) reduction(+:ll_sum) schedule(static) if (n_threads > 1 && N_val >= 32768)
+#pragma omp parallel for num_threads(n_threads) reduction(+:ll_sum, n_valid) schedule(static) if (n_threads > 1 && N_val >= 32768)
 #endif
     for (int i = 0; i < N_val; ++i) {
-      double p = std::clamp(p0[i], 1e-15, 1.0 - 1e-15);
-      double p_true = (y_v_ptr[i] > 0.0) ? p : (1.0 - p);
+      const double yv = y_v_ptr[i];
+      if (!std::isfinite(yv)) continue;
+      n_valid++;
+      const double pv = p0[i];
+      const double p = std::isfinite(pv) ? std::clamp(pv, 1e-15, 1.0 - 1e-15) : 1e-15;
+      const double p_true = (yv > 0.0) ? p : (1.0 - p);
       ll_sum -= std::log(p_true);
     }
-    return { ll_sum / N_val, "Val logloss", false };
+    return { (n_valid > 0) ? (ll_sum / n_valid) : 0.0, "Val logloss", false };
   }
 
   // task == "multiclass"
   const size_t stride = static_cast<size_t>(val_preds.outerStride());
+  if (m == "auc") {
+    double auc = evofe::compute_multiclass_auc_ovr_impl(
+        y_v_ptr, p0, stride, N_val, out_dim, false, n_threads);
+    return { auc, "Val AUC", true };
+  }
   if (m == "accuracy" || m == "acc") {
     long long correct = detail::count_multiclass_correct(p0, stride, y_v_ptr, N_val, out_dim, n_threads);
     return { static_cast<double>(correct) / N_val, "Val accuracy", true };
