@@ -173,7 +173,7 @@
     eval_stats_mse <- function(st, w) {
       max(0.0, as.numeric(crossprod(w, as.numeric(st$G %*% w))))
     }
-    solve_prepared <- function(st, gamma, u_init = rep(0.0, M)) {
+    solve_prepared <- function(prep, gamma, u_init = rep(0.0, M)) {
       sp <- gamma * y_var * pen
       last_u <- NULL
       last_res <- NULL
@@ -181,7 +181,7 @@
         if (!identical(u, last_u)) {
           ew <- exp(u - max(u))
           w <- ew / sum(ew)
-          Gw <- as.numeric(st$G %*% w)
+          Gw <- as.numeric(prep$G %*% w)
           val <- max(0.0, sum(w * Gw)) + sum(sp * (w - u0)^2)
           gw <- 2.0 * Gw + 2.0 * sp * (w - u0)
           last_u <<- u
