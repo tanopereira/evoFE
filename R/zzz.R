@@ -27,6 +27,8 @@ utils::globalVariables(c(
   "woe",         # woe_encode transformer
   "x",           # target_encode by column
   "x_key",       # numeric_target_encode exact key column
+  "x_num",       # numeric_target_encode numeric key column
+  "j_id",        # pairwise integer-code joint key column
   "x_joint",     # cat_interaction_target_encode
   "y",           # target_encode target column
   # transformers_encodings_target.R data.table NSE symbols
@@ -38,5 +40,5 @@ utils::globalVariables(c(
   "oof_s1", "oof_s2", "g_sd_oof", "i.g_sd_oof", "sd_oof",
   "f_tot_ev", "f_tot_nev", "f_ev", "f_nev", "i.n_events", "i.n_nonevents",
   "oof_ev", "oof_nev", "i.f_tot_ev", "i.f_tot_nev", "oof_tot_ev", "oof_tot_nev",
-  "oof_woe", "ev", "nev"
+  "oof_woe", "ev", "nev", "g", "ote", "otn"
 ))

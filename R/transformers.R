@@ -294,17 +294,149 @@ is_verbose <- function() {
 }
 
 .extract_numeric_matrix <- function(data, cols) {
-  if (length(cols) == 0L) {
-    return(matrix(numeric(0), nrow = nrow(data), ncol = 0L))
+  n_rows <- nrow(data)
+  p <- length(cols)
+  if (p == 0L) {
+    return(matrix(numeric(0), nrow = n_rows, ncol = 0L))
   }
-  sub_df <- if (data.table::is.data.table(data)) {
-    data[, cols, with = FALSE]
-  } else {
-    data[, cols, drop = FALSE]
+  out <- matrix(0.0, nrow = n_rows, ncol = p, dimnames = list(NULL, cols))
+  if (n_rows == 0L) return(out)
+  for (j in seq_len(p)) {
+    raw_v <- data[[cols[j]]]
+    if (is.double(raw_v) && !is.object(raw_v)) {
+      out[, j] <- raw_v
+    } else if (is.factor(raw_v) || is.integer(raw_v) || is.logical(raw_v)) {
+      out[, j] <- as.double(raw_v)
+    } else {
+      out[, j] <- suppressWarnings(as.double(raw_v))
+    }
   }
-  x <- data.matrix(sub_df)
-  if (!is.double(x)) storage.mode(x) <- "double"
-  x
+  out
+}
+
+# Single-allocation fused extraction, finite mean/SD calculation, mean imputation, and z-score scaling.
+# Algebraically identical to matrix_impute_and_scale(.extract_numeric_matrix(data, cols), stats)
+# while avoiding 6-8 intermediate N x P matrix allocations on 100k-1M row tables.
+.fast_extract_and_scale <- function(data, cols, stats = NULL) {
+  n_rows <- nrow(data)
+  p <- length(cols)
+  Z <- matrix(0.0, nrow = n_rows, ncol = p, dimnames = list(NULL, if (p > 0L) cols else NULL))
+  if (p == 0L || n_rows == 0L) {
+    return(list(X = Z, stats = stats, mu = numeric(0), sigma = numeric(0)))
+  }
+
+  if (!is.null(stats)) {
+    mu <- if (!is.null(stats$mu)) stats$mu else stats$center
+    sigma <- if (!is.null(stats$sigma)) stats$sigma else stats$scale
+    if (!is.null(names(mu)) && all(cols %in% names(mu))) {
+      mu <- mu[cols]
+      sigma <- sigma[cols]
+    }
+    for (j in seq_len(p)) {
+      raw_v <- data[[cols[j]]]
+      v <- if (is.double(raw_v) && !is.object(raw_v)) {
+        raw_v
+      } else if (is.factor(raw_v) || is.integer(raw_v) || is.logical(raw_v)) {
+        as.double(raw_v)
+      } else {
+        suppressWarnings(as.double(raw_v))
+      }
+      mu_j <- mu[j]
+      if (is.na(mu_j) || !is.finite(mu_j)) mu_j <- 0.0
+      sd_j <- sigma[j]
+      if (is.na(sd_j) || !is.finite(sd_j) || sd_j == 0.0) sd_j <- 1.0
+      inv_sd <- 1.0 / sd_j
+      fin <- is.finite(v)
+      if (all(fin)) {
+        Z[, j] <- (v - mu_j) * inv_sd
+      } else if (any(fin)) {
+        Z[fin, j] <- (v[fin] - mu_j) * inv_sd
+      }
+    }
+    return(list(X = Z, stats = stats, mu = mu, sigma = sigma))
+  }
+
+  mu <- numeric(p)
+  sigma <- rep.int(1.0, p)
+  names(mu) <- cols
+  names(sigma) <- cols
+
+  for (j in seq_len(p)) {
+    raw_v <- data[[cols[j]]]
+    v <- if (is.double(raw_v) && !is.object(raw_v)) {
+      raw_v
+    } else if (is.factor(raw_v) || is.integer(raw_v) || is.logical(raw_v)) {
+      as.double(raw_v)
+    } else {
+      suppressWarnings(as.double(raw_v))
+    }
+    fin <- is.finite(v)
+    if (all(fin)) {
+      mu_j <- sum(v) / n_rows
+      if (!is.finite(mu_j)) mu_j <- 0.0
+      d <- v - mu_j
+      sd_j <- if (n_rows > 1L) sqrt(sum(d * d) / (n_rows - 1.0)) else 1.0
+      if (!is.finite(sd_j) || sd_j == 0.0) sd_j <- 1.0
+      mu[j] <- mu_j
+      sigma[j] <- sd_j
+      Z[, j] <- d * (1.0 / sd_j)
+    } else {
+      n_fin <- sum(fin)
+      if (n_fin > 0L) {
+        vf <- v[fin]
+        mu_j <- sum(vf) / n_fin
+        if (!is.finite(mu_j)) mu_j <- 0.0
+        d <- vf - mu_j
+        sd_j <- if (n_fin > 1L) sqrt(sum(d * d) / (n_fin - 1.0)) else 1.0
+        if (!is.finite(sd_j) || sd_j == 0.0) sd_j <- 1.0
+        mu[j] <- mu_j
+        sigma[j] <- sd_j
+        Z[fin, j] <- d * (1.0 / sd_j)
+      }
+    }
+  }
+
+  computed_stats <- list(mu = mu, sigma = sigma)
+  list(X = Z, stats = computed_stats, mu = mu, sigma = sigma)
+}
+
+# Fast multi-component prediction cache lookup:
+# - On transient call-scoped caches (`apply_individual` / `predict`), uses O(1) column-pointer
+#   addresses while pinning live SEXP references inside the cache entry so GC can never recycle
+#   an address during the call. Skips matrix extraction, imputation, scaling, and XDR serialization.
+# - On direct persistent `state$preds_cache` calls, hashes raw input columns before extraction/scaling.
+.cached_multi_preds <- function(data, cols, state, compute_fn, extra_key = "", on_hit_fn = NULL) {
+  pc <- if (is.list(state)) state$preds_cache else NULL
+  if (is.null(pc) || !is.environment(pc)) {
+    return(compute_fn())
+  }
+  raw_cols <- lapply(cols, function(cn) data[[cn]])
+  if (isTRUE(attr(pc, "call_scoped", exact = TRUE))) {
+    addrs <- vapply(raw_cols, data.table::address, character(1L))
+    key <- paste0("ptr:", extra_key, nrow(data), ":", paste(addrs, collapse = ","))
+    if (exists(key, envir = pc, inherits = FALSE)) {
+      if (!is.null(on_hit_fn)) on_hit_fn(pc, key)
+      return(get(key, envir = pc, inherits = FALSE)$preds)
+    }
+    preds <- compute_fn()
+    assign(key, list(cols = raw_cols, preds = preds), envir = pc)
+    return(preds)
+  }
+  key <- paste0("val:", extra_key, digest::digest(raw_cols, algo = "xxhash64"))
+  if (exists(key, envir = pc, inherits = FALSE)) {
+    if (!is.null(on_hit_fn)) on_hit_fn(pc, key)
+    return(get(key, envir = pc, inherits = FALSE))
+  }
+  preds <- compute_fn()
+  assign(key, preds, envir = pc)
+  preds
+}
+
+.matrices_identical_values <- function(a, b) {
+  !is.null(a) && !is.null(b) &&
+    identical(dim(a), dim(b)) &&
+    !anyNA(a) && !anyNA(b) &&
+    identical(as.vector(a), as.vector(b))
 }
 
 .is_datetime_col <- function(x) {
@@ -400,27 +532,30 @@ is_verbose <- function() {
   index_preds <- function(p, idx) {
     if (is.matrix(p)) p[idx, , drop = FALSE] else p[idx]
   }
-  x_key <- digest::digest(x, algo = "xxhash64")
+  pc <- state$preds_cache
+  use_val_cache <- !is.null(pc) && is.environment(pc) && !isTRUE(attr(pc, "call_scoped", exact = TRUE))
+  need_x_key <- use_val_cache || (!is.null(state$fit_x_key) && !is.null(state$fit_inv_idx) && nrow(x) == length(state$fit_inv_idx))
+  x_key <- if (need_x_key) digest::digest(x, algo = "xxhash64") else NULL
 
-  if (!is.null(state$preds_cache) && exists(x_key, envir = state$preds_cache)) {
-    return(get(x_key, envir = state$preds_cache))
+  if (use_val_cache && exists(x_key, envir = pc, inherits = FALSE)) {
+    return(get(x_key, envir = pc, inherits = FALSE))
   }
 
   preds <- NULL
-  if (!is.null(state$fit_x_key) && !is.null(state$fit_inv_idx) &&
+  if (!is.null(x_key) && !is.null(state$fit_x_key) && !is.null(state$fit_inv_idx) &&
       nrow(x) == length(state$fit_inv_idx) && identical(x_key, state$fit_x_key)) {
     if (verbose) {
       message(sprintf("  [%s] (Fast Path): using cached training predictions (%d rows). 0.000 s", tag, nrow(x)))
     }
     preds <- index_preds(train_preds, state$fit_inv_idx)
-  } else if (nrow(x) == nrow(state$x_train) && all(x == state$x_train)) {
+  } else if (.matrices_identical_values(x, state$x_train)) {
     if (verbose) {
       message(sprintf("  [%s] (Fast Path): using cached training predictions. 0.000 s", tag))
     }
     preds <- train_preds
   } else {
     dd <- .dedup_matrix_rows(x)
-    if (nrow(dd$x_unique) == nrow(state$x_train) && all(dd$x_unique == state$x_train)) {
+    if (.matrices_identical_values(dd$x_unique, state$x_train)) {
       if (verbose) {
         message(sprintf("  [%s] (Fast Path): matched %d unique training rows for %d rows. 0.000 s",
                         tag, nrow(dd$x_unique), nrow(x)))
@@ -442,13 +577,13 @@ is_verbose <- function() {
     }
   }
 
-  if (!is.null(state$preds_cache)) {
-    assign(x_key, preds, envir = state$preds_cache)
+  if (use_val_cache) {
+    assign(x_key, preds, envir = pc)
   }
   preds
 }
 
-# Cache-aware KNN apply for clustering transformers.
+# Cache-aware and dedup-aware KNN apply for clustering transformers.
 # `get_preds(nearest_indices, state)` maps neighbour indices -> prediction vector.
 # When x_test is identical to the training set, indices are the identity permutation.
 .cluster_knn_apply <- function(x_test, state, get_preds, verbose = FALSE, tag = "Apply") {
@@ -456,48 +591,82 @@ is_verbose <- function() {
     return(rep(0, nrow(x_test)))
 
   x_train <- state$x_train
+  pc <- state$preds_cache
+  use_val_cache <- !is.null(pc) && is.environment(pc) && !isTRUE(attr(pc, "call_scoped", exact = TRUE))
+  need_key <- use_val_cache || (!is.null(state$fit_x_key) && !is.null(state$fit_inv_idx) && nrow(x_test) == length(state$fit_inv_idx))
+  key <- if (need_key) digest::digest(x_test, algo = "xxhash64") else NULL
+
+  if (use_val_cache && exists(key, envir = pc, inherits = FALSE)) {
+    return(get(key, envir = pc, inherits = FALSE))
+  }
+
+  run_knn_idx <- function(xq) {
+    if (nrow(xq) == 0L) return(integer(0))
+    idx <- tryCatch(
+      quitefastmst::knn_euclid(x_train, k = 1L, Y = xq)$nn.index[, 1],
+      error = function(e) {
+        x_train_mat <- as.matrix(x_train)
+        x_test_mat <- as.matrix(xq)
+        if (!is.numeric(x_train_mat)) storage.mode(x_train_mat) <- "numeric"
+        if (!is.numeric(x_test_mat)) storage.mode(x_test_mat) <- "numeric"
+
+        if (nrow(x_test_mat) == 0L) return(integer(0))
+
+        train_norms_sq <- rowSums(x_train_mat^2)
+        n_test_m <- nrow(x_test_mat)
+        block_sz <- 1024L
+        if (n_test_m == 1L) {
+          D_row <- as.vector(-2 * tcrossprod(x_test_mat, x_train_mat)) + train_norms_sq
+          res <- which.min(D_row)
+          if (length(res) == 0L) 1L else res
+        } else {
+          out_idx <- integer(n_test_m)
+          for (s in seq.int(1L, n_test_m, by = block_sz)) {
+            e <- min(n_test_m, s + block_sz - 1L)
+            D_blk <- sweep(-2 * tcrossprod(x_test_mat[s:e, , drop = FALSE], x_train_mat), 2, train_norms_sq, "+")
+            bad_r <- rowSums(!is.finite(D_blk)) == ncol(D_blk)
+            if (any(!is.finite(D_blk))) D_blk[!is.finite(D_blk)] <- Inf
+            idx_blk <- max.col(-D_blk, ties.method = "first")
+            if (any(bad_r)) idx_blk[bad_r] <- 1L
+            out_idx[s:e] <- idx_blk
+          }
+          out_idx
+        }
+      }
+    )
+    if (anyNA(idx)) idx[is.na(idx)] <- 1L
+    idx
+  }
 
   compute <- function() {
-    if (nrow(x_test) == nrow(x_train) && all(x_test == x_train)) {
+    if (!is.null(key) && !is.null(state$fit_x_key) && !is.null(state$fit_inv_idx) &&
+        nrow(x_test) == length(state$fit_inv_idx) && identical(key, state$fit_x_key)) {
+      if (verbose)
+        message(sprintf("  [%s] KNN (Fast Path): using cached training predictions (%d rows). 0.000 s", tag, nrow(x_test)))
+      get_preds(state$fit_inv_idx, state)
+    } else if (.matrices_identical_values(x_test, x_train)) {
       if (verbose)
         message(sprintf("  [%s] KNN (Fast Path): using cached training predictions. 0.000 s", tag))
       get_preds(seq_len(nrow(x_train)), state)
+    } else if (nrow(x_test) >= 64L) {
+      t0 <- Sys.time()
+      dd <- .dedup_matrix_rows(x_test)
+      if (.matrices_identical_values(dd$x_unique, x_train)) {
+        if (verbose)
+          message(sprintf("  [%s] KNN (Fast Path): matched %d unique training rows. 0.000 s", tag, nrow(dd$x_unique)))
+        get_preds(dd$inv_idx, state)
+      } else {
+        u_idx <- run_knn_idx(dd$x_unique)
+        u_preds <- get_preds(u_idx, state)
+        if (verbose)
+          message(sprintf("  [%s] KNN: %d unique (%d total) test -> %d train rows. %.3f s",
+                          tag, nrow(dd$x_unique), nrow(x_test), nrow(x_train),
+                          as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+        if (isTRUE(dd$has_dups)) u_preds[dd$inv_idx] else u_preds
+      }
     } else {
       t0 <- Sys.time()
-      idx <- tryCatch(
-        quitefastmst::knn_euclid(x_train, k = 1L, Y = x_test)$nn.index[, 1],
-        error = function(e) {
-          x_train_mat <- as.matrix(x_train)
-          x_test_mat <- as.matrix(x_test)
-          if (!is.numeric(x_train_mat)) storage.mode(x_train_mat) <- "numeric"
-          if (!is.numeric(x_test_mat)) storage.mode(x_test_mat) <- "numeric"
-
-          if (nrow(x_test_mat) == 0L) {
-            return(integer(0))
-          }
-
-          train_norms_sq <- rowSums(x_train_mat^2)
-          n_test_m <- nrow(x_test_mat)
-          block_sz <- 1024L
-          if (n_test_m == 1L) {
-            D_row <- as.vector(-2 * tcrossprod(x_test_mat, x_train_mat)) + train_norms_sq
-            res <- which.min(D_row)
-            if (length(res) == 0L) NA_integer_ else res
-          } else {
-            out_idx <- integer(n_test_m)
-            for (s in seq.int(1L, n_test_m, by = block_sz)) {
-              e <- min(n_test_m, s + block_sz - 1L)
-              D_blk <- sweep(-2 * tcrossprod(x_test_mat[s:e, , drop = FALSE], x_train_mat), 2, train_norms_sq, "+")
-              bad_r <- rowSums(!is.finite(D_blk)) == ncol(D_blk)
-              if (any(!is.finite(D_blk))) D_blk[!is.finite(D_blk)] <- Inf
-              idx_blk <- max.col(-D_blk, ties.method = "first")
-              if (any(bad_r)) idx_blk[bad_r] <- NA_integer_
-              out_idx[s:e] <- idx_blk
-            }
-            out_idx
-          }
-        }
-      )
+      idx <- run_knn_idx(x_test)
       if (verbose)
         message(sprintf("  [%s] KNN: %d test -> %d train rows. %.3f s",
                         tag, nrow(x_test), nrow(x_train),
@@ -506,14 +675,10 @@ is_verbose <- function() {
     }
   }
 
-  if (is.null(state$preds_cache)) return(compute())
-
-  key <- digest::digest(x_test, algo = "xxhash64")
-  if (exists(key, envir = state$preds_cache))
-    return(get(key, envir = state$preds_cache))
-
   preds <- compute()
-  assign(key, preds, envir = state$preds_cache)
+  if (use_val_cache) {
+    assign(key, preds, envir = pc)
+  }
   preds
 }
 

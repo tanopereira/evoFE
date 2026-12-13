@@ -34,11 +34,32 @@
     pc <- get(pc_key, envir = target_env, inherits = FALSE)
   } else {
     pc <- new.env(hash = TRUE, parent = emptyenv())
+    attr(pc, "call_scoped") <- TRUE
     assign(pc_key, pc, envir = target_env)
   }
   apply_state <- state
   apply_state$preds_cache <- pc
   apply_state
+}
+
+.set_dt_col <- function(dt, col, val) {
+  if (data.table::is.data.table(dt)) {
+    if (col %in% names(dt) || data.table::truelength(dt) > ncol(dt)) {
+      data.table::set(dt, j = col, value = val)
+    } else {
+      dt[, (col) := val]
+    }
+  } else {
+    dt[[col]] <- val
+  }
+  dt
+}
+
+.valid_row_id <- function(idx, max_len) {
+  if (is.null(idx)) return(FALSE)
+  n_idx <- length(idx)
+  if (n_idx == 0L) return(TRUE)
+  !anyNA(idx) && min(idx) >= 1L && max_len >= max(idx)
 }
 
 #' Apply a single gene to a dataset
@@ -163,7 +184,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
         }
       }
       tr_idx <- attr(train_data, ".row_id")
-      if (!is.null(tr_idx) && length(new_col_full) >= max(tr_idx)) {
+      if (.valid_row_id(tr_idx, length(new_col_full))) {
         new_col_train <- new_col_full[tr_idx]
       } else if (is.null(tr_idx) && length(new_col_full) == nrow(train_data)) {
         new_col_train <- new_col_full
@@ -214,22 +235,32 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
     }
 
     if (out_type == "categorical") {
-      new_col_train <- as.factor(new_col_train)
+      if (is.null(target_col) && is.list(state) && !is.null(state$levels)) {
+        if (!is.factor(new_col_train) || !identical(levels(new_col_train), state$levels)) {
+          new_col_train <- factor(new_col_train, levels = state$levels)
+        }
+      } else {
+        if (!is.factor(new_col_train)) {
+          new_col_train <- as.factor(new_col_train)
+        }
+        if (!is.null(target_col) && is.list(gene$state) && !identical(gene$state$levels, levels(new_col_train))) {
+          gene$state$levels <- levels(new_col_train)
+          state <- gene$state
+          if (!is.null(cache_key)) {
+            target_cache <- if (use_global_fit && !is.null(eff_global_cache)) eff_global_cache else state_cache
+            if (!is.null(target_cache)) {
+              assign(cache_key, state, envir = target_cache)
+            }
+          }
+        }
+      }
     }
 
-    if (data.table::is.data.table(train_data)) {
-      train_data[, (gene$output_col) := new_col_train]
-    } else {
-      train_data[[gene$output_col]] <- new_col_train
-    }
+    train_data <- .set_dt_col(train_data, gene$output_col, new_col_train)
 
     # Commit globally computed column to full_data after train passes validation
     if (can_use_global && !col_exists_full && !is.null(new_col_full)) {
-      if (data.table::is.data.table(full_data)) {
-        full_data[, (gene$output_col) := new_col_full]
-      } else {
-        full_data[[gene$output_col]] <- new_col_full
-      }
+      full_data <- .set_dt_col(full_data, gene$output_col, new_col_full)
       col_exists_full <- TRUE
     }
   }
@@ -246,7 +277,7 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
         }
       }
       va_idx <- attr(val_data, ".row_id")
-      if (!is.null(va_idx) && length(new_col_full) >= max(va_idx)) {
+      if (.valid_row_id(va_idx, length(new_col_full))) {
         new_col_val <- new_col_full[va_idx]
       } else {
         new_col_val <- t_def$apply_func(val_data, gene, apply_state)
@@ -270,13 +301,11 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
         tf_char <- as.character(train_factor)
         sort(unique(tf_char[!is.na(tf_char)]), method = "radix")
       }
-      new_col_val <- factor(new_col_val, levels = train_levels)
+      if (!is.factor(new_col_val) || !identical(levels(new_col_val), train_levels)) {
+        new_col_val <- factor(new_col_val, levels = train_levels)
+      }
     }
-    if (data.table::is.data.table(val_data)) {
-      val_data[, (gene$output_col) := new_col_val]
-    } else {
-      val_data[[gene$output_col]] <- new_col_val
-    }
+    val_data <- .set_dt_col(val_data, gene$output_col, new_col_val)
   }
 
   # Apply to full_data only when global unsupervised fitting is active
@@ -291,16 +320,14 @@ apply_gene <- function(gene, train_data, val_data = NULL, target_col = NULL, sta
           tf_char <- as.character(train_factor)
           sort(unique(tf_char[!is.na(tf_char)]), method = "radix")
         }
-        new_col_full <- factor(new_col_full, levels = train_levels)
+        if (!is.factor(new_col_full) || !identical(levels(new_col_full), train_levels)) {
+          new_col_full <- factor(new_col_full, levels = train_levels)
+        }
       } else if (is.double(new_col_full)) {
         new_col_full <- rcpp_sanitize_numeric_vec(new_col_full)
       }
     }
-    if (data.table::is.data.table(full_data)) {
-      full_data[, (gene$output_col) := new_col_full]
-    } else {
-      full_data[[gene$output_col]] <- new_col_full
-    }
+    full_data <- .set_dt_col(full_data, gene$output_col, new_col_full)
   }
 
   list(train = train_data, val = val_data, full = full_data, gene = gene)
@@ -339,16 +366,10 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
     NULL
   }
 
-  # Pre-compute target column hash once for all genes (avoids redundant hashing)
-  pre_hash <- if (!is.null(state_cache) && !is.null(target_col)) {
-    digest::digest(dt_train[[target_col]], algo = "xxhash64")
-  } else {
-    NULL
-  }
   if (!is.null(target_col) && is.null(state_cache)) {
     state_cache <- new.env(hash = TRUE, parent = emptyenv())
-    pre_hash <- digest::digest(dt_train[[target_col]], algo = "xxhash64")
   }
+  pre_hash <- NULL
 
   local_preds_cache <- new.env(hash = TRUE, parent = emptyenv())
   eff_preds_cache <- if (is.null(preds_cache_map)) {
@@ -359,6 +380,17 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
 
   new_genes <- list()
   for (gene in ind$genes) {
+    if (is.null(pre_hash) && !is.null(state_cache) && !is.null(target_col)) {
+      t_def_h <- evo_transformers[[gene$transformer_name]]
+      if (!is.null(t_def_h) && !is.null(t_def_h$fit_func)) {
+        is_sup_h <- is_supervised_transformer(gene, t_def_h)
+        use_glob_h <- !is_sup_h && !is.null(dt_full) && isTRUE(global_unsupervised) &&
+          all(gene$input_cols %in% names(dt_full))
+        if (!use_glob_h) {
+          pre_hash <- digest::digest(dt_train[[target_col]], algo = "xxhash64")
+        }
+      }
+    }
     res <- tryCatch(
       {
         if (!all(gene$input_cols %in% names(dt_train))) {
@@ -382,35 +414,19 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
         if (is_cat_fb) {
           lvls_fb <- if (!is.null(gene$state) && !is.null(gene$state$levels)) gene$state$levels else character(0)
           def_tr <- factor(rep(NA_character_, nrow(dt_train)), levels = lvls_fb)
-          if (data.table::is.data.table(dt_train)) {
-            dt_train[, (gene$output_col) := def_tr]
-          } else {
-            dt_train[[gene$output_col]] <- def_tr
-          }
+          dt_train <- .set_dt_col(dt_train, gene$output_col, def_tr)
           if (!is.null(dt_val)) {
             def_va <- factor(rep(NA_character_, nrow(dt_val)), levels = lvls_fb)
-            if (data.table::is.data.table(dt_val)) {
-              dt_val[, (gene$output_col) := def_va]
-            } else {
-              dt_val[[gene$output_col]] <- def_va
-            }
+            dt_val <- .set_dt_col(dt_val, gene$output_col, def_va)
           }
         } else {
           def_val <- 0.0
           if (!is.null(gene$state) && !is.null(gene$state$default_val) && is.numeric(gene$state$default_val)) {
             def_val <- gene$state$default_val
           }
-          if (data.table::is.data.table(dt_train)) {
-            dt_train[, (gene$output_col) := def_val]
-          } else {
-            dt_train[[gene$output_col]] <- def_val
-          }
+          dt_train <- .set_dt_col(dt_train, gene$output_col, def_val)
           if (!is.null(dt_val)) {
-            if (data.table::is.data.table(dt_val)) {
-              dt_val[, (gene$output_col) := def_val]
-            } else {
-              dt_val[[gene$output_col]] <- def_val
-            }
+            dt_val <- .set_dt_col(dt_val, gene$output_col, def_val)
           }
         }
         new_genes[[length(new_genes) + 1L]] <- gene
@@ -431,8 +447,11 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
 
   ind$genes <- new_genes
 
-  # Safety check: if genes were pruned and total active columns fell below min_active,
-  # restore raw columns to meet the safety floor
+  # Safety check: if genes were pruned and total active columns fell below the safety floor,
+  # restore raw columns. During training (!is.null(target_col)) or if an individual collapsed
+  # to 0 active features altogether, restore up to min_active (2 when >=2 cols exist).
+  # During inference (is.null(target_col)) on a valid >=1-feature trained recipe, never add
+  # extra columns (which would mismatch trained model ncol) or advance .Random.seed.
   all_num <- ind$all_numeric_cols
   all_cat <- ind$all_categorical_cols
   all_date <- ind$all_datetime_cols
@@ -440,23 +459,33 @@ apply_individual <- function(ind, train_data, val_data = NULL, target_col = NULL
   if (total_avail > 0) {
     total_active <- length(ind$numeric_cols) + length(ind$categorical_cols) + length(ind$datetime_cols) + length(ind$genes)
     min_active <- if (total_avail >= 2) 2 else 1
-    if (total_active < min_active) {
+    trigger_floor <- if (!is.null(target_col)) min_active else 1L
+    if (total_active < trigger_floor) {
       all_cols <- c(all_num, all_cat, all_date)
       active_cols <- c(ind$numeric_cols, ind$categorical_cols, ind$datetime_cols)
       inactive_cols <- setdiff(all_cols, active_cols)
       needed <- min_active - total_active
       if (length(inactive_cols) > 0) {
-        to_activate <- sample(inactive_cols, min(length(inactive_cols), needed))
+        to_activate <- .sample_one_or_k(inactive_cols, min(length(inactive_cols), needed))
         for (col in to_activate) {
           if (col %in% all_num) {
             ind$numeric_cols <- unique(c(ind$numeric_cols, col))
           } else if (col %in% all_cat) {
             ind$categorical_cols <- unique(c(ind$categorical_cols, col))
-          } else if (col %in% all_date) ind$datetime_cols <- unique(c(ind$datetime_cols, col))
+          } else if (col %in% all_date) {
+            ind$datetime_cols <- unique(c(ind$datetime_cols, col))
+          }
         }
       }
     }
   }
 
   list(train = dt_train, val = dt_val, full = dt_full, ind = ind)
+}
+
+.sample_one_or_k <- function(x, k) {
+  n <- length(x)
+  if (n == 0L || k <= 0L) return(character(0))
+  if (n == 1L) return(x)
+  x[sample.int(n, min(n, as.integer(k)))]
 }

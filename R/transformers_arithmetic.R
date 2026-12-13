@@ -1,6 +1,10 @@
 # Arithmetic transformers: safe logs, powers, ratios of numeric columns.
 # Split out of transformers.R; loaded after it (alphabetical file order).
 
+.as_double_col <- function(v) {
+  if (is.double(v) && !is.object(v)) v else as.double(v)
+}
+
 evo_transformers$log <- create_transformer(
   name = "log",
   type = "unary",
@@ -31,9 +35,11 @@ evo_transformers$reciprocal <- create_transformer(
   type = "unary",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
-    ifelse(x == 0, 0, 1 / x)
+    x <- .as_double_col(data[[gene$input_cols[1]]])
+    res <- 1.0 / x
+    zero <- !is.na(x) & (x == 0.0)
+    if (any(zero)) res[zero] <- 0.0
+    res
   },
   name_generator = function(gene) .gene_col_name(gene, "rec")
 )
@@ -46,7 +52,7 @@ evo_transformers$add <- create_transformer(
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
     input_cols <- gene$input_cols
-    Reduce(`+`, lapply(input_cols, function(c) as.numeric(data[[c]])))
+    Reduce(`+`, lapply(input_cols, function(c) .as_double_col(data[[c]])))
   },
   name_generator = function(gene) .gene_col_name(gene, "add"),
   allow_replace = TRUE
@@ -58,7 +64,7 @@ evo_transformers$subtract <- create_transformer(
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
     input_cols <- gene$input_cols
-    as.numeric(data[[input_cols[1]]]) - as.numeric(data[[input_cols[2]]])
+    .as_double_col(data[[input_cols[1]]]) - .as_double_col(data[[input_cols[2]]])
   },
   name_generator = function(gene) .gene_col_name(gene, "sub")
 )
@@ -69,7 +75,7 @@ evo_transformers$multiply <- create_transformer(
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
     input_cols <- gene$input_cols
-    Reduce(`*`, lapply(input_cols, function(c) as.numeric(data[[c]])))
+    Reduce(`*`, lapply(input_cols, function(c) .as_double_col(data[[c]])))
   },
   name_generator = function(gene) .gene_col_name(gene, "mul"),
   allow_replace = TRUE
@@ -81,9 +87,12 @@ evo_transformers$divide <- create_transformer(
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
     input_cols <- gene$input_cols
-    x <- data[[input_cols[1]]]
-    y <- data[[input_cols[2]]]
-    ifelse(y == 0, 0, x / y)
+    x <- .as_double_col(data[[input_cols[1]]])
+    y <- .as_double_col(data[[input_cols[2]]])
+    res <- x / y
+    zero <- !is.na(y) & (y == 0.0)
+    if (any(zero)) res[zero] <- 0.0
+    res
   },
   name_generator = function(gene) .gene_col_name(gene, "div")
 )
@@ -313,9 +322,8 @@ evo_transformers$row_min <- create_transformer(
   type = "multivariate",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
-    threads <- default_threads()
-    rcpp_fused_row_min(cols_list, threads = threads)
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_row_min(cols_list, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "rmin"),
   allow_replace = FALSE
@@ -326,9 +334,8 @@ evo_transformers$row_max <- create_transformer(
   type = "multivariate",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
-    threads <- default_threads()
-    rcpp_fused_row_max(cols_list, threads = threads)
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_row_max(cols_list, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "rmax"),
   allow_replace = FALSE
@@ -339,9 +346,8 @@ evo_transformers$relative_rating <- create_transformer(
   type = "multivariate",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
-    threads <- default_threads()
-    rcpp_fused_relative_rating(cols_list, threads = threads)
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_relative_rating(cols_list, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "rel"),
   allow_replace = FALSE
@@ -352,9 +358,8 @@ evo_transformers$geometric_mean <- create_transformer(
   type = "multivariate",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
-    threads <- default_threads()
-    rcpp_fused_geometric_mean(cols_list, eps = 1e-6, threads = threads)
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_geometric_mean(cols_list, eps = 1e-6, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "gmean"),
   allow_replace = FALSE
@@ -365,9 +370,8 @@ evo_transformers$harmonic_mean <- create_transformer(
   type = "multivariate",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
-    threads <- default_threads()
-    rcpp_fused_harmonic_mean(cols_list, eps = 1e-6, threads = threads)
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_harmonic_mean(cols_list, eps = 1e-6, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "hmean"),
   allow_replace = FALSE
@@ -378,9 +382,8 @@ evo_transformers$pythagorean_imbalance <- create_transformer(
   type = "multivariate",
   input_type = "numeric",
   apply_func = function(data, gene, state = NULL) {
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
-    threads <- default_threads()
-    rcpp_fused_pythagorean_imbalance(cols_list, eps = 1e-6, threads = threads)
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_pythagorean_imbalance(cols_list, eps = 1e-6, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "pimb"),
   allow_replace = FALSE
@@ -394,7 +397,7 @@ evo_transformers$row_sd <- create_transformer(
     n_rows <- nrow(data)
     if (n_rows == 0L) return(numeric(0))
     if (length(gene$input_cols) < 2L) return(rep(0.0, n_rows))
-    cols_list <- lapply(gene$input_cols, function(c) as.numeric(data[[c]]))
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
     rcpp_fused_row_sd(cols_list, threads = default_threads())
   },
   name_generator = function(gene) .gene_col_name(gene, "rsd"),
@@ -408,12 +411,19 @@ evo_transformers$row_na_count <- create_transformer(
   apply_func = function(data, gene, state = NULL) {
     n_rows <- nrow(data)
     if (n_rows == 0L || length(gene$input_cols) == 0L) return(rep(0.0, n_rows))
-    res <- numeric(n_rows)
+    res <- integer(n_rows)
     for (c in gene$input_cols) {
-      v <- suppressWarnings(as.numeric(data[[c]]))
-      res <- res + as.numeric(!is.finite(v))
+      raw_v <- data[[c]]
+      if (is.double(raw_v)) {
+        res <- res + !is.finite(raw_v)
+      } else if (is.integer(raw_v) || is.logical(raw_v)) {
+        res <- res + is.na(raw_v)
+      } else {
+        v <- suppressWarnings(as.double(raw_v))
+        res <- res + !is.finite(v)
+      }
     }
-    res
+    as.double(res)
   },
   name_generator = function(gene) .gene_col_name(gene, "rnac"),
   allow_replace = FALSE
