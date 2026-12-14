@@ -581,6 +581,36 @@
   list(row = cand_dt[best_idx[1L], , drop = FALSE], source = "bo")
 }
 
+.bhbo_fmt_params <- function(params, max_show = 4L) {
+  if (is.null(params) || length(params) == 0L) return("")
+  nms <- names(params)
+  if (is.null(nms)) return("")
+  n_tot <- length(params)
+  n_show <- if (is.null(max_show) || is.na(max_show) || max_show <= 0L) n_tot else min(n_tot, as.integer(max_show))
+  parts <- vapply(seq_len(n_show), function(i) {
+    v <- params[[i]]
+    val_str <- if (length(v) != 1L) {
+      paste(as.character(v), collapse = "/")
+    } else if (is.logical(v)) {
+      if (is.na(v)) "NA" else if (isTRUE(v)) "TRUE" else "FALSE"
+    } else if (is.integer(v)) {
+      sprintf("%d", v)
+    } else if (is.numeric(v)) {
+      if (!is.finite(v)) as.character(v)
+      else if (abs(v - round(v)) <= 1e-12 && abs(v) < 1e7) sprintf("%d", as.integer(round(v)))
+      else formatC(v, digits = 4L, format = "g")
+    } else {
+      as.character(v)
+    }
+    sprintf("%s=%s", nms[i], val_str)
+  }, character(1L))
+  out <- paste(parts, collapse = ", ")
+  if (n_tot > n_show) {
+    out <- sprintf("%s, +%d more", out, n_tot - n_show)
+  }
+  out
+}
+
 .bhbo_optimize <- function(eval_fold_fn, eval_split_fn, cleanup_trial_fn,
                            search_ps, tunable_defs, fixed_params,
                            mode = c("cv_folds", "param_fidelity", "single_fidelity"),
@@ -634,6 +664,21 @@
   keep_top_k <- max(1L, as.integer(bhbo_keep_top_k))
   keep_model_slots <- if (isTRUE(retain_top_k_models)) keep_top_k else 1L
   explore_frac <- min(0.95, max(0.0, as.numeric(bhbo_explore_frac)))
+
+  fmt_budget_pct <- function() {
+    as.integer(round(100.0 * as.numeric(used_units) / max(1.0, as.numeric(budget_units))))
+  }
+  log_bhbo_full <- function(tr, is_new, phase_tag = tr$source) {
+    if (!isTRUE(verbose)) return(invisible(NULL))
+    best_str <- if (is_new) {
+      sprintf(" *NEW BEST (%s)", .bhbo_fmt_params(tr$domain_params, 4L))
+    } else {
+      sprintf(" (best %.4f)", best_full_score)
+    }
+    message(sprintf("  [BHBO #%d | folds %d/%d | %d/%d (%d%%) | %-13s] Full: %.4f%s",
+                    tr$id, tr$r, k_max, used_units, budget_units, fmt_budget_pct(),
+                    phase_tag, tr$raw_score, best_str))
+  }
 
   make_trial <- function(search_row, source_tag) {
     dom <- .tuner_search_row_to_domain(search_row, search_ps, tunable_defs, fixed_params)
@@ -796,6 +841,17 @@
     )
   }
 
+  if (isTRUE(verbose)) {
+    n_init_planned <- nrow(init_rows$rows)
+    if (r_min < k_max) {
+      message(sprintf("  [BHBO] Budget: %d fold-units (%d folds, min-rung=%d) | Phase 1: %s screen (%d configs) -> top promotions -> Phase 2: BO + paired fold-racing",
+                      budget_units, k_max, r_min, mbo_design, n_init_planned))
+    } else {
+      message(sprintf("  [BHBO] Budget: %d full-fidelity evals (%d fold-units) | Phase 1: %d %s -> Phase 2: BO",
+                      as.integer(floor(budget_units / k_max)), budget_units, n_init_planned, mbo_design))
+    }
+  }
+
   for (idx in seq_len(nrow(init_rows$rows))) {
     row_i <- init_rows$rows[idx, , drop = FALSE]
     k_i <- .tuner_config_key(row_i, tunable_defs)
@@ -805,8 +861,29 @@
     tr <- advance_trial(tr, r_min)
     register_and_store(tr)
     if (r_min >= k_max) {
-      record_full_if_better(tr)
+      if (tr$full_eval && !tr$failed) {
+        is_new <- record_full_if_better(tr)
+        log_bhbo_full(tr, is_new)
+      } else if (tr$failed && isTRUE(verbose)) {
+        message(sprintf("  [BHBO #%d | folds %d/%d | %d/%d (%d%%) | %-13s] Failed",
+                        tr$id, tr$r, k_max, used_units, budget_units, fmt_budget_pct(), tr$source))
+      }
       sync_retained_models()
+    }
+  }
+
+  if (r_min < k_max && isTRUE(verbose) && length(trials) > 0L) {
+    p1_ok <- vapply(trials, function(t) !t$failed && is.finite(t$raw_score), logical(1L))
+    n_p1_fail <- sum(!p1_ok)
+    if (any(p1_ok)) {
+      sc_p1 <- vapply(trials[p1_ok], function(t) t$raw_score, numeric(1L))
+      fail_lbl <- if (n_p1_fail > 0L) sprintf(", %d failed", n_p1_fail) else ""
+      message(sprintf("  [BHBO Phase 1 | folds %d/%d | %d/%d (%d%%)] Screened %d configs (score range %.4f..%.4f%s)",
+                      r_min, k_max, used_units, budget_units, fmt_budget_pct(),
+                      length(trials), min(sc_p1), max(sc_p1), fail_lbl))
+    } else {
+      message(sprintf("  [BHBO Phase 1 | folds %d/%d | %d/%d (%d%%)] Screened %d configs (all failed)",
+                      r_min, k_max, used_units, budget_units, fmt_budget_pct(), length(trials)))
     }
   }
 
@@ -825,7 +902,10 @@
         }
       }
       trials[[p_top$id]] <- p_top
-      record_full_if_better(p_top)
+      if (isTRUE(p_top$full_eval) && !isTRUE(p_top$failed)) {
+        is_new_1 <- record_full_if_better(p_top)
+        log_bhbo_full(p_top, is_new_1, paste0(p_top$source, "->top1"))
+      }
 
       if (length(p1_ord) >= 2L && (budget_units - used_units) >= (step_cost_to(trials[[p1_ord[2L]]], k_max) + k_max)) {
         p_sec <- trials[[p1_ord[2L]]]
@@ -836,7 +916,10 @@
           }
         }
         trials[[p_sec$id]] <- p_sec
-        record_full_if_better(p_sec)
+        if (isTRUE(p_sec$full_eval) && !isTRUE(p_sec$failed)) {
+          is_new_2 <- record_full_if_better(p_sec)
+          log_bhbo_full(p_sec, is_new_2, paste0(p_sec$source, "->top2"))
+        }
         promo_slots <- 2L
       }
 
@@ -872,7 +955,10 @@
               (is.null(inc_trial) || adj_val >= best_full_score - 0.5 * stats_fo$sigma_pair)) {
             tr_p <- advance_trial(tr_p, k_max)
             trials[[pid]] <- tr_p
-            record_full_if_better(tr_p)
+            if (isTRUE(tr_p$full_eval) && !isTRUE(tr_p$failed)) {
+              is_new_p <- record_full_if_better(tr_p)
+              log_bhbo_full(tr_p, is_new_p, paste0(tr_p$source, "->promo"))
+            }
             sync_retained_models()
             promoted_any <- TRUE
             break
@@ -918,8 +1004,9 @@
         tr$pruned <- TRUE
         trials[[tr$id]] <- tr
         if (verbose) {
-          message(sprintf("  [BHBO Pruned r=%d/%d | %s] score=%.4f vs inc=%.4f",
-                          r_tgt, k_max, tr$source, tr$raw_score, best_full_score))
+          message(sprintf("  [BHBO #%d | folds %d/%d | %d/%d (%d%%) | %-13s] Pruned: %.4f (vs best %.4f)",
+                          tr$id, r_tgt, k_max, used_units, budget_units, fmt_budget_pct(),
+                          tr$source, tr$raw_score, best_full_score))
         }
         break
       }
@@ -927,10 +1014,13 @@
 
     if (tr$full_eval && !tr$failed) {
       is_new <- record_full_if_better(tr)
-      if (verbose) {
-        message(sprintf("  [BHBO Full r=%d/%d | %s%s] Fitness: %.4f",
-                        k_max, k_max, tr$source, if (is_new) " *" else "", tr$raw_score))
-      }
+      log_bhbo_full(tr, is_new)
+    } else if (tr$failed && isTRUE(verbose)) {
+      message(sprintf("  [BHBO #%d | folds %d/%d | %d/%d (%d%%) | %-13s] Failed",
+                      tr$id, tr$r, k_max, used_units, budget_units, fmt_budget_pct(), tr$source))
+    } else if (!tr$pruned && tr$r > 0L && isTRUE(verbose)) {
+      message(sprintf("  [BHBO #%d | folds %d/%d | %d/%d (%d%%) | %-13s] Paused: %.4f (budget limit)",
+                      tr$id, tr$r, k_max, used_units, budget_units, fmt_budget_pct(), tr$source, tr$raw_score))
     }
     sync_retained_models()
   }
@@ -997,13 +1087,20 @@
     )
   }
 
+  elapsed_sec <- proc.time()[["elapsed"]] - t_start
+  n_full <- length(full_ids)
+  n_pruned <- sum(vapply(trials, function(t) isTRUE(t$pruned), logical(1L)))
   list(
     inc_trial = inc_trial,
     tune_history = tune_history,
     top_k_configs = top_k_configs,
     used_units = used_units,
     budget_units = budget_units,
-    r_min = r_min
+    r_min = r_min,
+    n_trials = length(trials),
+    n_full = n_full,
+    n_pruned = n_pruned,
+    elapsed_sec = elapsed_sec
   )
 }
 
@@ -1551,9 +1648,15 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
       }
 
       if (verbose) {
-        message(sprintf("[BHBO] Optimization Complete for %s (%d/%d fold-units). Best parameters: %s",
-                        base_model_name, bhbo_res$used_units, bhbo_res$budget_units,
-                        paste0(names(best_hyperparams), "=", unlist(best_hyperparams), collapse = ", ")))
+        n_port <- if (!is.null(bhbo_res$top_k_configs)) length(bhbo_res$top_k_configs) else 1L
+        port_lbl <- if (n_port > 1L) sprintf(" | Portfolio: top-%d configs", n_port) else ""
+        best_sc_lbl <- if (!is.null(bhbo_res$inc_trial) && is.finite(bhbo_res$inc_trial$raw_score)) {
+          sprintf(" | Best CV: %.5f", bhbo_res$inc_trial$raw_score)
+        } else ""
+        message(sprintf("[BHBO] %s complete in %.1fs (%d/%d fold-units | %d trials: %d full, %d pruned)%s%s | Params: %s",
+                        base_model_name, bhbo_res$elapsed_sec, bhbo_res$used_units, bhbo_res$budget_units,
+                        bhbo_res$n_trials, bhbo_res$n_full, bhbo_res$n_pruned, best_sc_lbl, port_lbl,
+                        .bhbo_fmt_params(best_hyperparams, max_show = 0L)))
       }
     } else {
       # Legacy mlr3mbo optimization objective
