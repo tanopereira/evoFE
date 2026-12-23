@@ -87,9 +87,11 @@ rcpp_apply_post_calibrator <- function(preds, calibrator, threads = 1L) {
 #' @param n_cycles Integer: number of cycles in the coslog schedule (default 4; 0 = auto-scale based on epochs).
 #' @param stop_epoch Integer: optional target stopping epoch (<= n_epochs) when refitting without validation while preserving the n_epochs coslog schedule horizon (default 0 = run all n_epochs).
 #' @param compute_importances Logical: whether to compute feature importances via mean occlusion (default TRUE).
+#' @param p_drop Numeric: hidden dropout probability with flat-cosine schedule (default 0.15, matching PyTabKit RealMLP_TD).
+#' @param weight_decay Numeric: decoupled weight decay strength (default 0.02, matching PyTabKit RealMLP_TD).
 #' @return A List containing model weights, training statistics, and feature importances.
-rcpp_realmlp_train <- function(x_train, y_train, x_val = NULL, y_val = NULL, task = "regression", n_epochs = 256L, batch_size = -1L, lr = -1.0, early_stopping_rounds = 0L, seed = 42L, verbose = 0L, num_classes = 0L, threads = 1L, metric = "default", hidden_dim = 256L, n_cycles = 4L, stop_epoch = 0L, compute_importances = TRUE) {
-    .Call(`_evoFE_rcpp_realmlp_train`, x_train, y_train, x_val, y_val, task, n_epochs, batch_size, lr, early_stopping_rounds, seed, verbose, num_classes, threads, metric, hidden_dim, n_cycles, stop_epoch, compute_importances)
+rcpp_realmlp_train <- function(x_train, y_train, x_val = NULL, y_val = NULL, task = "regression", n_epochs = 256L, batch_size = -1L, lr = -1.0, early_stopping_rounds = 0L, seed = 42L, verbose = 0L, num_classes = 0L, threads = 1L, metric = "default", hidden_dim = 256L, n_cycles = 4L, stop_epoch = 0L, compute_importances = TRUE, p_drop = 0.15, weight_decay = 0.02) {
+    .Call(`_evoFE_rcpp_realmlp_train`, x_train, y_train, x_val, y_val, task, n_epochs, batch_size, lr, early_stopping_rounds, seed, verbose, num_classes, threads, metric, hidden_dim, n_cycles, stop_epoch, compute_importances, p_drop, weight_decay)
 }
 
 #' Predict with RealMLP Model in C++

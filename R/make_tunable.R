@@ -1567,6 +1567,20 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
     }
 
     # 4. Run optimization engine (BHBO vs legacy mlr3mbo)
+    # Task-aware calibration for RealMLP classification: PyTabKit's classification LR default is 0.04
+    # (vs 0.20 for regression), so cap the classification search ceiling at 0.12 (centered at ~0.035).
+    eff_tunable_defs <- tunable_defs
+    eff_search_ps <- search_ps
+    if (identical(base_model_name, "realmlp") && task %in% c("classification", "multiclass") &&
+        "realmlp_lr" %in% names(eff_tunable_defs) &&
+        is.numeric(eff_tunable_defs$realmlp_lr$upper) && eff_tunable_defs$realmlp_lr$upper > 0.12 &&
+        is.numeric(eff_tunable_defs$realmlp_lr$lower) && eff_tunable_defs$realmlp_lr$lower < 0.12) {
+      eff_tunable_defs$realmlp_lr$upper <- 0.12
+      eff_search_list <- lapply(names(eff_tunable_defs), function(n) make_param(n, eff_tunable_defs[[n]], is_search = TRUE))
+      names(eff_search_list) <- names(eff_tunable_defs)
+      eff_search_ps <- do.call(paradox::ps, eff_search_list)
+    }
+
     if (identical(tune_strategy, "bhbo")) {
       fid_param <- if (!is.null(base_evaluator$traits)) base_evaluator$traits$fidelity_param else NULL
       bhbo_mode <- if (!use_split) {
@@ -1600,8 +1614,8 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
           eval_split_fit(dom, active_folds = active_folds, retain_model = retain_model)
         },
         cleanup_trial_fn = cleanup_trial_fn,
-        search_ps = search_ps,
-        tunable_defs = tunable_defs,
+        search_ps = eff_search_ps,
+        tunable_defs = eff_tunable_defs,
         fixed_params = fixed_params,
         mode = bhbo_mode,
         k_max = k_max_bhbo,
@@ -1642,8 +1656,8 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         }
       } else {
         best_hyperparams <- .tuner_search_row_to_domain(
-          .make_sobol_stream(search_ps, tunable_defs, design_method = mbo_design, seed = extra_args$seed)$next_batch(1L),
-          search_ps, tunable_defs, fixed_params
+          .make_sobol_stream(eff_search_ps, eff_tunable_defs, design_method = mbo_design, seed = extra_args$seed)$next_batch(1L),
+          eff_search_ps, eff_tunable_defs, fixed_params
         )
       }
 

@@ -109,6 +109,22 @@ register_evaluator(
     n_epochs <- as.integer(nrounds)
     batch_size <- if (!is.null(extra_params$batch_size)) as.integer(extra_params$batch_size) else -1L
     lr_val <- if (!is.null(extra_params$realmlp_lr)) as.numeric(extra_params$realmlp_lr) else if (!is.null(extra_params$lr)) as.numeric(extra_params$lr) else -1.0
+    p_drop_val <- if (!is.null(extra_params$realmlp_p_drop)) {
+      as.numeric(extra_params$realmlp_p_drop)
+    } else if (!is.null(extra_params$p_drop)) {
+      as.numeric(extra_params$p_drop)
+    } else if (!is.null(extra_params$dropout)) {
+      as.numeric(extra_params$dropout)
+    } else {
+      0.15
+    }
+    wd_val <- if (!is.null(extra_params$realmlp_wd)) {
+      as.numeric(extra_params$realmlp_wd)
+    } else if (!is.null(extra_params$weight_decay)) {
+      as.numeric(extra_params$weight_decay)
+    } else {
+      0.02
+    }
 
     verbose_int <- .nn_verbose_level(
       extra_params,
@@ -183,7 +199,9 @@ register_evaluator(
       hidden_dim = hidden_dim_val,
       n_cycles = n_cycles_val,
       stop_epoch = stop_epoch_val,
-      compute_importances = compute_imp
+      compute_importances = compute_imp,
+      p_drop = p_drop_val,
+      weight_decay = wd_val
     )
 
     preds <- NULL

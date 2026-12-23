@@ -20,10 +20,16 @@ using evofe::nn::fast_expf;
 using evofe::nn::gemm_f32;
 using evofe::nn::gemm_f32_raw;
 using evofe::nn::coslog_schedule;
+using evofe::nn::flat_cos_schedule;
 using evofe::nn::AdamParam;
 using evofe::nn::ActType;
 using evofe::nn::apply_activation_with_bias;
+using evofe::nn::apply_parametric_act_fwd;
+using evofe::nn::apply_parametric_act_bwd_accum;
+using evofe::nn::clip_and_sanitize_grad;
 using evofe::nn::fuse_standardize_matrix_f32;
+using evofe::nn::fuse_robust_smooth_clip_f32;
+using evofe::nn::smooth_clip_3_f32;
 
 // PBLD (Periodic Bias Linear DenseNet) feature embedder
 // Stores omega (k_freq x n_features), b_phase (k_freq x n_features), and beta_proj (d_proj x n_features)
@@ -283,7 +289,8 @@ public:
                            std::vector<Eigen::MatrixXf>& grad_Z_tls,
                            std::vector<Eigen::MatrixXf>& grad_Th_tls,
                            double lr, double beta1, double beta2, double eps,
-                           double b1_corr, double b2_corr) {
+                           double b1_corr, double b2_corr,
+                           double wd_step = 0.0) {
     int B = static_cast<int>(x.rows());
 
     // PyTabKit PBLD learning-rate multipliers: 0.1 * lr for omega/b_phase/beta_proj, 0.25 * lr for W_proj
@@ -386,7 +393,7 @@ public:
               TWO_PI_F * dot_om, alpha_embed, eps_scaled, b1_f, one_m_b1, b2_f, one_m_b2);
         }
 
-        W_proj[j].update_serial(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr);
+        W_proj[j].update_serial_wd_step(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr, wd_step);
       } else {
         auto& grad_Z = grad_Z_tls[tid];
         for (int c = 0; c < d_proj; ++c) {
@@ -422,7 +429,7 @@ public:
           }
         }
 
-        W_proj[j].update_serial(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr);
+        W_proj[j].update_serial_wd_step(grad_W, 0.25 * lr, beta1, beta2, eps, b1_corr, b2_corr, wd_step);
 
         if (B == cache_Theta[j].rows()) {
           evofe::nn::vsin_f32(B * k_freq, cache_Theta[j].data(), grad_Th.data());
@@ -486,10 +493,11 @@ struct TrainWorkspace {
   // MLP backward
   Eigen::MatrixXf grad_out, P;
   Eigen::MatrixXf grad_W4, grad_b4, delta3;
-  Eigen::MatrixXf grad_W3, grad_b3, delta2;
-  Eigen::MatrixXf grad_W2, grad_b2, delta1;
-  Eigen::MatrixXf grad_W1, grad_b1, delta0;
+  Eigen::MatrixXf grad_W3, grad_b3, grad_act_a3, delta2;
+  Eigen::MatrixXf grad_W2, grad_b2, grad_act_a2, delta1;
+  Eigen::MatrixXf grad_W1, grad_b1, grad_act_a1, delta0;
   Eigen::MatrixXf grad_scale, delta_E;
+  std::vector<uint8_t> drop_mask1, drop_mask2, drop_mask3;
 
   // Shuffled dataset (avoid per-batch row copies)
   Eigen::MatrixXf X_shuf, Y_shuf;
@@ -536,15 +544,22 @@ struct TrainWorkspace {
     delta3.resize(max_B, hidden_dim);
     grad_W3.resize(hidden_dim, hidden_dim);
     grad_b3.resize(1, hidden_dim);
+    grad_act_a3.resize(1, hidden_dim);
     delta2.resize(max_B, hidden_dim);
     grad_W2.resize(hidden_dim, hidden_dim);
     grad_b2.resize(1, hidden_dim);
+    grad_act_a2.resize(1, hidden_dim);
     delta1.resize(max_B, hidden_dim);
     grad_W1.resize(embed_dim, hidden_dim);
     grad_b1.resize(1, hidden_dim);
+    grad_act_a1.resize(1, hidden_dim);
     delta0.resize(max_B, embed_dim);
     grad_scale.resize(1, embed_dim);
     delta_E.resize(max_B, embed_dim);
+    const size_t mask_sz = static_cast<size_t>(max_B) * static_cast<size_t>(hidden_dim);
+    drop_mask1.assign(mask_sz, 1u);
+    drop_mask2.assign(mask_sz, 1u);
+    drop_mask3.assign(mask_sz, 1u);
 
     // Shuffled dataset
     X_shuf.resize(N, D);
@@ -560,6 +575,7 @@ public:
   int output_dim;
   int hidden_dim;
   bool is_classification;
+  bool smooth_clip;
 
   double y_mean;
   double y_std;
@@ -569,17 +585,18 @@ public:
 
   PBLDEmbedder embedder;
   AdamParam front_scale;
-  AdamParam W1, b1;
-  AdamParam W2, b2;
-  AdamParam W3, b3;
+  AdamParam W1, b1, act_a1;
+  AdamParam W2, b2, act_a2;
+  AdamParam W3, b3, act_a3;
   AdamParam W4, b4;
 
   RealMLPModel() : task("regression"), n_features(0), output_dim(1), hidden_dim(256),
-                   is_classification(false), y_mean(0.0), y_std(1.0) {}
+                   is_classification(false), smooth_clip(true), y_mean(0.0), y_std(1.0) {}
 
   void init(int n_feat, int out_dim, const std::string& t_name, int seed = 42, int h_dim = 256) {
     task = t_name;
     is_classification = (task == "classification" || task == "multiclass");
+    smooth_clip = true;
     n_features = n_feat;
     output_dim = out_dim;
     hidden_dim = h_dim;
@@ -616,27 +633,39 @@ public:
     init_linear(W2, b2, hidden_dim, hidden_dim, false);
     init_linear(W3, b3, hidden_dim, hidden_dim, false);
     init_linear(W4, b4, hidden_dim, output_dim, true);
+
+    act_a1.init(1, hidden_dim); act_a1.val.setOnes();
+    act_a2.init(1, hidden_dim); act_a2.val.setOnes();
+    act_a3.init(1, hidden_dim); act_a3.val.setOnes();
   }
 
   ActType act_type() const noexcept {
     return is_classification ? ActType::SELU : ActType::Mish;
   }
 
-  // Shared downstream MLP pass from pre-activation A1 -> Out
+  // Shared downstream MLP pass from pre-activation A1 -> Out (parametric activation + optional training dropout)
   void forward_from_a1(const Eigen::MatrixXf& A1, int cur_B,
                        Eigen::MatrixXf& H1, Eigen::MatrixXf& A2, Eigen::MatrixXf& H2,
                        Eigen::MatrixXf& A3, Eigen::MatrixXf& H3,
-                       Eigen::MatrixXf& Out) const {
+                       Eigen::MatrixXf& Out,
+                       float p_drop = 0.0f,
+                       uint32_t drop_seed = 0u,
+                       uint8_t* mask1 = nullptr,
+                       uint8_t* mask2 = nullptr,
+                       uint8_t* mask3 = nullptr) const {
     float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(std::max(1, hidden_dim)));
     ActType act = act_type();
 
-    apply_activation_with_bias(A1.topRows(cur_B), b1.val, H1.topRows(cur_B), act);
+    apply_parametric_act_fwd(A1.topRows(cur_B), b1.val, act_a1.val, H1.topRows(cur_B), act,
+                             p_drop, drop_seed ^ 0x11111111u, mask1);
 
     gemm_f32(false, false, cur_B, hidden_dim, hidden_dim, H1, W2.val, A2, inv_sqrt_hidden);
-    apply_activation_with_bias(A2.topRows(cur_B), b2.val, H2.topRows(cur_B), act);
+    apply_parametric_act_fwd(A2.topRows(cur_B), b2.val, act_a2.val, H2.topRows(cur_B), act,
+                             p_drop, drop_seed ^ 0x22222222u, mask2);
 
     gemm_f32(false, false, cur_B, hidden_dim, hidden_dim, H2, W3.val, A3, inv_sqrt_hidden);
-    apply_activation_with_bias(A3.topRows(cur_B), b3.val, H3.topRows(cur_B), act);
+    apply_parametric_act_fwd(A3.topRows(cur_B), b3.val, act_a3.val, H3.topRows(cur_B), act,
+                             p_drop, drop_seed ^ 0x33333333u, mask3);
 
     gemm_f32(false, false, cur_B, output_dim, hidden_dim, H3, W4.val, Out, inv_sqrt_hidden);
     Out.topRows(cur_B).rowwise() += b4.val.row(0);
@@ -647,7 +676,12 @@ public:
                    Eigen::MatrixXf& H0, Eigen::MatrixXf& A1, Eigen::MatrixXf& H1,
                    Eigen::MatrixXf& A2, Eigen::MatrixXf& H2,
                    Eigen::MatrixXf& A3, Eigen::MatrixXf& H3,
-                   Eigen::MatrixXf& Out) const {
+                   Eigen::MatrixXf& Out,
+                   float p_drop = 0.0f,
+                   uint32_t drop_seed = 0u,
+                   uint8_t* mask1 = nullptr,
+                   uint8_t* mask2 = nullptr,
+                   uint8_t* mask3 = nullptr) const {
     int embed_d = static_cast<int>(E.cols());
     float inv_sqrt_w1 = 1.0f / std::sqrt(static_cast<float>(std::max(1, embed_d)));
 
@@ -664,7 +698,7 @@ public:
     }
 
     gemm_f32(false, false, cur_B, hidden_dim, embed_d, H0, W1.val, A1, inv_sqrt_w1);
-    forward_from_a1(A1, cur_B, H1, A2, H2, A3, H3, Out);
+    forward_from_a1(A1, cur_B, H1, A2, H2, A3, H3, Out, p_drop, drop_seed, mask1, mask2, mask3);
   }
 
   // Shared output-head postprocessing (destandardization / sigmoid / softmax, NaN/Inf safe)
@@ -815,11 +849,18 @@ public:
             float* __restrict__ dst_col = X_chunk.col(j).data();
             const double m = x_mean(j);
             const double inv_s = x_inv_std(j);
-            for (int i = 0; i < cur_B; ++i) {
-              const double v = src_col[i];
-              dst_col[i] = std::isfinite(v)
-                  ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
-                  : 0.0f;
+            if (smooth_clip) {
+              for (int i = 0; i < cur_B; ++i) {
+                const double v = src_col[i];
+                dst_col[i] = std::isfinite(v) ? smooth_clip_3_f32((v - m) * inv_s) : 0.0f;
+              }
+            } else {
+              for (int i = 0; i < cur_B; ++i) {
+                const double v = src_col[i];
+                dst_col[i] = std::isfinite(v)
+                    ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+                    : 0.0f;
+              }
             }
           }
         } else {
@@ -827,11 +868,18 @@ public:
             float* __restrict__ dst_col = X_chunk.col(j).data();
             const double m = x_mean(j);
             const double inv_s = x_inv_std(j);
-            for (int i = 0; i < cur_B; ++i) {
-              const double v = X_raw(start + i, j);
-              dst_col[i] = std::isfinite(v)
-                  ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
-                  : 0.0f;
+            if (smooth_clip) {
+              for (int i = 0; i < cur_B; ++i) {
+                const double v = X_raw(start + i, j);
+                dst_col[i] = std::isfinite(v) ? smooth_clip_3_f32((v - m) * inv_s) : 0.0f;
+              }
+            } else {
+              for (int i = 0; i < cur_B; ++i) {
+                const double v = X_raw(start + i, j);
+                dst_col[i] = std::isfinite(v)
+                    ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+                    : 0.0f;
+              }
             }
           }
         }
@@ -996,10 +1044,13 @@ public:
   struct StateSnapshot {
     Eigen::MatrixXf W1;
     Eigen::VectorXf b1;
+    Eigen::VectorXf act_a1;
     Eigen::MatrixXf W2;
     Eigen::VectorXf b2;
+    Eigen::VectorXf act_a2;
     Eigen::MatrixXf W3;
     Eigen::VectorXf b3;
+    Eigen::VectorXf act_a3;
     Eigen::MatrixXf W4;
     Eigen::VectorXf b4;
     // Embedder weights and normalization parameters
@@ -1022,10 +1073,13 @@ public:
       front_scale = m.front_scale.val;
       W1 = m.W1.val;
       if (m.b1.val.rows() > 0) b1 = m.b1.val.row(0);
+      if (m.act_a1.val.rows() > 0) act_a1 = m.act_a1.val.row(0);
       W2 = m.W2.val;
       if (m.b2.val.rows() > 0) b2 = m.b2.val.row(0);
+      if (m.act_a2.val.rows() > 0) act_a2 = m.act_a2.val.row(0);
       W3 = m.W3.val;
       if (m.b3.val.rows() > 0) b3 = m.b3.val.row(0);
+      if (m.act_a3.val.rows() > 0) act_a3 = m.act_a3.val.row(0);
       W4 = m.W4.val;
       if (m.b4.val.rows() > 0) b4 = m.b4.val.row(0);
       x_mean = m.x_mean;
@@ -1042,10 +1096,13 @@ public:
       m.front_scale.val = front_scale;
       m.W1.val = W1;
       if (b1.size() > 0) m.b1.val.row(0) = b1;
+      if (act_a1.size() > 0) m.act_a1.val.row(0) = act_a1;
       m.W2.val = W2;
       if (b2.size() > 0) m.b2.val.row(0) = b2;
+      if (act_a2.size() > 0) m.act_a2.val.row(0) = act_a2;
       m.W3.val = W3;
       if (b3.size() > 0) m.b3.val.row(0) = b3;
+      if (act_a3.size() > 0) m.act_a3.val.row(0) = act_a3;
       m.W4.val = W4;
       if (b4.size() > 0) m.b4.val.row(0) = b4;
       m.x_mean = x_mean;
