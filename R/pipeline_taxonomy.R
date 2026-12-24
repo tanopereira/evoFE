@@ -2,7 +2,7 @@
   "genie", "genie_centroid_dist", "lumbermark", "lumbermark_centroid_dist",
   "mst_score", "deadwood", "umap", "pacmap", "random_projection", "truncated_svd",
   "pca", "umap_genie", "umap_lumbermark", "pacmap_genie", "pacmap_lumbermark",
-  "claris", "mca", "famd", "between_group_pca"
+  "claris", "claris_score", "mca", "famd", "between_group_pca"
 )
 
 #' Check whether a transformer requires untainted (unsupervised) inputs

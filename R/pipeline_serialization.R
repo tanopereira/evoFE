@@ -38,6 +38,14 @@ gene_to_formula <- function(gene, truncate = TRUE) {
       mn_str <- if (!is.null(gene$params$mn_ratio)) sprintf("_mn%.2g", gene$params$mn_ratio) else ""
       fp_str <- if (!is.null(gene$params$fp_ratio)) sprintf("_fp%.2g", gene$params$fp_ratio) else ""
       sprintf("pacmap%d%s%s%s(%s)", gene$params$comp_idx, nn_str, mn_str, fp_str, cols_str)
+    } else if (gene$transformer_name == "claris_score") {
+      k_val <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
+      k_tag <- if (isTRUE(gene$params$estimate_k)) sprintf("auto%d", k_val) else sprintf("k%d", k_val)
+      emb_str <- if (!is.null(gene$params$embedder)) as.character(gene$params$embedder)[1L] else "pacmap"
+      nn_str <- if (!is.null(gene$params$n_neighbors)) paste0("_nn", gene$params$n_neighbors) else ""
+      comp <- as.integer(gene$params$comp_idx)
+      comp_nm <- if (comp >= 1L && comp <= length(.CLARIS_SCORE_NAMES)) .CLARIS_SCORE_NAMES[comp] else paste0("c", comp)
+      sprintf("claris_%s_%s_%s%s(%s)", comp_nm, k_tag, emb_str, nn_str, cols_str)
     } else if (gene$transformer_name == "feature_hash") {
       sprintf("fh%d_bin%d(%s)", gene$params$comp_idx, gene$params$num_bins, cols_str)
     } else if (gene$transformer_name == "between_group_pca") {
@@ -149,6 +157,12 @@ gene_to_state_formula <- function(gene) {
     k_val <- if (!is.null(gene$params$k)) gene$params$k else 2
     gini_val <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.3
     sprintf("umap_genie_k%d_t%.2f_nn%d_d%.2f(%s)", k_val, gini_val, nn, ds, paste(gene$input_cols, collapse = ", "))
+  } else if (gene$transformer_name %in% c("claris", "claris_score")) {
+    k_val <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
+    k_tag <- if (isTRUE(gene$params$estimate_k)) sprintf("auto%d", k_val) else sprintf("k%d", k_val)
+    emb_str <- if (!is.null(gene$params$embedder)) as.character(gene$params$embedder)[1L] else "pacmap"
+    nn_str <- if (!is.null(gene$params$n_neighbors)) paste0("_nn", gene$params$n_neighbors) else ""
+    sprintf("claris_%s_%s%s(%s)", k_tag, emb_str, nn_str, paste(gene$input_cols, collapse = ", "))
   } else if (gene$transformer_name == "umap_lumbermark") {
     nn <- if (!is.null(gene$params$n_neighbors)) gene$params$n_neighbors else 15
     ds <- if (!is.null(gene$params$dens_scale)) gene$params$dens_scale else 0

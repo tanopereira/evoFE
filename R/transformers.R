@@ -214,6 +214,10 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'     low-dimensional native C++17 PaCMAP embedding (requires \pkg{lumbermark}).}
 #'   \item{\code{claris}}{Multi-metric consensus cluster label with inductive
 #'     NN-Descent projection (requires \pkg{claris}).}
+#'   \item{\code{claris_score}}{Multi-component continuous CLARIS manifold &
+#'     stability scores (\code{margin}, \code{stability}, \code{vote_margin},
+#'     \code{vote_entropy}, \code{log_core_dist}, \code{bridge_score}) sharing
+#'     the cached \code{claris} fit and inductive query (requires \pkg{claris}).}
 #'   \item{\code{lumbermark}}{Lumbermark hierarchical cluster label (requires
 #'     \pkg{lumbermark}).}
 #'   \item{\code{lumbermark_centroid_dist}}{Distance to each Lumbermark cluster
@@ -495,7 +499,7 @@ is_verbose <- function() {
 # When no downsampling occurs, attaches attr(..., "fit_inv_idx") mapping each
 # original row of `x` to its row index in the returned unique matrix.
 # `min_rows` is checked *after* deduplication AND after downsampling.
-.cluster_prep_x <- function(x, min_rows = 6, verbose = FALSE, tag = "Fit") {
+.cluster_prep_x <- function(x, min_rows = 6, verbose = FALSE, tag = "Fit", max_size_override = NULL) {
   t0 <- Sys.time()
   dd <- .dedup_matrix_rows(x)
   x_unique <- dd$x_unique
@@ -506,7 +510,7 @@ is_verbose <- function() {
 
   if (nrow(x_unique) < min_rows) return(NULL)
 
-  max_size <- getOption("evoFE.max_clustering_size", 5000)
+  max_size <- if (!is.null(max_size_override)) max_size_override else getOption("evoFE.max_clustering_size", 5000)
   if (length(max_size) > 1) max_size <- max_size[1]
   if (!is.numeric(max_size) || is.null(max_size)) max_size <- 0
   if (max_size > 0 && nrow(x_unique) > max_size) {
@@ -800,11 +804,14 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
     params$mn_ratio <- .sample_one(.transformer_discrete_param_space(transformer_name, "mn_ratio"))
     params$fp_ratio <- .sample_one(.transformer_discrete_param_space(transformer_name, "fp_ratio"))
     params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
-  } else if (transformer_name == "claris") {
+  } else if (transformer_name %in% c("claris", "claris_score")) {
     params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
     params$estimate_k <- .sample_one(.transformer_discrete_param_space(transformer_name, "estimate_k"))
     params$embedder <- .sample_one(.transformer_discrete_param_space(transformer_name, "embedder"))
     params$n_neighbors <- max(5L, stats::rpois(1, 15))
+    if (transformer_name == "claris_score") {
+      params$comp_idx <- .sample_one(1:6)
+    }
   } else if (transformer_name %in% c("lumbermark", "knn_target_encode")) {
     params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
   } else if (transformer_name %in% c("quantile_binning", "quantile_binning_cat")) {
@@ -864,7 +871,7 @@ mutate_transformer_param <- function(gene, param_name) {
   }
   if (param_name == "n_neighbors") {
     is_pacmap <- !is.null(t_name) && grepl("^pacmap", t_name)
-    is_claris <- identical(t_name, "claris")
+    is_claris <- !is.null(t_name) && t_name %in% c("claris", "claris_score")
     lambda_nn <- if (is_pacmap) 10 else 15
     min_nn <- if (is_claris) 5L else 2L
     new_val <- max(min_nn, stats::rpois(1, lambda_nn))

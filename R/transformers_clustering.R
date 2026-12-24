@@ -525,90 +525,200 @@ evo_transformers$pacmap_lumbermark <- create_transformer(
   name_generator = function(gene) .gene_col_name(gene, "pml")
 )
 
-# CLARIS Multi-Metric Consensus Clustering (optional Suggests: claris)
+# CLARIS Multi-Metric Consensus Clustering & Manifold Scores (optional Suggests: claris)
+.CLARIS_SCORE_NAMES <- c("margin", "stability", "vote_margin", "vote_entropy", "log_core_dist", "bridge_score")
+
+.claris_extract_bundle_mat <- function(pr, cluster_levels, fallback_margin = NULL, fallback_stability = NULL) {
+  n <- nrow(pr)
+  lbl <- as.integer(match(as.character(pr$predicted_cluster), cluster_levels))
+  lbl[is.na(lbl)] <- 1L
+
+  pick_num <- function(col_nm, fallback = NULL, default_val = 0.0) {
+    v <- if (col_nm %in% names(pr)) as.numeric(pr[[col_nm]]) else rep(NA_real_, n)
+    if (!is.null(fallback) && length(fallback) == n) {
+      bad <- !is.finite(v)
+      if (any(bad)) v[bad] <- as.numeric(fallback[bad])
+    }
+    v[!is.finite(v)] <- default_val
+    v
+  }
+
+  margin_v <- pick_num("projected_margin", fallback = fallback_margin, default_val = 0.0)
+  stab_v <- pick_num("projected_stability", fallback = fallback_stability, default_val = 0.0)
+  vote_margin_v <- pick_num("vote_margin", fallback = if ("neighbor_agreement" %in% names(pr)) pr$neighbor_agreement else NULL, default_val = 0.0)
+  vote_entropy_v <- pick_num("vote_entropy", default_val = 0.0)
+  log_core_v <- pick_num("log_core_dist", default_val = 0.0)
+  bridge_v <- pick_num("bridge_score", default_val = 0.0)
+
+  cbind(
+    as.numeric(lbl),
+    margin_v,
+    stab_v,
+    vote_margin_v,
+    vote_entropy_v,
+    log_core_v,
+    bridge_v
+  )
+}
+
+.claris_predict_inductive_compat <- function(index, newdata, k_probe, n_threads = 1L, exclude_self = FALSE) {
+  fn <- claris::predict_clusters_inductive
+  fmls <- names(formals(fn))
+  args <- list(index = index, newdata = newdata, k_probe = as.integer(k_probe))
+  if ("n_threads" %in% fmls) args$n_threads <- as.integer(n_threads)
+  if ("exclude_self" %in% fmls) args$exclude_self <- isTRUE(exclude_self)
+  do.call(fn, args)
+}
+
+.claris_fit_shared <- function(data, gene, target_col = NULL) {
+  if (length(gene$input_cols) < 2) return(list(x_train = NULL, labels = NULL, train_mat = NULL, valid = FALSE))
+  sc <- .fast_extract_and_scale(data, gene$input_cols)
+  x <- sc$X
+
+  k <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
+  estimate_k <- if (!is.null(gene$params$estimate_k)) isTRUE(gene$params$estimate_k) else TRUE
+  embedder <- if (!is.null(gene$params$embedder)) as.character(gene$params$embedder)[1L] else "pacmap"
+  n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 15L
+
+  verbose <- is_verbose()
+  claris_cap <- getOption("evoFE.max_claris_size", 15000L)
+  x_s <- .cluster_prep_x(x, min_rows = max(20L, 4L * k), verbose = verbose,
+                         tag = "CLARIS Fit", max_size_override = claris_cap)
+  if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, train_mat = NULL, valid = FALSE))
+  fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+  attr(x_s, "fit_inv_idx") <- NULL
+  fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
+
+  colnames(x_s) <- gene$input_cols
+  n_neighbors <- max(4L, min(n_neighbors, nrow(x_s) - 2L))
+  k_fit <- if (estimate_k) max(k, 5L) else k
+  k_fit <- max(2L, min(k_fit, as.integer(floor(nrow(x_s) / 5L))))
+  th <- default_threads()
+
+  t0 <- Sys.time()
+  tryCatch({
+    if (!requireNamespace("claris", quietly = TRUE)) stop("claris package is not available")
+
+    cl_fn <- claris::claris
+    cl_args <- list(
+      X = x_s,
+      k = k_fit,
+      embedder = embedder,
+      iter = 8L,
+      n_neighbors = n_neighbors,
+      estimate_k = estimate_k,
+      oof_refine = FALSE,
+      compute_stability = TRUE,
+      compute_rules = FALSE,
+      compute_shap = FALSE,
+      build_index = TRUE,
+      seed = 42L,
+      verbose = FALSE
+    )
+    if ("n_threads" %in% names(formals(cl_fn))) {
+      cl_args$n_threads <- as.integer(th)
+    }
+    fit <- do.call(cl_fn, cl_args)
+
+    raw_lbl <- as.character(fit$clusters)
+    cluster_levels <- sort(unique(raw_lbl[!is.na(raw_lbl)]))
+    if (length(cluster_levels) == 0L || is.null(fit$manifold_index)) {
+      stop("CLARIS returned empty clusters or NULL manifold index.")
+    }
+    labels <- as.integer(match(raw_lbl, cluster_levels))
+    labels[is.na(labels)] <- 1L
+    k_probe <- min(10L, max(3L, n_neighbors))
+
+    # Leave-one-out inductive query on fit rows for exact train/test parity across all 6 continuous scores
+    stab_obs <- if (!is.null(fit$stability) && is.list(fit$stability)) fit$stability$obs else NULL
+    fb_margin <- if (!is.null(stab_obs) && "margin" %in% names(stab_obs)) as.numeric(stab_obs$margin) else NULL
+    fb_stab <- if (!is.null(stab_obs) && "stability" %in% names(stab_obs)) as.numeric(stab_obs$stability) else NULL
+    pr_loo <- .claris_predict_inductive_compat(
+      index = fit$manifold_index,
+      newdata = x_s,
+      k_probe = k_probe,
+      n_threads = th,
+      exclude_self = TRUE
+    )
+    train_mat <- .claris_extract_bundle_mat(pr_loo, cluster_levels,
+                                            fallback_margin = fb_margin,
+                                            fallback_stability = fb_stab)
+    # Preserve exact fitted consensus labels on col 1 for the training fast path
+    train_mat[, 1L] <- as.numeric(labels)
+
+    if (verbose) {
+      message(sprintf("  [CLARIS Fit] claris (%s, %s, threads=%d) on %d rows. %d clusters. %.3f s",
+                      embedder, if (estimate_k) sprintf("auto<=%d", k_fit) else sprintf("k=%d", k_fit),
+                      as.integer(th), nrow(x_s), length(cluster_levels),
+                      as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+    }
+
+    preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+    list(
+      manifold_index = fit$manifold_index,
+      cluster_levels = cluster_levels,
+      k_probe = k_probe,
+      x_train = x_s,
+      labels = labels,
+      train_mat = train_mat,
+      mu = sc$mu,
+      sigma = sc$sigma,
+      valid = TRUE,
+      fit_x_key = fit_x_key,
+      fit_inv_idx = fit_inv_idx,
+      preds_cache = preds_cache
+    )
+  }, error = function(e) {
+    if (verbose) {
+      message(sprintf("  [CLARIS Fit] Failed: %s", conditionMessage(e)))
+    }
+    list(manifold_index = NULL, x_train = NULL, labels = NULL, train_mat = NULL, valid = FALSE)
+  })
+}
+
+.claris_apply_bundle <- function(data, gene, state) {
+  input_cols <- gene$input_cols
+  verbose <- is_verbose()
+  th <- default_threads()
+  train_mat <- if (!is.null(state$train_mat)) {
+    state$train_mat
+  } else {
+    # Backward compatibility with older saved states that stored only labels
+    cbind(as.numeric(state$labels), 0, 0, 0, 0, 0, 0)
+  }
+
+  .cached_multi_preds(data, input_cols, state, function() {
+    x_test <- .extract_cluster_test_matrix(data, input_cols, state)
+    colnames(x_test) <- input_cols
+    inner_state <- state
+    inner_state$preds_cache <- NULL
+    .manifold_apply_dedup(
+      x = x_test,
+      state = inner_state,
+      transform_fn = function(x_u) {
+        colnames(x_u) <- input_cols
+        pr <- .claris_predict_inductive_compat(
+          index = state$manifold_index,
+          newdata = x_u,
+          k_probe = state$k_probe,
+          n_threads = th,
+          exclude_self = FALSE
+        )
+        .claris_extract_bundle_mat(pr, state$cluster_levels)
+      },
+      train_preds = train_mat,
+      verbose = verbose,
+      tag = "CLARIS Apply"
+    )
+  })
+}
+
 evo_transformers$claris <- create_transformer(
   name = "claris",
   type = "multivariate",
   input_type = "numeric",
   output_type = "categorical",
-  fit_func = function(data, gene, target_col = NULL) {
-    if (length(gene$input_cols) < 2) return(list(x_train = NULL, labels = NULL, valid = FALSE))
-    sc <- .fast_extract_and_scale(data, gene$input_cols)
-    x <- sc$X
-
-    k <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
-    estimate_k <- if (!is.null(gene$params$estimate_k)) isTRUE(gene$params$estimate_k) else TRUE
-    embedder <- if (!is.null(gene$params$embedder)) as.character(gene$params$embedder)[1L] else "pacmap"
-    n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 15L
-
-    verbose <- is_verbose()
-    x_s <- .cluster_prep_x(x, min_rows = max(20L, 4L * k), verbose = verbose, tag = "CLARIS Fit")
-    if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, valid = FALSE))
-    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
-    attr(x_s, "fit_inv_idx") <- NULL
-    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
-
-    colnames(x_s) <- gene$input_cols
-    n_neighbors <- max(4L, min(n_neighbors, nrow(x_s) - 2L))
-    k_fit <- if (estimate_k) max(k, 5L) else k
-    k_fit <- max(2L, min(k_fit, as.integer(floor(nrow(x_s) / 5L))))
-
-    t0 <- Sys.time()
-    tryCatch({
-      if (!requireNamespace("claris", quietly = TRUE)) stop("claris package is not available")
-
-      fit <- claris::claris(
-        x_s,
-        k = k_fit,
-        embedder = embedder,
-        iter = 8L,
-        n_neighbors = n_neighbors,
-        estimate_k = estimate_k,
-        oof_refine = FALSE,
-        compute_stability = FALSE,
-        compute_rules = FALSE,
-        compute_shap = FALSE,
-        build_index = TRUE,
-        seed = 42L,
-        verbose = FALSE
-      )
-
-      raw_lbl <- as.character(fit$clusters)
-      cluster_levels <- sort(unique(raw_lbl[!is.na(raw_lbl)]))
-      if (length(cluster_levels) == 0L || is.null(fit$manifold_index)) {
-        stop("CLARIS returned empty clusters or NULL manifold index.")
-      }
-      labels <- as.integer(match(raw_lbl, cluster_levels))
-      labels[is.na(labels)] <- 1L
-
-      if (verbose) {
-        message(sprintf("  [CLARIS Fit] claris (%s, %s) on %d rows. %d clusters. %.3f s",
-                        embedder, if (estimate_k) sprintf("auto<=%d", k_fit) else sprintf("k=%d", k_fit),
-                        nrow(x_s), length(cluster_levels),
-                        as.numeric(difftime(Sys.time(), t0, units = "secs"))))
-      }
-
-      preds_cache <- new.env(hash = TRUE, parent = emptyenv())
-      list(
-        manifold_index = fit$manifold_index,
-        cluster_levels = cluster_levels,
-        k_probe = min(10L, max(3L, n_neighbors)),
-        x_train = x_s,
-        labels = labels,
-        mu = sc$mu,
-        sigma = sc$sigma,
-        valid = TRUE,
-        fit_x_key = fit_x_key,
-        fit_inv_idx = fit_inv_idx,
-        preds_cache = preds_cache
-      )
-    }, error = function(e) {
-      if (verbose) {
-        message(sprintf("  [CLARIS Fit] Failed: %s", conditionMessage(e)))
-      }
-      list(manifold_index = NULL, x_train = NULL, labels = NULL, valid = FALSE)
-    })
-  },
+  fit_func = .claris_fit_shared,
   apply_func = function(data, gene, state = NULL) {
     if (nrow(data) == 0L) return(integer(0))
     if (is.null(state) || !isTRUE(state$valid) || is.null(state$manifold_index)) {
@@ -618,36 +728,33 @@ evo_transformers$claris <- create_transformer(
       if (is_verbose()) message("  [CLARIS Apply] claris package is not available.")
       return(rep(1L, nrow(data)))
     }
-
-    input_cols <- gene$input_cols
-    verbose <- is_verbose()
-
-    .cached_multi_preds(data, input_cols, state, function() {
-      x_test <- .extract_cluster_test_matrix(data, input_cols, state)
-      colnames(x_test) <- input_cols
-      inner_state <- state
-      inner_state$preds_cache <- NULL
-      .manifold_apply_dedup(
-        x = x_test,
-        state = inner_state,
-        transform_fn = function(x_u) {
-          colnames(x_u) <- input_cols
-          pr <- claris::predict_clusters_inductive(
-            index = state$manifold_index,
-            newdata = x_u,
-            k_probe = state$k_probe
-          )
-          lbl <- as.integer(match(as.character(pr$predicted_cluster), state$cluster_levels))
-          lbl[is.na(lbl)] <- 1L
-          lbl
-        },
-        train_preds = state$labels,
-        verbose = verbose,
-        tag = "CLARIS Apply"
-      )
-    })
+    mat <- .claris_apply_bundle(data, gene, state)
+    as.integer(mat[, 1L])
   },
   name_generator = function(gene) .gene_col_name(gene, "clr")
+)
+
+evo_transformers$claris_score <- create_transformer(
+  name = "claris_score",
+  type = "multivariate",
+  input_type = "numeric",
+  output_type = "numeric",
+  fit_func = .claris_fit_shared,
+  apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
+    if (is.null(state) || !isTRUE(state$valid) || is.null(state$manifold_index)) {
+      return(rep(0.0, nrow(data)))
+    }
+    if (!requireNamespace("claris", quietly = TRUE)) {
+      if (is_verbose()) message("  [CLARIS Apply] claris package is not available.")
+      return(rep(0.0, nrow(data)))
+    }
+    comp <- if (!is.null(gene$params$comp_idx)) as.integer(gene$params$comp_idx) else 1L
+    comp <- max(1L, min(length(.CLARIS_SCORE_NAMES), comp))
+    mat <- .claris_apply_bundle(data, gene, state)
+    as.numeric(mat[, 1L + comp])
+  },
+  name_generator = function(gene) .gene_col_name(gene, "clrs")
 )
 
 # Lumbermark Clustering

@@ -46,6 +46,8 @@
       TRUE
     } else if (t_nm == "claris" && all(p_nms %in% c("k", "estimate_k", "embedder", "n_neighbors"))) {
       TRUE
+    } else if (t_nm == "claris_score" && all(p_nms %in% c("comp_idx", "k", "estimate_k", "embedder", "n_neighbors"))) {
+      TRUE
     } else if (t_nm == "genie" && all(p_nms %in% c("k", "gini_threshold"))) {
       TRUE
     } else if (n_p == 2L && all(p_nms %in% c("q", "smoothing"))) {

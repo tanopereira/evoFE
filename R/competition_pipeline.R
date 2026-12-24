@@ -1804,7 +1804,7 @@ run_competition_pipeline <- function(
   s3_preserve_stochastic <- c(
     "umap", "umap_genie", "umap_lumbermark",
     "pacmap", "pacmap_genie", "pacmap_lumbermark",
-    "claris"
+    "claris", "claris_score"
   )
   .apply_stage3_pool <- function(ind, pool_work_dt, state_cache, preds_cache) {
     stripped <- strip_individual_state(

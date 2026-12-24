@@ -1,8 +1,8 @@
 # Unit tests for native C++17 PaCMAP, PaCMAP derivatives (pacmap_genie,
 # pacmap_lumbermark), and CLARIS consensus clustering transformer.
 
-test_that("pacmap, pacmap_genie, pacmap_lumbermark, and claris are registered unsupervised manifold transformers", {
-  expected_t <- c("pacmap", "pacmap_genie", "pacmap_lumbermark", "claris")
+test_that("pacmap, pacmap_genie, pacmap_lumbermark, claris, and claris_score are registered unsupervised manifold transformers", {
+  expected_t <- c("pacmap", "pacmap_genie", "pacmap_lumbermark", "claris", "claris_score")
   expect_true(all(expected_t %in% names(evo_transformers)))
   for (nm in expected_t) {
     expect_false(is_supervised_transformer(nm))
@@ -218,11 +218,12 @@ test_that("pacmap params, formula serialization, cache signature, and mutation w
   sf_str <- gene_to_state_formula(g)
   expect_match(sf_str, "^pacmap_nn[0-9]+_mn[0-9\\.]+_fp[0-9\\.]+\\(x1, x2, x3, x4, x5, x6\\)$")
 
-  # Parameter signature fully covered by gene_to_formula for all 4 new transformers
+  # Parameter signature fully covered by gene_to_formula for all 5 new transformers
   g_pg <- create_gene("pacmap_genie", cols)
   g_pl <- create_gene("pacmap_lumbermark", cols)
   g_cl <- create_gene("claris", cols)
-  ind_sig <- create_individual(genes = list(g, g_pg, g_pl, g_cl), numeric_cols = cols)
+  g_cs <- create_gene("claris_score", cols)
+  ind_sig <- create_individual(genes = list(g, g_pg, g_pl, g_cl, g_cs), numeric_cols = cols)
   expect_identical(evoFE:::.extra_gene_params_signature(ind_sig), "")
 
   # Mutation adds all sibling components for pacmap with identical nn, mn_ratio, fp_ratio
@@ -325,4 +326,125 @@ test_that("claris transformer fits, predicts inductively, preserves state across
   st_rt$preds_cache <- new.env(hash = TRUE, parent = emptyenv())
   p_te_rt <- evo_transformers$claris$apply_func(dt_te, g, st_rt)
   expect_identical(p_te_rt, p_te)
+})
+
+test_that("claris_score exposes all 6 continuous scores, shares 1 fit + 1 query with claris, mutates, and respects cap", {
+  skip_if_not_installed("claris")
+  set.seed(107)
+  n_per <- 45L
+  # 3 non-collinear clusters in a triangle with mild overlap so all 6 scores (including
+  # margin vs stability, vote_margin, and vote_entropy) vary non-trivially without collinearity
+  dt_tr <- data.table::data.table(
+    x1 = c(rnorm(n_per, -3.0, 0.9), rnorm(n_per, 3.0, 0.9), rnorm(n_per, 0.0, 0.9)),
+    x2 = c(rnorm(n_per, -2.0, 0.9), rnorm(n_per, -2.0, 0.9), rnorm(n_per, 3.2, 0.9)),
+    x3 = c(rnorm(n_per,  0.0, 0.9), rnorm(n_per,  1.5, 0.9), rnorm(n_per, -1.5, 0.9)),
+    target = rep(c(0L, 1L, 0L), each = n_per)
+  )
+  # Test set with core points from each cluster, a central boundary point, and a far OOD point
+  dt_te <- data.table::data.table(
+    x1 = c(rnorm(6, -3.0, 0.4), rnorm(6, 3.0, 0.4), rnorm(6, 0.0, 0.4), 0.0, 30.0),
+    x2 = c(rnorm(6, -2.0, 0.4), rnorm(6, -2.0, 0.4), rnorm(6, 3.2, 0.4), 0.0, 30.0),
+    x3 = c(rnorm(6,  0.0, 0.4), rnorm(6, 1.5, 0.4), rnorm(6, -1.5, 0.4), 0.0, 30.0),
+    target = c(rep(0L, 6), rep(1L, 6), rep(0L, 6), 0L, 1L)
+  )
+
+  cols <- c("x1", "x2", "x3")
+  g_lbl <- create_gene("claris", cols)
+  g_lbl$params <- list(k = 3L, estimate_k = FALSE, embedder = "pacmap", n_neighbors = 12L)
+  g_lbl$output_col <- evo_transformers$claris$name_generator(g_lbl)
+
+  g_scores <- lapply(1:6, function(ci) {
+    g <- create_gene("claris_score", cols)
+    g$params <- list(comp_idx = ci, k = 3L, estimate_k = FALSE, embedder = "pacmap", n_neighbors = 12L)
+    g$output_col <- evo_transformers$claris_score$name_generator(g)
+    g
+  })
+
+  # Distinct gene_to_formula names for all 6 scores, identical shared gene_to_state_formula across all 7 genes
+  f_scores <- vapply(g_scores, gene_to_formula, character(1))
+  expect_equal(length(unique(f_scores)), 6L)
+  expect_match(f_scores[1L], "^claris_margin_k3_pacmap_nn12\\(x1, x2, x3\\)$")
+  expect_match(f_scores[6L], "^claris_bridge_score_k3_pacmap_nn12\\(x1, x2, x3\\)$")
+
+  all_genes <- c(list(g_lbl), g_scores)
+  sf_all <- vapply(all_genes, gene_to_state_formula, character(1))
+  expect_equal(length(unique(sf_all)), 1L)
+
+  # Single apply_individual runs CLARIS fit ONCE and inductive transform ONCE across claris + all 6 claris_score genes
+  ind <- create_individual(genes = all_genes, numeric_cols = cols)
+  withr::with_options(list(evoFE.verbose = 2), {
+    msgs_fit <- testthat::capture_messages({
+      res_tr <- apply_individual(ind, data.table::copy(dt_tr), target_col = "target", validate_genes = FALSE)
+    })
+    msgs_te <- testthat::capture_messages({
+      res_te <- apply_individual(res_tr$ind, data.table::copy(dt_te), target_col = NULL, validate_genes = FALSE)
+    })
+  })
+  expect_equal(sum(grepl("\\[CLARIS Fit\\] claris \\(", msgs_fit)), 1L)
+  expect_equal(sum(grepl("\\[CLARIS Apply\\] Transform:", msgs_te)), 1L)
+
+  # Cluster label and all 6 continuous score columns exist, are finite, and have valid ranges
+  expect_true(g_lbl$output_col %in% names(res_tr$train))
+  expect_true(g_lbl$output_col %in% names(res_te$train))
+  sc_cols <- vapply(g_scores, function(g) g$output_col, character(1))
+  for (cn in sc_cols) {
+    expect_true(cn %in% names(res_tr$train))
+    expect_true(cn %in% names(res_te$train))
+    expect_true(is.numeric(res_tr$train[[cn]]))
+    expect_true(all(is.finite(res_tr$train[[cn]])))
+    expect_true(all(is.finite(res_te$train[[cn]])))
+  }
+
+  # Value ranges: margin [-1,1], stability [0,1], vote_margin [0,1], vote_entropy [0,1], log_core >= 0, bridge >= 0
+  expect_true(all(res_te$train[[sc_cols[1L]]] >= -1 & res_te$train[[sc_cols[1L]]] <= 1))
+  expect_true(all(res_te$train[[sc_cols[2L]]] >= 0 & res_te$train[[sc_cols[2L]]] <= 1))
+  expect_true(all(res_te$train[[sc_cols[3L]]] >= 0 & res_te$train[[sc_cols[3L]]] <= 1))
+  expect_true(all(res_te$train[[sc_cols[4L]]] >= 0 & res_te$train[[sc_cols[4L]]] <= 1))
+  expect_true(all(res_te$train[[sc_cols[5L]]] >= 0))
+  expect_true(all(res_te$train[[sc_cols[6L]]] >= 0))
+
+  # LOO train/test parity: bridge_score on training rows is strictly positive (not collapsed to 0)
+  expect_true(all(res_tr$train[[sc_cols[6L]]] > 0))
+  # OOD test point (row 20) has higher bridge_score than core test points (rows 1..18)
+  expect_gt(res_te$train[[sc_cols[6L]]][20L], median(res_te$train[[sc_cols[6L]]][1:18]))
+
+  # Mutation adds all 6 sibling claris_score components with identical hyperparameters
+  ind_base <- create_individual(genes = list(), numeric_cols = cols)
+  added <- FALSE
+  for (attempt in 1:50) {
+    ind_mut <- mutate(ind_base, allowed_transformers = "claris_score", force_add = TRUE)
+    if (length(ind_mut$genes) > 0L && ind_mut$genes[[1L]]$transformer_name == "claris_score") {
+      added <- TRUE
+      expect_equal(length(ind_mut$genes), 6L)
+      expect_identical(sort(vapply(ind_mut$genes, function(x) as.integer(x$params$comp_idx), integer(1))), 1:6)
+      expect_length(unique(vapply(ind_mut$genes, gene_to_state_formula, character(1))), 1L)
+      break
+    }
+  }
+  expect_true(added)
+
+  # Dedicated evoFE.max_claris_size subsampling cap + inductive projection on all rows
+  withr::with_options(list(evoFE.max_claris_size = 50L, evoFE.verbose = 2), {
+    msgs_cap <- testthat::capture_messages({
+      st_cap <- evo_transformers$claris_score$fit_func(dt_tr, g_scores[[1L]], "target")
+    })
+  })
+  expect_true(isTRUE(st_cap$valid))
+  expect_equal(nrow(st_cap$x_train), 50L)
+  expect_true(any(grepl("on 50 rows", msgs_cap)))
+  p_cap_tr <- evo_transformers$claris_score$apply_func(dt_tr, g_scores[[1L]], st_cap)
+  p_cap_te <- evo_transformers$claris_score$apply_func(dt_te, g_scores[[1L]], st_cap)
+  expect_length(p_cap_tr, nrow(dt_tr))
+  expect_length(p_cap_te, nrow(dt_te))
+  expect_true(all(is.finite(p_cap_tr)))
+  expect_true(all(is.finite(p_cap_te)))
+
+  # Backward compatibility when a legacy RDS state lacks train_mat
+  st_legacy <- res_tr$ind$genes[[1L]]$state
+  st_legacy$train_mat <- NULL
+  st_legacy$preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+  p_leg_lbl <- evo_transformers$claris$apply_func(dt_te, g_lbl, st_legacy)
+  p_leg_mrg <- evo_transformers$claris_score$apply_func(dt_te, g_scores[[1L]], st_legacy)
+  expect_identical(as.character(p_leg_lbl), as.character(res_te$train[[g_lbl$output_col]]))
+  expect_equal(p_leg_mrg, res_te$train[[sc_cols[1L]]], tolerance = 1e-12)
 })
