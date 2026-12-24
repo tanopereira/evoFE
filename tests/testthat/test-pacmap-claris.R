@@ -423,8 +423,8 @@ test_that("claris_score exposes all 6 continuous scores, shares 1 fit + 1 query 
   }
   expect_true(added)
 
-  # Dedicated evoFE.max_claris_size subsampling cap + inductive projection on all rows
-  withr::with_options(list(evoFE.max_claris_size = 50L, evoFE.verbose = 2), {
+  # Obeys standard evoFE.max_clustering_size cap when set + inductive projection on all rows
+  withr::with_options(list(evoFE.max_clustering_size = 50L, evoFE.verbose = 2), {
     msgs_cap <- testthat::capture_messages({
       st_cap <- evo_transformers$claris_score$fit_func(dt_tr, g_scores[[1L]], "target")
     })

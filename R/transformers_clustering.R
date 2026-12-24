@@ -581,9 +581,7 @@ evo_transformers$pacmap_lumbermark <- create_transformer(
   n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 15L
 
   verbose <- is_verbose()
-  claris_cap <- getOption("evoFE.max_claris_size", 15000L)
-  x_s <- .cluster_prep_x(x, min_rows = max(20L, 4L * k), verbose = verbose,
-                         tag = "CLARIS Fit", max_size_override = claris_cap)
+  x_s <- .cluster_prep_x(x, min_rows = max(20L, 4L * k), verbose = verbose, tag = "CLARIS Fit")
   if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, train_mat = NULL, valid = FALSE))
   fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
   attr(x_s, "fit_inv_idx") <- NULL

@@ -499,7 +499,7 @@ is_verbose <- function() {
 # When no downsampling occurs, attaches attr(..., "fit_inv_idx") mapping each
 # original row of `x` to its row index in the returned unique matrix.
 # `min_rows` is checked *after* deduplication AND after downsampling.
-.cluster_prep_x <- function(x, min_rows = 6, verbose = FALSE, tag = "Fit", max_size_override = NULL) {
+.cluster_prep_x <- function(x, min_rows = 6, verbose = FALSE, tag = "Fit") {
   t0 <- Sys.time()
   dd <- .dedup_matrix_rows(x)
   x_unique <- dd$x_unique
@@ -510,7 +510,7 @@ is_verbose <- function() {
 
   if (nrow(x_unique) < min_rows) return(NULL)
 
-  max_size <- if (!is.null(max_size_override)) max_size_override else getOption("evoFE.max_clustering_size", 5000)
+  max_size <- getOption("evoFE.max_clustering_size", 5000)
   if (length(max_size) > 1) max_size <- max_size[1]
   if (!is.numeric(max_size) || is.null(max_size)) max_size <- 0
   if (max_size > 0 && nrow(x_unique) > max_size) {
