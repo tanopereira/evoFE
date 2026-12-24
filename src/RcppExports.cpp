@@ -218,8 +218,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // rcpp_realmlp_train
-List rcpp_realmlp_train(NumericMatrix x_train, NumericVector y_train, Nullable<NumericMatrix> x_val, Nullable<NumericVector> y_val, std::string task, int n_epochs, int batch_size, double lr, int early_stopping_rounds, int seed, int verbose, int num_classes, int threads, std::string metric, int hidden_dim, int n_cycles, int stop_epoch, bool compute_importances, double p_drop, double weight_decay);
-RcppExport SEXP _evoFE_rcpp_realmlp_train(SEXP x_trainSEXP, SEXP y_trainSEXP, SEXP x_valSEXP, SEXP y_valSEXP, SEXP taskSEXP, SEXP n_epochsSEXP, SEXP batch_sizeSEXP, SEXP lrSEXP, SEXP early_stopping_roundsSEXP, SEXP seedSEXP, SEXP verboseSEXP, SEXP num_classesSEXP, SEXP threadsSEXP, SEXP metricSEXP, SEXP hidden_dimSEXP, SEXP n_cyclesSEXP, SEXP stop_epochSEXP, SEXP compute_importancesSEXP, SEXP p_dropSEXP, SEXP weight_decaySEXP) {
+List rcpp_realmlp_train(NumericMatrix x_train, NumericVector y_train, Nullable<NumericMatrix> x_val, Nullable<NumericVector> y_val, std::string task, int n_epochs, int batch_size, double lr, int early_stopping_rounds, int seed, int verbose, int num_classes, int threads, std::string metric, int hidden_dim, int n_cycles, int stop_epoch, bool compute_importances, double p_drop, double weight_decay, double label_smoothing, Nullable<IntegerVector> cat_cols, Nullable<IntegerVector> cat_cardinalities, int d_embedding);
+RcppExport SEXP _evoFE_rcpp_realmlp_train(SEXP x_trainSEXP, SEXP y_trainSEXP, SEXP x_valSEXP, SEXP y_valSEXP, SEXP taskSEXP, SEXP n_epochsSEXP, SEXP batch_sizeSEXP, SEXP lrSEXP, SEXP early_stopping_roundsSEXP, SEXP seedSEXP, SEXP verboseSEXP, SEXP num_classesSEXP, SEXP threadsSEXP, SEXP metricSEXP, SEXP hidden_dimSEXP, SEXP n_cyclesSEXP, SEXP stop_epochSEXP, SEXP compute_importancesSEXP, SEXP p_dropSEXP, SEXP weight_decaySEXP, SEXP label_smoothingSEXP, SEXP cat_colsSEXP, SEXP cat_cardinalitiesSEXP, SEXP d_embeddingSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -243,7 +243,11 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type compute_importances(compute_importancesSEXP);
     Rcpp::traits::input_parameter< double >::type p_drop(p_dropSEXP);
     Rcpp::traits::input_parameter< double >::type weight_decay(weight_decaySEXP);
-    rcpp_result_gen = Rcpp::wrap(rcpp_realmlp_train(x_train, y_train, x_val, y_val, task, n_epochs, batch_size, lr, early_stopping_rounds, seed, verbose, num_classes, threads, metric, hidden_dim, n_cycles, stop_epoch, compute_importances, p_drop, weight_decay));
+    Rcpp::traits::input_parameter< double >::type label_smoothing(label_smoothingSEXP);
+    Rcpp::traits::input_parameter< Nullable<IntegerVector> >::type cat_cols(cat_colsSEXP);
+    Rcpp::traits::input_parameter< Nullable<IntegerVector> >::type cat_cardinalities(cat_cardinalitiesSEXP);
+    Rcpp::traits::input_parameter< int >::type d_embedding(d_embeddingSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_realmlp_train(x_train, y_train, x_val, y_val, task, n_epochs, batch_size, lr, early_stopping_rounds, seed, verbose, num_classes, threads, metric, hidden_dim, n_cycles, stop_epoch, compute_importances, p_drop, weight_decay, label_smoothing, cat_cols, cat_cardinalities, d_embedding));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -560,7 +564,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_evoFE_rcpp_pacmap_select_pairs", (DL_FUNC) &_evoFE_rcpp_pacmap_select_pairs, 7},
     {"_evoFE_rcpp_pacmap_optimize", (DL_FUNC) &_evoFE_rcpp_pacmap_optimize, 11},
     {"_evoFE_rcpp_pacmap_transform", (DL_FUNC) &_evoFE_rcpp_pacmap_transform, 15},
-    {"_evoFE_rcpp_realmlp_train", (DL_FUNC) &_evoFE_rcpp_realmlp_train, 20},
+    {"_evoFE_rcpp_realmlp_train", (DL_FUNC) &_evoFE_rcpp_realmlp_train, 24},
     {"_evoFE_rcpp_realmlp_predict", (DL_FUNC) &_evoFE_rcpp_realmlp_predict, 3},
     {"_evoFE_rcpp_rff_train", (DL_FUNC) &_evoFE_rcpp_rff_train, 19},
     {"_evoFE_rcpp_rff_predict", (DL_FUNC) &_evoFE_rcpp_rff_predict, 4},

@@ -22,7 +22,7 @@ using evofe::nn::MetricResult;
 using evofe::nn::compute_val_metric;
 
 // Convert model state to an Rcpp::List with explicit names
-// Transpose embedder matrices at the R boundary so R keeps (n_features x k_freq/d_proj) shapes.
+// Transpose embedder matrices at the R boundary so R keeps (n_num x k_freq/d_proj) shapes.
 List model_to_list(const RealMLPModel& m) {
   List W_proj_list(m.embedder.n_features);
   for (int j = 0; j < m.embedder.n_features; ++j) {
@@ -43,14 +43,38 @@ List model_to_list(const RealMLPModel& m) {
     Named("sigma") = m.embedder.sigma
   );
 
+  const int n_num = static_cast<int>(m.num_col_indices.size());
+  IntegerVector num_cols_1based(no_init(n_num));
+  for (int j = 0; j < n_num; ++j) num_cols_1based[j] = m.num_col_indices[j] + 1;
+
+  const int n_cat = static_cast<int>(m.cat_col_indices.size());
+  IntegerVector cat_cols_1based(no_init(n_cat));
+  IntegerVector cat_cards_r(no_init(n_cat));
+  IntegerVector cat_emb_dims_r(no_init(n_cat));
+  List cat_tables_list(n_cat);
+  for (int c = 0; c < n_cat; ++c) {
+    cat_cols_1based[c] = m.cat_col_indices[c] + 1;
+    cat_cards_r[c] = m.cat_cardinalities[c];
+    cat_emb_dims_r[c] = m.cat_emb_dims[c];
+    cat_tables_list[c] = to_rcpp(m.cat_tables[c].val);
+  }
+
   List res = List::create(
     Named("task") = m.task,
     Named("n_features") = m.n_features,
     Named("output_dim") = m.output_dim,
     Named("hidden_dim") = m.hidden_dim,
-    Named("smooth_clip") = m.smooth_clip,
+    Named("smooth_clip") = (m.smooth_clip_bound > 0.0),
+    Named("smooth_clip_bound") = m.smooth_clip_bound,
     Named("y_mean") = m.y_mean,
     Named("y_std") = m.y_std,
+    Named("y_min") = m.y_min,
+    Named("y_max") = m.y_max,
+    Named("num_cols") = num_cols_1based,
+    Named("cat_cols") = cat_cols_1based,
+    Named("cat_cards") = cat_cards_r,
+    Named("cat_emb_dims") = cat_emb_dims_r,
+    Named("cat_tables") = cat_tables_list,
     Named("x_mean") = to_rcpp_vec(m.x_mean),
     Named("x_std") = to_rcpp_vec(m.x_std),
     Named("embedder") = p_embed,
@@ -79,9 +103,26 @@ RealMLPModel list_to_model(const List& lst) {
   m.n_features = as<int>(lst["n_features"]);
   m.output_dim = as<int>(lst["output_dim"]);
   m.hidden_dim = as<int>(lst["hidden_dim"]);
-  m.smooth_clip = lst.containsElementNamed("smooth_clip") ? as<bool>(lst["smooth_clip"]) : false;
+  if (lst.containsElementNamed("smooth_clip_bound")) {
+    m.smooth_clip_bound = as<double>(lst["smooth_clip_bound"]);
+  } else if (lst.containsElementNamed("smooth_clip") && as<bool>(lst["smooth_clip"])) {
+    m.smooth_clip_bound = 3.0;
+  } else {
+    m.smooth_clip_bound = 0.0;
+  }
   m.y_mean = as<double>(lst["y_mean"]);
   m.y_std = as<double>(lst["y_std"]);
+  m.y_min = lst.containsElementNamed("y_min") ? as<double>(lst["y_min"]) : -std::numeric_limits<double>::infinity();
+  m.y_max = lst.containsElementNamed("y_max") ? as<double>(lst["y_max"]) : std::numeric_limits<double>::infinity();
+
+  if (lst.containsElementNamed("num_cols")) {
+    IntegerVector nc = as<IntegerVector>(lst["num_cols"]);
+    m.num_col_indices.resize(nc.size());
+    for (int j = 0; j < nc.size(); ++j) m.num_col_indices[j] = nc[j] - 1;
+  } else {
+    m.num_col_indices.resize(m.n_features);
+    for (int j = 0; j < m.n_features; ++j) m.num_col_indices[j] = j;
+  }
 
   if (lst.containsElementNamed("x_mean") && lst.containsElementNamed("x_std")) {
     m.x_mean = to_eigen_vec(as<NumericVector>(lst["x_mean"]));
@@ -89,7 +130,7 @@ RealMLPModel list_to_model(const List& lst) {
   }
 
   List p_embed = lst["embedder"];
-  m.embedder.n_features = m.n_features;
+  m.embedder.n_features = static_cast<int>(m.num_col_indices.size());
   m.embedder.k_freq = as<int>(p_embed["k_freq"]);
   m.embedder.d_proj = as<int>(p_embed["d_proj"]);
   m.embedder.sigma = as<double>(p_embed["sigma"]);
@@ -102,10 +143,34 @@ RealMLPModel list_to_model(const List& lst) {
   m.embedder.beta_proj.val = copy_eigen_fast(bt).transpose();
 
   List W_proj_list = p_embed["W_proj"];
-  m.embedder.W_proj.resize(m.n_features);
-  for (int j = 0; j < m.n_features; ++j) {
+  m.embedder.W_proj.resize(m.embedder.n_features);
+  for (int j = 0; j < m.embedder.n_features; ++j) {
     NumericMatrix wj = as<NumericMatrix>(W_proj_list[j]);
     m.embedder.W_proj[j].val = copy_eigen_fast(wj);
+  }
+
+  m.total_cat_emb_dim = 0;
+  if (lst.containsElementNamed("cat_cols") && lst.containsElementNamed("cat_tables")) {
+    IntegerVector cc = as<IntegerVector>(lst["cat_cols"]);
+    IntegerVector cards = as<IntegerVector>(lst["cat_cards"]);
+    List tabs = as<List>(lst["cat_tables"]);
+    const int n_cat = cc.size();
+    m.cat_col_indices.resize(n_cat);
+    m.cat_cardinalities.resize(n_cat);
+    m.cat_emb_dims.resize(n_cat);
+    m.cat_out_offsets.resize(n_cat);
+    m.cat_tables.resize(n_cat);
+    const int pbld_dim = m.embedder.total_out_dim();
+    for (int c = 0; c < n_cat; ++c) {
+      m.cat_col_indices[c] = cc[c] - 1;
+      m.cat_cardinalities[c] = cards[c];
+      NumericMatrix tm = as<NumericMatrix>(tabs[c]);
+      m.cat_tables[c].val = copy_eigen_fast(tm);
+      const int dc = static_cast<int>(m.cat_tables[c].val.cols());
+      m.cat_emb_dims[c] = dc;
+      m.cat_out_offsets[c] = pbld_dim + m.total_cat_emb_dim;
+      m.total_cat_emb_dim += dc;
+    }
   }
 
   auto load_param = [](const List& l, const char* name) {
@@ -129,6 +194,88 @@ RealMLPModel list_to_model(const List& lst) {
   return m;
 }
 
+static void resolve_realmlp_cat_schema_args(const NumericMatrix& x_train,
+                                            int N, int D,
+                                            Nullable<IntegerVector> cat_cols,
+                                            Nullable<IntegerVector> cat_cardinalities,
+                                            std::vector<int>& out_cols_0based,
+                                            std::vector<int>& out_cards) {
+  out_cols_0based.clear();
+  out_cards.clear();
+
+  auto fill_missing_cards = [&]() {
+    if (out_cards.size() == out_cols_0based.size()) return;
+    out_cards.resize(out_cols_0based.size(), 1);
+    const double* x_ptr = x_train.begin();
+    for (size_t c = 0; c < out_cols_0based.size(); ++c) {
+      const double* col_ptr = x_ptr + static_cast<size_t>(out_cols_0based[c]) * static_cast<size_t>(N);
+      int max_k = 1;
+      for (int i = 0; i < N; ++i) {
+        double v = col_ptr[i];
+        if (std::isfinite(v)) {
+          long k = std::lround(v);
+          if (k > max_k && k < 1000000L) max_k = static_cast<int>(k);
+        }
+      }
+      out_cards[c] = max_k;
+    }
+  };
+
+  if (cat_cols.isNotNull()) {
+    IntegerVector cc(cat_cols);
+    int n_cat = cc.size();
+    out_cols_0based.reserve(n_cat);
+    for (int i = 0; i < n_cat; ++i) {
+      int idx1 = cc[i];
+      if (idx1 == NA_INTEGER || idx1 < 1 || idx1 > D) {
+        stop("cat_cols contains out-of-range or NA 1-based column index.");
+      }
+      out_cols_0based.push_back(idx1 - 1);
+    }
+    if (cat_cardinalities.isNotNull()) {
+      IntegerVector cards(cat_cardinalities);
+      if (cards.size() != n_cat) {
+        stop("cat_cardinalities length must match cat_cols length.");
+      }
+      out_cards.reserve(n_cat);
+      for (int i = 0; i < n_cat; ++i) {
+        int cv = cards[i];
+        out_cards.push_back((cv == NA_INTEGER || cv < 1) ? 1 : cv);
+      }
+    } else {
+      fill_missing_cards();
+    }
+    return;
+  }
+
+  SEXP cs_attr = x_train.attr("cat_schema");
+  if (!Rf_isNull(cs_attr) && TYPEOF(cs_attr) == VECSXP) {
+    List cs(cs_attr);
+    if (cs.containsElementNamed("cols")) {
+      IntegerVector cc = cs["cols"];
+      int n_cat = cc.size();
+      out_cols_0based.reserve(n_cat);
+      for (int i = 0; i < n_cat; ++i) {
+        int idx1 = cc[i];
+        if (idx1 != NA_INTEGER && idx1 >= 1 && idx1 <= D) {
+          out_cols_0based.push_back(idx1 - 1);
+        }
+      }
+      if (cs.containsElementNamed("cardinalities") && static_cast<int>(out_cols_0based.size()) == n_cat) {
+        IntegerVector cards = cs["cardinalities"];
+        if (cards.size() == n_cat) {
+          out_cards.reserve(n_cat);
+          for (int i = 0; i < n_cat; ++i) {
+            int cv = cards[i];
+            out_cards.push_back((cv == NA_INTEGER || cv < 1) ? 1 : cv);
+          }
+        }
+      }
+      fill_missing_cards();
+    }
+  }
+}
+
 //' Train RealMLP Model in C++
 //'
 //' @param x_train Numeric matrix of training features.
@@ -149,8 +296,12 @@ RealMLPModel list_to_model(const List& lst) {
 //' @param n_cycles Integer: number of cycles in the coslog schedule (default 4; 0 = auto-scale based on epochs).
 //' @param stop_epoch Integer: optional target stopping epoch (<= n_epochs) when refitting without validation while preserving the n_epochs coslog schedule horizon (default 0 = run all n_epochs).
 //' @param compute_importances Logical: whether to compute feature importances via mean occlusion (default TRUE).
-//' @param p_drop Numeric: hidden dropout probability with flat-cosine schedule (default 0.15, matching PyTabKit RealMLP_TD).
-//' @param weight_decay Numeric: decoupled weight decay strength (default 0.02, matching PyTabKit RealMLP_TD).
+//' @param p_drop Numeric: hidden dropout probability with flat-cosine schedule (<0 = capacity/epoch-adaptive default up to 0.15).
+//' @param weight_decay Numeric: decoupled AdamW weight decay strength (default 0.02, matching PyTabKit RealMLP_TD).
+//' @param label_smoothing Numeric: classification label smoothing epsilon in [0, 0.4] (default 0.0, matching PyTabKit TabArena).
+//' @param cat_cols Optional 1-based integer indices of categorical columns.
+//' @param cat_cardinalities Optional integer cardinalities aligned with `cat_cols`.
+//' @param d_embedding Maximum learned embedding dimension per categorical feature (default 8).
 //' @return A List containing model weights, training statistics, and feature importances.
 // [[Rcpp::export]]
 List rcpp_realmlp_train(NumericMatrix x_train,
@@ -171,8 +322,12 @@ List rcpp_realmlp_train(NumericMatrix x_train,
                         int n_cycles = 4,
                         int stop_epoch = 0,
                         bool compute_importances = true,
-                        double p_drop = 0.15,
-                        double weight_decay = 0.02) {
+                        double p_drop = -1.0,
+                        double weight_decay = 0.02,
+                        double label_smoothing = 0.0,
+                        Nullable<IntegerVector> cat_cols = R_NilValue,
+                        Nullable<IntegerVector> cat_cardinalities = R_NilValue,
+                        int d_embedding = 8) {
 
   int N = x_train.nrow();
   int D = x_train.ncol();
@@ -213,38 +368,84 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   const bool inline_blas = (hidden_dim <= 512);
   ThreadGuard thread_guard(threads, inline_blas, inline_blas);
 
-  // PyTabKit RealMLP_TD Robust Scaling (median / IQR with SD fallback) + SmoothClip (-3, 3) into FP32
+  // Resolve categorical vs numeric columns (explicit args or cat_schema attribute)
+  std::vector<int> cat_cols_0based;
+  std::vector<int> cat_cards;
+  resolve_realmlp_cat_schema_args(x_train, N, D, cat_cols, cat_cardinalities, cat_cols_0based, cat_cards);
+
+  // Initialize model (partitions raw columns into numeric + categorical and builds PBLD + cat embeddings)
+  RealMLPModel model;
+  model.init(D, out_dim, task, seed, hidden_dim, cat_cols_0based, cat_cards, std::max(1, d_embedding));
+
+  const int n_num = static_cast<int>(model.num_col_indices.size());
+  const int n_cat = static_cast<int>(model.cat_col_indices.size());
+  const double clip_bound = model.smooth_clip_bound; // 6.0: z-score + gentle SmoothClip(-6, 6)
+
+  // Standardized numeric matrix (N x n_num) + integer categorical matrix (N x n_cat)
   const double* x_train_ptr = x_train.begin();
-  Eigen::MatrixXf X_tr(N, D);
-  Eigen::VectorXd x_mean(D);
-  Eigen::VectorXd x_std(D);
-  Eigen::VectorXd x_inv_std(D);
+  Eigen::MatrixXf X_tr(N, n_num);
+  Eigen::MatrixXi X_cat_tr(N, n_cat);
+  Eigen::VectorXd x_mean(n_num);
+  Eigen::VectorXd x_std(n_num);
+  Eigen::VectorXd x_inv_std(n_num);
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (D >= 2 && static_cast<size_t>(N) * static_cast<size_t>(D) >= 32768u)
+#pragma omp parallel for schedule(static) if (n_num >= 2 && static_cast<size_t>(N) * static_cast<size_t>(n_num) >= 32768u)
 #endif
-  for (int j = 0; j < D; ++j) {
-    const double* col_ptr = x_train_ptr + static_cast<size_t>(j) * N;
-    evofe::nn::FiniteColumnStats stats = evofe::nn::compute_robust_column_stats(col_ptr, N);
+  for (int j = 0; j < n_num; ++j) {
+    const double* col_ptr = x_train_ptr + static_cast<size_t>(model.num_col_indices[j]) * static_cast<size_t>(N);
+    evofe::nn::FiniteColumnStats stats = evofe::nn::compute_finite_column_stats(col_ptr, N);
     x_mean(j) = stats.mean;
-    x_std(j) = (stats.sd < 1e-6) ? 1.0 : stats.sd;
-    x_inv_std(j) = stats.inv_std;
+    if (!std::isfinite(stats.sd) || stats.sd < 1e-6) {
+      x_std(j) = 0.0; // marks constant column for exact train/predict parity
+      x_inv_std(j) = 0.0;
+    } else {
+      x_std(j) = stats.sd;
+      x_inv_std(j) = 1.0 / stats.sd;
+    }
   }
-
-  fuse_robust_smooth_clip_f32(x_train_ptr, X_tr.data(), N, D, x_mean.data(), x_inv_std.data());
+  if (n_num > 0) {
+    fuse_standardize_smooth_clip_cols_f32(x_train_ptr, X_tr.data(), N, model.num_col_indices,
+                                          x_mean.data(), x_inv_std.data(), clip_bound);
+  }
+  if (n_cat > 0) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_cat >= 2 && static_cast<size_t>(N) * static_cast<size_t>(n_cat) >= 32768u)
+#endif
+    for (int c = 0; c < n_cat; ++c) {
+      const double* src_col = x_train_ptr + static_cast<size_t>(model.cat_col_indices[c]) * static_cast<size_t>(N);
+      int* dst_col = X_cat_tr.col(c).data();
+      const int card = model.cat_cardinalities[c];
+      for (int i = 0; i < N; ++i) {
+        dst_col[i] = RealMLPModel::encode_cat_val(src_col[i], card);
+      }
+    }
+  }
 
   // Targets processing (FP32)
   Eigen::MatrixXf Y_tr(N, out_dim);
   double y_mean_val = 0.0;
   double y_std_val = 1.0;
+  double y_min_val = -std::numeric_limits<double>::infinity();
+  double y_max_val = std::numeric_limits<double>::infinity();
+  const double ls_eps = (std::isfinite(label_smoothing) && label_smoothing > 0.0)
+      ? std::clamp(label_smoothing, 0.0, 0.4)
+      : 0.0;
 
   if (task == "regression") {
     double sum = 0.0;
+    double ymin = std::numeric_limits<double>::infinity();
+    double ymax = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < N; ++i) {
-      if (!std::isfinite(y_train[i])) Rcpp::stop("y_train contains non-finite values.");
-      sum += y_train[i];
+      double yv = y_train[i];
+      if (!std::isfinite(yv)) Rcpp::stop("y_train contains non-finite values.");
+      sum += yv;
+      if (yv < ymin) ymin = yv;
+      if (yv > ymax) ymax = yv;
     }
     y_mean_val = sum / N;
+    y_min_val = ymin;
+    y_max_val = ymax;
 
     double sum_sq = 0.0;
     for (int i = 0; i < N; ++i) {
@@ -262,10 +463,10 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       double yv = y_train[i];
       if (!std::isfinite(yv)) Rcpp::stop("y_train contains non-finite values.");
       double y_val_raw = (yv > 0.0) ? 1.0 : 0.0;
-      Y_tr(i, 0) = static_cast<float>(y_val_raw * 0.9 + 0.05);
+      Y_tr(i, 0) = static_cast<float>(y_val_raw * (1.0 - ls_eps) + 0.5 * ls_eps);
     }
   } else {
-    float eps_smooth = 0.1f;
+    float eps_smooth = static_cast<float>(ls_eps);
     float smooth_base = eps_smooth / static_cast<float>(out_dim);
     Y_tr.fill(smooth_base);
     for (int i = 0; i < N; ++i) {
@@ -280,10 +481,18 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     }
   }
 
+  model.y_mean = y_mean_val;
+  model.y_std = y_std_val;
+  model.y_min = y_min_val;
+  model.y_max = y_max_val;
+  model.x_mean = x_mean;
+  model.x_std = x_std;
+
   // Validation data
   bool has_x_val = x_val.isNotNull();
   bool has_val = (has_x_val && y_val.isNotNull());
   Eigen::MatrixXf X_v;
+  Eigen::MatrixXi X_cat_v;
   NumericVector y_v_vec;
   const double* y_v_ptr = nullptr;
   int N_val = 0;
@@ -297,19 +506,26 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       if (y_v_vec.size() != N_val) Rcpp::stop("y_val length must match nrow(x_val).");
       y_v_ptr = y_v_vec.begin();
     }
-    X_v.resize(N_val, D);
-    fuse_robust_smooth_clip_f32(xv.begin(), X_v.data(), N_val, D, x_mean.data(), x_inv_std.data());
+    X_v.resize(N_val, n_num);
+    X_cat_v.resize(N_val, n_cat);
+    if (n_num > 0) {
+      fuse_standardize_smooth_clip_cols_f32(xv.begin(), X_v.data(), N_val, model.num_col_indices,
+                                            x_mean.data(), x_inv_std.data(), clip_bound);
+    }
+    if (n_cat > 0) {
+      const double* xv_ptr = xv.begin();
+      for (int c = 0; c < n_cat; ++c) {
+        const double* src_col = xv_ptr + static_cast<size_t>(model.cat_col_indices[c]) * static_cast<size_t>(N_val);
+        int* dst_col = X_cat_v.col(c).data();
+        const int card = model.cat_cardinalities[c];
+        for (int i = 0; i < N_val; ++i) {
+          dst_col[i] = RealMLPModel::encode_cat_val(src_col[i], card);
+        }
+      }
+    }
   }
 
-  // Initialize model
-  RealMLPModel model;
-  model.init(D, out_dim, task, seed, hidden_dim);
-  model.y_mean = y_mean_val;
-  model.y_std = y_std_val;
-  model.x_mean = x_mean;
-  model.x_std = x_std;
-
-  int embed_dim = model.embedder.total_out_dim();
+  int embed_dim = model.total_embed_dim();
 
   // Training parameters: if batch_size > 0, use user choice (clamped to N); if <= 0, use smart auto defaults
   int actual_batch_size = 256;
@@ -334,13 +550,18 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   double beta1 = 0.9;
   double beta2 = 0.95;
   double eps = 1e-8;
-  const double base_p_drop = (std::isfinite(p_drop) && p_drop > 0.0) ? std::clamp(p_drop, 0.0, 0.75) : 0.0;
+  // Capacity/epoch-adaptive dropout when p_drop < 0 (auto): full 0.15 for H>=256 & ep>=48,
+  // smoothly ramping to 0 for narrow/short Stage-2 fits (e.g. H=128, 12-30 epochs).
+  double base_p_drop = 0.0;
+  if (!std::isfinite(p_drop) || p_drop < 0.0) {
+    double h_fac = std::clamp(static_cast<double>(hidden_dim - 128) / 128.0, 0.0, 1.0);
+    double e_fac = std::clamp(static_cast<double>(n_epochs - 16) / 32.0, 0.0, 1.0);
+    base_p_drop = 0.15 * h_fac * e_fac;
+  } else {
+    base_p_drop = std::clamp(p_drop, 0.0, 0.75);
+  }
   const double base_wd = (std::isfinite(weight_decay) && weight_decay > 0.0) ? std::max(0.0, weight_decay) : 0.0;
-  // Epoch-consistent decoupled weight decay step (calibrated to PyTabKit RealMLP_TD wd=0.02,
-  // avoiding over-decay on large datasets with 1000+ minibatches per epoch).
-  const double wd_eff_base = (base_wd > 0.0)
-      ? (base_wd * 0.04 / std::max(1.0, static_cast<double>(n_batches) / 32.0))
-      : 0.0;
+  const double wd_batch_norm = std::max(1.0, static_cast<double>(n_batches) / 64.0);
 
   std::mt19937 shuffle_rng(static_cast<unsigned int>(seed + 100));
   std::vector<int> perm(N);
@@ -373,8 +594,11 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     std::string cycle_info = (n_cycles <= 0) ?
       ("cycles: " + std::to_string(actual_cycles) + " [auto]") :
       ("cycles: " + std::to_string(actual_cycles));
-    Rprintf("    [RealMLP C++ %s] Starting training: %d rows (%d features) (epochs: %d, batch: %d, hidden: %d, %s%s)...\n",
-            task.c_str(), N, D, n_epochs, actual_batch_size, hidden_dim, cycle_info.c_str(), es_info.c_str());
+    std::string feat_info = (n_cat > 0)
+      ? (std::to_string(D) + " features: " + std::to_string(n_num) + " num, " + std::to_string(n_cat) + " cat")
+      : (std::to_string(D) + " features");
+    Rprintf("    [RealMLP C++ %s] Starting training: %d rows (%s) (epochs: %d, batch: %d, hidden: %d, %s%s)...\n",
+            task.c_str(), N, feat_info.c_str(), n_epochs, actual_batch_size, hidden_dim, cycle_info.c_str(), es_info.c_str());
   }
 
   // ===== Pre-allocate ALL workspace (the key optimization) =====
@@ -386,12 +610,13 @@ List rcpp_realmlp_train(NumericMatrix x_train,
 #endif
 
   TrainWorkspace ws;
-  ws.allocate(max_B, D, out_dim, hidden_dim, embed_dim,
-              D, model.embedder.k_freq, model.embedder.d_proj, N, max_threads);
+  ws.allocate(max_B, n_num, out_dim, hidden_dim, embed_dim,
+              n_num, model.embedder.k_freq, model.embedder.d_proj, N, max_threads,
+              model.cat_cardinalities, model.cat_emb_dims);
 
   ValidationWorkspace val_ws;
   if (has_x_val && N_val > 0) {
-    val_ws.allocate(N_val, D, out_dim, hidden_dim, embed_dim, model.embedder.k_freq, max_threads);
+    val_ws.allocate(N_val, n_num, out_dim, hidden_dim, embed_dim, model.embedder.k_freq, max_threads);
   }
 
   int step = 0;
@@ -411,11 +636,18 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     std::shuffle(perm.begin(), perm.end(), shuffle_rng);
     const int* __restrict__ p_idx = perm.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (D >= 4 && static_cast<size_t>(N) * static_cast<size_t>(D) >= 32768u)
+#pragma omp parallel for schedule(static) if (n_num >= 4 && static_cast<size_t>(N) * static_cast<size_t>(n_num) >= 32768u)
 #endif
-    for (int j = 0; j < D; ++j) {
+    for (int j = 0; j < n_num; ++j) {
       const float* __restrict__ src = X_tr.col(j).data();
       float* __restrict__ dst = ws.X_shuf.col(j).data();
+      for (int i = 0; i < N; ++i) {
+        dst[i] = src[p_idx[i]];
+      }
+    }
+    for (int c = 0; c < n_cat; ++c) {
+      const int* __restrict__ src = X_cat_tr.col(c).data();
+      int* __restrict__ dst = ws.X_cat_shuf.col(c).data();
       for (int i = 0; i < N; ++i) {
         dst[i] = src[p_idx[i]];
       }
@@ -438,23 +670,32 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       int cur_B = end - start;
       if (cur_B <= 0) break;
 
-      // View into shuffled data — no copy needed
+      // Views into shuffled data — no copy needed
       auto X_batch = ws.X_shuf.middleRows(start, cur_B);
+      auto X_cat_batch = ws.X_cat_shuf.middleRows(start, cur_B);
       auto Y_batch = ws.Y_shuf.middleRows(start, cur_B);
 
       double t_norm = (static_cast<double>(step) - 0.5) / static_cast<double>(std::max(1, total_steps));
       double sched_val = coslog_schedule(t_norm, actual_cycles);
+      double reg_sched = flat_cos_schedule(t_norm);
       double cur_lr = base_lr * sched_val;
-      double cur_wd_step = wd_eff_base * flat_cos_schedule(t_norm);
-      float cur_p_drop = static_cast<float>(base_p_drop * flat_cos_schedule(t_norm));
+      // PyTabKit-aligned decoupled AdamW: scales with cur_lr * wd * flat_cos(t), so weights never
+      // shrink at coslog troughs (lr -> 0) and PBLD/act_a use 0.01x (0.1 * 0.1) factor.
+      double wd_unit = (base_wd > 0.0) ? ((cur_lr * (base_wd * reg_sched)) / wd_batch_norm) : 0.0;
+      double wd_w = wd_unit;
+      double wd_fs = wd_unit;
+      double wd_pbld = wd_unit * 0.01;
+      double wd_act = wd_unit * 0.01;
+      double wd_cat = wd_unit;
+      float cur_p_drop = static_cast<float>(base_p_drop * reg_sched);
       uint32_t drop_seed = static_cast<uint32_t>(seed) * 0x9e3779b1u ^ (static_cast<uint32_t>(step) * 0x85ebca6bu);
       double b1_corr = 1.0 - std::pow(beta1, step);
       double b2_corr = 1.0 - std::pow(beta2, step);
 
-      // 1. Forward PBLD — writes into ws.E, ws.cache_Z, ws.cache_Theta (zero realloc)
+      // 1. Forward Embeddings (PBLD numeric + learned categorical lookups)
       Clock::time_point t_ef0{};
       if (do_prof) t_ef0 = Clock::now();
-      model.embedder.forward(X_batch, ws.E, ws.cache_Z, ws.cache_Theta, true);
+      model.embed_forward(X_batch, X_cat_batch, ws.E, ws.cache_Z, ws.cache_Theta, true);
       if (do_prof) t_emb_fwd_s += std::chrono::duration<double>(Clock::now() - t_ef0).count();
 
       // 2. Forward MLP — writes into ws.H0..H3, ws.Out (with parametric activation + scheduled dropout)
@@ -599,13 +840,15 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       ws.grad_b4 = grad_out_b.colwise().sum();
       if (do_prof) t_mlp_bwd_s += std::chrono::duration<double>(Clock::now() - t_mb0).count();
 
-      // 5. Backprop PBLD Embeddings and AdamW update (zero inner-loop heap allocations)
+      // 5. Backprop PBLD + Categorical Embeddings and AdamW update (zero inner-loop heap allocations)
       Clock::time_point t_eb0{};
       if (do_prof) t_eb0 = Clock::now();
-      model.embedder.backward_and_update(X_batch, ws.delta_E.topRows(cur_B),
-                                         ws.cache_Z, ws.cache_Theta,
-                                         ws.grad_W_tls, ws.grad_Z_tls, ws.grad_Th_tls,
-                                         cur_lr, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+      model.embed_backward_and_update(X_batch, X_cat_batch, ws.delta_E.topRows(cur_B),
+                                      ws.cache_Z, ws.cache_Theta,
+                                      ws.grad_W_tls, ws.grad_Z_tls, ws.grad_Th_tls,
+                                      ws.grad_cat,
+                                      cur_lr, beta1, beta2, eps, b1_corr, b2_corr,
+                                      wd_pbld, wd_cat);
       if (do_prof) t_emb_bwd_s += std::chrono::duration<double>(Clock::now() - t_eb0).count();
 
       // 6. Parallel layer-wise AdamW update with per-matrix L2 gradient clipping (scale 6.0, weights 1.0, bias/act_a 0.1)
@@ -614,9 +857,9 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       auto update_small_params = [&]() {
         clip_and_sanitize_grad(ws.grad_scale, 2.0f);
         model.front_scale.update_serial(ws.grad_scale, cur_lr * 6.0, beta1, beta2, eps, b1_corr, b2_corr);
-        if (cur_wd_step > 0.0) {
+        if (wd_fs > 0.0) {
           // Gentle decoupled decay of front_scale toward neutral 1.0 (not 0.0)
-          const float keep_fs = static_cast<float>(1.0 - std::min(0.1, cur_wd_step));
+          const float keep_fs = static_cast<float>(1.0 - std::min(0.1, wd_fs));
           float* fs_ptr = model.front_scale.val.data();
           const int fs_sz = static_cast<int>(model.front_scale.val.size());
           for (int i = 0; i < fs_sz; ++i) {
@@ -634,13 +877,13 @@ List rcpp_realmlp_train(NumericMatrix x_train,
         model.b1.update_serial(ws.grad_b1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
         model.b2.update_serial(ws.grad_b2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
         model.b3.update_serial(ws.grad_b3, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
-        model.act_a1.update_serial(ws.grad_act_a1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
-        model.act_a2.update_serial(ws.grad_act_a2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
-        model.act_a3.update_serial(ws.grad_act_a3, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
+        model.act_a1.update_serial_wd_step(ws.grad_act_a1, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr, wd_act);
+        model.act_a2.update_serial_wd_step(ws.grad_act_a2, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr, wd_act);
+        model.act_a3.update_serial_wd_step(ws.grad_act_a3, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr, wd_act);
         model.act_a1.val = model.act_a1.val.cwiseMax(-2.0f).cwiseMin(3.0f);
         model.act_a2.val = model.act_a2.val.cwiseMax(-2.0f).cwiseMin(3.0f);
         model.act_a3.val = model.act_a3.val.cwiseMax(-2.0f).cwiseMin(3.0f);
-        model.W4.update_serial_wd_step(ws.grad_W4, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+        model.W4.update_serial_wd_step(ws.grad_W4, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
         model.b4.update_serial(ws.grad_b4, cur_lr * 0.1, beta1, beta2, eps, b1_corr, b2_corr);
       };
 #if defined(_OPENMP)
@@ -649,17 +892,17 @@ List rcpp_realmlp_train(NumericMatrix x_train,
 #pragma omp section
         {
           clip_and_sanitize_grad(ws.grad_W1, 5.0f);
-          model.W1.update_serial_wd_step(ws.grad_W1, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+          model.W1.update_serial_wd_step(ws.grad_W1, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
         }
 #pragma omp section
         {
           clip_and_sanitize_grad(ws.grad_W2, 5.0f);
-          model.W2.update_serial_wd_step(ws.grad_W2, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+          model.W2.update_serial_wd_step(ws.grad_W2, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
         }
 #pragma omp section
         {
           clip_and_sanitize_grad(ws.grad_W3, 5.0f);
-          model.W3.update_serial_wd_step(ws.grad_W3, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+          model.W3.update_serial_wd_step(ws.grad_W3, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
         }
 #pragma omp section
         {
@@ -668,11 +911,11 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       }
 #else
       clip_and_sanitize_grad(ws.grad_W1, 5.0f);
-      model.W1.update_serial_wd_step(ws.grad_W1, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+      model.W1.update_serial_wd_step(ws.grad_W1, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
       clip_and_sanitize_grad(ws.grad_W2, 5.0f);
-      model.W2.update_serial_wd_step(ws.grad_W2, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+      model.W2.update_serial_wd_step(ws.grad_W2, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
       clip_and_sanitize_grad(ws.grad_W3, 5.0f);
-      model.W3.update_serial_wd_step(ws.grad_W3, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, cur_wd_step);
+      model.W3.update_serial_wd_step(ws.grad_W3, cur_lr * 1.0, beta1, beta2, eps, b1_corr, b2_corr, wd_w);
       update_small_params();
 #endif
       if (do_prof) t_adam_mlp_s += std::chrono::duration<double>(Clock::now() - t_ad0).count();
@@ -682,7 +925,7 @@ List rcpp_realmlp_train(NumericMatrix x_train,
     double val_score = std::numeric_limits<double>::quiet_NaN();
 
     if (has_val && N_val > 0) {
-      model.embedder.forward_nocache(X_v, val_ws.E, val_ws.thread_Z_buf);
+      model.embed_forward_nocache(X_v, X_cat_v, val_ws.E, val_ws.thread_Z_buf);
       model.forward_predict_inplace(val_ws.E, N_val, val_ws, val_ws.preds);
       MetricResult m_res = compute_val_metric(val_ws.preds, y_v_ptr, task, metric, out_dim, &val_ws.auc_pairs, threads);
       val_score = m_res.score;
@@ -800,7 +1043,7 @@ List rcpp_realmlp_train(NumericMatrix x_train,
 
   Rcpp::RObject val_preds_sexp = R_NilValue;
   if (has_x_val && N_val > 0) {
-    model.embedder.forward_nocache(X_v, val_ws.E, val_ws.thread_Z_buf);
+    model.embed_forward_nocache(X_v, X_cat_v, val_ws.E, val_ws.thread_Z_buf);
     model.forward_predict_inplace(val_ws.E, N_val, val_ws, val_ws.preds);
     NumericMatrix vp(no_init(N_val, out_dim));
     std::memcpy(vp.begin(), val_ws.preds.data(), static_cast<size_t>(N_val) * out_dim * sizeof(double));
@@ -813,19 +1056,20 @@ List rcpp_realmlp_train(NumericMatrix x_train,
   if (compute_importances) {
     bool use_val_for_imp = (has_val && N_val > 0 && y_v_ptr != nullptr);
     const Eigen::MatrixXf& X_imp_source = use_val_for_imp ? X_v : X_tr;
+    const Eigen::MatrixXi& X_cat_imp_source = use_val_for_imp ? X_cat_v : X_cat_tr;
     const double* y_imp_ptr = use_val_for_imp ? y_v_ptr : y_train.begin();
-    int N_avail = static_cast<int>(X_imp_source.rows());
+    int N_avail = use_val_for_imp ? N_val : N;
     int N_eval = std::min(N_avail, 1000);
 
     Clock::time_point t_imp0{};
     if (do_prof) t_imp0 = Clock::now();
     FeatureImportanceWorkspace fi_ws;
-    fi_ws.allocate(N_eval, D, out_dim, hidden_dim, embed_dim, model.embedder.d_proj, model.embedder.k_freq, max_threads);
+    fi_ws.allocate(N_eval, D, out_dim, hidden_dim, embed_dim, model.max_feature_block_width(), model.embedder.k_freq, max_threads);
     std::vector<double> y_eval(N_eval);
     BlasThreadGuard blas_st(max_threads > 1 ? 1 : 0);
     if (N_eval == N_avail) {
       std::memcpy(y_eval.data(), y_imp_ptr, static_cast<size_t>(N_eval) * sizeof(double));
-      importances = model.compute_importances(X_imp_source.topRows(N_eval), y_eval, fi_ws, max_threads);
+      importances = model.compute_importances(X_imp_source.topRows(N_eval), X_cat_imp_source.topRows(N_eval), y_eval, fi_ws, max_threads);
     } else {
       std::vector<int> imp_idx(N_avail);
       for (int i = 0; i < N_avail; ++i) imp_idx[i] = i;
@@ -835,10 +1079,18 @@ List rcpp_realmlp_train(NumericMatrix x_train,
         std::swap(imp_idx[i], imp_idx[dist(imp_rng)]);
       }
       std::sort(imp_idx.begin(), imp_idx.begin() + N_eval);
-      Eigen::MatrixXf X_sub(N_eval, D);
-      for (int c = 0; c < D; ++c) {
+      Eigen::MatrixXf X_sub(N_eval, n_num);
+      for (int c = 0; c < n_num; ++c) {
         const float* src_col = X_imp_source.col(c).data();
         float* dst_col = X_sub.col(c).data();
+        for (int i = 0; i < N_eval; ++i) {
+          dst_col[i] = src_col[imp_idx[i]];
+        }
+      }
+      Eigen::MatrixXi X_cat_sub(N_eval, n_cat);
+      for (int c = 0; c < n_cat; ++c) {
+        const int* src_col = X_cat_imp_source.col(c).data();
+        int* dst_col = X_cat_sub.col(c).data();
         for (int i = 0; i < N_eval; ++i) {
           dst_col[i] = src_col[imp_idx[i]];
         }
@@ -846,7 +1098,7 @@ List rcpp_realmlp_train(NumericMatrix x_train,
       for (int i = 0; i < N_eval; ++i) {
         y_eval[i] = y_imp_ptr[imp_idx[i]];
       }
-      importances = model.compute_importances(X_sub, y_eval, fi_ws, max_threads);
+      importances = model.compute_importances(X_sub, X_cat_sub, y_eval, fi_ws, max_threads);
     }
     if (do_prof) t_imp_s += std::chrono::duration<double>(Clock::now() - t_imp0).count();
   }

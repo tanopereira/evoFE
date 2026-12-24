@@ -817,13 +817,71 @@ inline FiniteColumnStats compute_robust_column_stats(const double* __restrict__ 
   return { med, scale, 1.0 / scale, n_fin };
 }
 
+// Generalized SmoothClip scalar: u / sqrt(1 + (u / bound)^2) in (-bound, bound)
+static inline float smooth_clip_f32(double u, double bound) noexcept {
+  if (!std::isfinite(u)) return 0.0f;
+  if (bound <= 0.0) {
+    return static_cast<float>(std::clamp(u, -30.0, 30.0));
+  }
+  const double r = u / bound;
+  if (r > 1e7) return static_cast<float>(bound);
+  if (r < -1e7) return static_cast<float>(-bound);
+  return static_cast<float>(u / std::sqrt(1.0 + r * r));
+}
+
 // PyTabKit SmoothClip scalar: x / sqrt(1 + (x/3)^2) in (-3, 3)
 static inline float smooth_clip_3_f32(double u) noexcept {
-  if (!std::isfinite(u)) return 0.0f;
-  // For |u| > 1e7, u / sqrt(1 + u^2/9) is within 1e-13 of copysign(3.0, u) without u*u overflow
-  if (u > 1e7) return 3.0f;
-  if (u < -1e7) return -3.0f;
-  return static_cast<float>(u / std::sqrt(1.0 + (u * u) * (1.0 / 9.0)));
+  return smooth_clip_f32(u, 3.0);
+}
+
+// Single-Pass Fused Standardization + SmoothClip (-bound, bound) into FP32 (for selected numeric column subset)
+inline void fuse_standardize_smooth_clip_cols_f32(
+    const double* __restrict__ src,
+    float* __restrict__ dst,
+    int N,
+    const std::vector<int>& col_indices,
+    const double* __restrict__ x_loc,
+    const double* __restrict__ x_inv_scale,
+    double clip_bound) {
+  const int n_num = static_cast<int>(col_indices.size());
+  if (N <= 0 || n_num <= 0) return;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_num >= 2 && static_cast<size_t>(N) * static_cast<size_t>(n_num) >= 131072u)
+#endif
+  for (int j = 0; j < n_num; ++j) {
+    const int src_col_idx = col_indices[j];
+    const double* src_col = src + static_cast<size_t>(src_col_idx) * static_cast<size_t>(N);
+    float* dst_col = dst + static_cast<size_t>(j) * static_cast<size_t>(N);
+    const double m = x_loc[j];
+    const double inv_s = x_inv_scale[j];
+    if (inv_s == 0.0) {
+      std::memset(dst_col, 0, static_cast<size_t>(N) * sizeof(float));
+      continue;
+    }
+    if (clip_bound > 0.0) {
+      const double inv_b2 = 1.0 / (clip_bound * clip_bound);
+      const float bound_f = static_cast<float>(clip_bound);
+      for (int i = 0; i < N; ++i) {
+        const double v = src_col[i];
+        if (!std::isfinite(v)) {
+          dst_col[i] = 0.0f;
+        } else {
+          const double u = (v - m) * inv_s;
+          if (u > 1e7 * clip_bound) dst_col[i] = bound_f;
+          else if (u < -1e7 * clip_bound) dst_col[i] = -bound_f;
+          else dst_col[i] = static_cast<float>(u / std::sqrt(1.0 + u * u * inv_b2));
+        }
+      }
+    } else {
+      for (int i = 0; i < N; ++i) {
+        const double v = src_col[i];
+        dst_col[i] = std::isfinite(v)
+            ? static_cast<float>(std::clamp((v - m) * inv_s, -30.0, 30.0))
+            : 0.0f;
+      }
+    }
+  }
 }
 
 // Single-Pass Fused Robust Standardization + SmoothClip (-3, 3) into FP32

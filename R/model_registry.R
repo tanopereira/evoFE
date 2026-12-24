@@ -446,7 +446,7 @@ scale_evaluator_iterations <- function(evaluator, iters, train_size = NULL, tota
   "early_stop_round", "early_stopping", "od_wait", "od_type", "od_pval", "fold_data",
   "bag_folds", "supervised_stage4", "evaluator_extra_args",
   "realmlp_device", "n_cycles", "realmlp_n_cycles", "realmlp_lr",
-  "realmlp_p_drop", "p_drop", "realmlp_wd",
+  "realmlp_p_drop", "p_drop", "realmlp_wd", "realmlp_ls", "label_smoothing",
   "realmlp_epochs", "realmlp_seed", "realmlp_verbose", "hidden_dim", "stop_epoch",
   "nthread", "nthreads", "num_threads", "n_jobs", "threads",
   "nrounds", "num_rounds", "n_rounds", "num_round", "nround", "epochs",

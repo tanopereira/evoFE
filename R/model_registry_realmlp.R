@@ -6,10 +6,12 @@
 #' @return A list with `mat` (imputed matrix) and `col_meds`.
 #' @keywords internal
 #' @noRd
-.realmlp_impute_matrix <- function(mat, col_meds = NULL) {
+.realmlp_impute_matrix <- function(mat, col_meds = NULL, skip_cols = NULL) {
   if (is.null(mat)) return(list(mat = NULL, col_meds = col_meds))
+  skip_set <- if (length(skip_cols) > 0L) as.integer(skip_cols) else integer(0L)
   if (is.null(col_meds)) {
     col_meds <- vapply(seq_len(ncol(mat)), function(j) {
+      if (j %in% skip_set) return(NA_real_)
       col <- mat[, j]
       if (!anyNA(col)) return(stats::median(col))
       fin <- col[!is.na(col)]
@@ -18,9 +20,11 @@
   }
   if (!anyNA(mat)) return(list(mat = mat, col_meds = col_meds))
   for (j in seq_len(ncol(mat))) {
+    if (j %in% skip_set) next
     col <- mat[, j]
     if (anyNA(col)) {
-      mat[is.na(col), j] <- if (j <= length(col_meds)) col_meds[j] else 0.0
+      fill_val <- if (j <= length(col_meds) && is.finite(col_meds[j])) col_meds[j] else 0.0
+      mat[is.na(col), j] <- fill_val
     }
   }
   list(mat = mat, col_meds = col_meds)
@@ -116,7 +120,7 @@ register_evaluator(
     } else if (!is.null(extra_params$dropout)) {
       as.numeric(extra_params$dropout)
     } else {
-      0.15
+      -1.0
     }
     wd_val <- if (!is.null(extra_params$realmlp_wd)) {
       as.numeric(extra_params$realmlp_wd)
@@ -124,6 +128,20 @@ register_evaluator(
       as.numeric(extra_params$weight_decay)
     } else {
       0.02
+    }
+    ls_val <- if (!is.null(extra_params$realmlp_ls)) {
+      as.numeric(extra_params$realmlp_ls)
+    } else if (!is.null(extra_params$label_smoothing)) {
+      as.numeric(extra_params$label_smoothing)
+    } else {
+      0.0
+    }
+    d_emb_val <- if (!is.null(extra_params$d_embedding)) {
+      max(1L, as.integer(extra_params$d_embedding))
+    } else if (!is.null(extra_params$d_cat)) {
+      max(1L, as.integer(extra_params$d_cat))
+    } else {
+      8L
     }
 
     verbose_int <- .nn_verbose_level(
@@ -157,14 +175,17 @@ register_evaluator(
       x_val <- .align_feature_columns(x_val, tr_feat_names)
     }
 
-    # Zero-copy fast path when x_train has no NAs: C++ fuse_standardize_matrix_f32 imputes
-    # any x_val / x_new NAs to training x_mean identically across train and predict!
+    cat_info <- .resolve_cat_cols(x_train, extra_args = extra_params, cat_schema = cs)
+    cat_cols_arg <- if (length(cat_info$cols) > 0L) as.integer(cat_info$cols) else NULL
+    cat_cards_arg <- if (length(cat_info$cols) > 0L) as.integer(cat_info$cardinalities) else NULL
+
+    # Zero-copy fast path when x_train has no NAs; keep categorical NAs intact so C++ maps them to row 0 (missing/OOD)
     if (anyNA(x_train)) {
-      imp <- .realmlp_impute_matrix(x_train)
+      imp <- .realmlp_impute_matrix(x_train, skip_cols = cat_cols_arg)
       x_train  <- imp$mat
       col_meds <- imp$col_meds
       if (!is.null(x_val) && anyNA(x_val)) {
-        x_val <- .realmlp_impute_matrix(x_val, col_meds)$mat
+        x_val <- .realmlp_impute_matrix(x_val, col_meds, skip_cols = cat_cols_arg)$mat
       }
     } else {
       col_meds <- NULL
@@ -201,7 +222,11 @@ register_evaluator(
       stop_epoch = stop_epoch_val,
       compute_importances = compute_imp,
       p_drop = p_drop_val,
-      weight_decay = wd_val
+      weight_decay = wd_val,
+      label_smoothing = ls_val,
+      cat_cols = cat_cols_arg,
+      cat_cardinalities = cat_cards_arg,
+      d_embedding = d_emb_val
     )
 
     preds <- NULL
@@ -255,6 +280,7 @@ register_evaluator(
     wrapped_model <- list(
       model_state = fit_res$model_state,
       cat_schema = cs,
+      cat_cols = cat_cols_arg,
       feature_names = tr_feat_names,
       col_meds = col_meds,
       levels_target = levels_target,
@@ -288,8 +314,10 @@ register_evaluator(
 
     if (!is.null(model$col_meds) && anyNA(x_new)) {
       col_meds <- model$col_meds
+      skip_set <- if (!is.null(model$cat_cols)) as.integer(model$cat_cols) else integer(0L)
       for (j in seq_len(ncol(x_new))) {
-        if (j <= length(col_meds)) {
+        if (j %in% skip_set) next
+        if (j <= length(col_meds) && is.finite(col_meds[j])) {
           col <- x_new[, j]
           if (anyNA(col)) x_new[is.na(col), j] <- col_meds[j]
         }

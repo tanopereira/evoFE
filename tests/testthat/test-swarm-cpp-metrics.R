@@ -276,3 +276,82 @@ test_that("RealMLP, TabM, and RFF handle multiclass AUC validation, small/chunke
     tolerance = 1e-6
   )
 })
+
+test_that("RealMLP native categorical embeddings, all-cat inputs, OOD/NA handling, and regression clamping work", {
+  set.seed(505)
+  n_tr <- 400L
+  n_va <- 120L
+  cat1_tr <- sample(1:8, n_tr, replace = TRUE)
+  cat2_tr <- sample(1:15, n_tr, replace = TRUE)
+  xnum_tr <- matrix(rnorm(n_tr * 3L), nrow = n_tr, ncol = 3L)
+  X_tr <- cbind(xnum_tr, cat1_tr, cat2_tr)
+  X_tr[1:5, 4L] <- NA_real_
+
+  cat_eff_tr <- ifelse(is.na(X_tr[, 4L]), 0.0, ifelse(X_tr[, 4L] %in% c(2, 5, 7), 2.2, -1.5)) +
+    ifelse(X_tr[, 5L] > 10, 1.4, -0.8)
+  y_bin_tr <- as.double(plogis(1.2 * X_tr[, 1L] + cat_eff_tr) > runif(n_tr))
+  y_reg_tr <- 2.0 * X_tr[, 1L] + 1.5 * cat_eff_tr + rnorm(n_tr, sd = 0.25)
+
+  cat1_va <- sample(c(1:8, 99L, NA_integer_), n_va, replace = TRUE)
+  cat2_va <- sample(c(1:15, 0L), n_va, replace = TRUE)
+  X_va <- cbind(matrix(rnorm(n_va * 3L), nrow = n_va, ncol = 3L), cat1_va, cat2_va)
+  cat_eff_va <- ifelse(is.na(cat1_va) | cat1_va > 8L, 0.0, ifelse(cat1_va %in% c(2, 5, 7), 2.2, -1.5)) +
+    ifelse(cat2_va > 10L, 1.4, -0.8)
+  y_bin_va <- as.double(plogis(1.2 * X_va[, 1L] + cat_eff_va) > 0.5)
+  y_reg_va <- 2.0 * X_va[, 1L] + 1.5 * cat_eff_va
+
+  # 1. Mixed numeric + categorical binary classification (with OOD & NA categories, RDS round-trip, thread parity)
+  fit_cls1 <- evoFE:::rcpp_realmlp_train(
+    X_tr, y_bin_tr, x_val = X_va, y_val = y_bin_va,
+    task = "classification", metric = "ts_refinement",
+    n_epochs = 20L, batch_size = 128L, hidden_dim = 64L,
+    cat_cols = c(4L, 5L), cat_cardinalities = c(8L, 15L),
+    threads = 1L, seed = 42L
+  )
+  fit_cls2 <- evoFE:::rcpp_realmlp_train(
+    X_tr, y_bin_tr, x_val = X_va, y_val = y_bin_va,
+    task = "classification", metric = "ts_refinement",
+    n_epochs = 20L, batch_size = 128L, hidden_dim = 64L,
+    cat_cols = c(4L, 5L), cat_cardinalities = c(8L, 15L),
+    threads = 2L, seed = 42L
+  )
+  expect_true(all(is.finite(fit_cls1$val_preds)))
+  expect_equal(fit_cls1$val_preds, fit_cls2$val_preds, tolerance = 1e-5)
+  expect_equal(length(fit_cls1$importances), 5L)
+  expect_equal(sum(fit_cls1$importances), 1.0, tolerance = 1e-6)
+  expect_gt(fit_cls1$importances[4L], fit_cls1$importances[3L])
+
+  st_cls <- unserialize(serialize(fit_cls1$model_state, NULL))
+  p_cls <- evoFE:::rcpp_realmlp_predict(st_cls, X_va, threads = 2L)
+  expect_equal(as.numeric(p_cls), as.numeric(fit_cls1$val_preds), tolerance = 1e-6)
+  expect_equal(dim(evoFE:::rcpp_realmlp_predict(st_cls, X_va[0L, , drop = FALSE], threads = 1L)), c(0L, 1L))
+
+  # 2. Regression with native categoricals + output clamping to [min(y_tr), max(y_tr)]
+  fit_reg <- evoFE:::rcpp_realmlp_train(
+    X_tr, y_reg_tr, x_val = X_va, y_val = y_reg_va,
+    task = "regression", metric = "rmse",
+    n_epochs = 20L, batch_size = 128L, hidden_dim = 64L,
+    cat_cols = c(4L, 5L), cat_cardinalities = c(8L, 15L),
+    threads = 2L, seed = 42L
+  )
+  expect_true(all(is.finite(fit_reg$val_preds)))
+  expect_true(all(fit_reg$val_preds >= min(y_reg_tr) - 1e-9 & fit_reg$val_preds <= max(y_reg_tr) + 1e-9))
+  p_reg <- evoFE:::rcpp_realmlp_predict(fit_reg$model_state, X_va, threads = 2L)
+  expect_equal(as.numeric(p_reg), as.numeric(fit_reg$val_preds), tolerance = 1e-6)
+
+  # 3. All-categorical dataset (n_num == 0) edge case
+  X_only_cat_tr <- X_tr[, 4:5, drop = FALSE]
+  X_only_cat_va <- X_va[, 4:5, drop = FALSE]
+  fit_allcat <- evoFE:::rcpp_realmlp_train(
+    X_only_cat_tr, y_bin_tr, x_val = X_only_cat_va, y_val = y_bin_va,
+    task = "classification", metric = "ts_refinement",
+    n_epochs = 12L, batch_size = 128L, hidden_dim = 32L,
+    cat_cols = c(1L, 2L), cat_cardinalities = c(8L, 15L),
+    threads = 1L, seed = 7L
+  )
+  expect_true(all(is.finite(fit_allcat$val_preds)))
+  expect_equal(length(fit_allcat$importances), 2L)
+  expect_equal(sum(fit_allcat$importances), 1.0, tolerance = 1e-6)
+  p_allcat <- evoFE:::rcpp_realmlp_predict(fit_allcat$model_state, X_only_cat_va, threads = 1L)
+  expect_equal(as.numeric(p_allcat), as.numeric(fit_allcat$val_preds), tolerance = 1e-6)
+})

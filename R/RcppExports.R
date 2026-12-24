@@ -105,11 +105,15 @@ rcpp_pacmap_transform <- function(Y_train, sigma_train, X_train_coords, X_new_co
 #' @param n_cycles Integer: number of cycles in the coslog schedule (default 4; 0 = auto-scale based on epochs).
 #' @param stop_epoch Integer: optional target stopping epoch (<= n_epochs) when refitting without validation while preserving the n_epochs coslog schedule horizon (default 0 = run all n_epochs).
 #' @param compute_importances Logical: whether to compute feature importances via mean occlusion (default TRUE).
-#' @param p_drop Numeric: hidden dropout probability with flat-cosine schedule (default 0.15, matching PyTabKit RealMLP_TD).
-#' @param weight_decay Numeric: decoupled weight decay strength (default 0.02, matching PyTabKit RealMLP_TD).
+#' @param p_drop Numeric: hidden dropout probability with flat-cosine schedule (<0 = capacity/epoch-adaptive default up to 0.15).
+#' @param weight_decay Numeric: decoupled AdamW weight decay strength (default 0.02, matching PyTabKit RealMLP_TD).
+#' @param label_smoothing Numeric: classification label smoothing epsilon in [0, 0.4] (default 0.0, matching PyTabKit TabArena).
+#' @param cat_cols Optional 1-based integer indices of categorical columns.
+#' @param cat_cardinalities Optional integer cardinalities aligned with `cat_cols`.
+#' @param d_embedding Maximum learned embedding dimension per categorical feature (default 8).
 #' @return A List containing model weights, training statistics, and feature importances.
-rcpp_realmlp_train <- function(x_train, y_train, x_val = NULL, y_val = NULL, task = "regression", n_epochs = 256L, batch_size = -1L, lr = -1.0, early_stopping_rounds = 0L, seed = 42L, verbose = 0L, num_classes = 0L, threads = 1L, metric = "default", hidden_dim = 256L, n_cycles = 4L, stop_epoch = 0L, compute_importances = TRUE, p_drop = 0.15, weight_decay = 0.02) {
-    .Call(`_evoFE_rcpp_realmlp_train`, x_train, y_train, x_val, y_val, task, n_epochs, batch_size, lr, early_stopping_rounds, seed, verbose, num_classes, threads, metric, hidden_dim, n_cycles, stop_epoch, compute_importances, p_drop, weight_decay)
+rcpp_realmlp_train <- function(x_train, y_train, x_val = NULL, y_val = NULL, task = "regression", n_epochs = 256L, batch_size = -1L, lr = -1.0, early_stopping_rounds = 0L, seed = 42L, verbose = 0L, num_classes = 0L, threads = 1L, metric = "default", hidden_dim = 256L, n_cycles = 4L, stop_epoch = 0L, compute_importances = TRUE, p_drop = -1.0, weight_decay = 0.02, label_smoothing = 0.0, cat_cols = NULL, cat_cardinalities = NULL, d_embedding = 8L) {
+    .Call(`_evoFE_rcpp_realmlp_train`, x_train, y_train, x_val, y_val, task, n_epochs, batch_size, lr, early_stopping_rounds, seed, verbose, num_classes, threads, metric, hidden_dim, n_cycles, stop_epoch, compute_importances, p_drop, weight_decay, label_smoothing, cat_cols, cat_cardinalities, d_embedding)
 }
 
 #' Predict with RealMLP Model in C++

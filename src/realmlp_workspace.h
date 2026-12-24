@@ -17,8 +17,8 @@ struct ValidationWorkspace {
   std::vector<std::pair<double, int>> auc_pairs;
   std::vector<Eigen::MatrixXf> thread_Z_buf;
 
-  void allocate(int N_val, int D, int out_dim, int hidden_dim, int embed_dim, int k_freq, int max_threads = 1) {
-    if (N_val <= 0 || D <= 0) return;
+  void allocate(int N_val, int D_num, int out_dim, int hidden_dim, int embed_dim, int k_freq, int max_threads = 1) {
+    if (N_val <= 0 || embed_dim <= 0) return;
     E.resize(N_val, embed_dim);
     H0.resize(N_val, embed_dim);
     A1.resize(N_val, hidden_dim);
@@ -33,8 +33,10 @@ struct ValidationWorkspace {
 
     int actual_threads = std::max(1, max_threads);
     thread_Z_buf.resize(actual_threads);
-    for (int t = 0; t < actual_threads; ++t) {
-      thread_Z_buf[t].resize(N_val, std::max(1, k_freq));
+    if (D_num > 0) {
+      for (int t = 0; t < actual_threads; ++t) {
+        thread_Z_buf[t].resize(N_val, std::max(1, k_freq));
+      }
     }
   }
 };
@@ -46,8 +48,8 @@ struct ImpThreadScratch {
   Eigen::MatrixXf A1, H1, A2, H2, A3, H3, Out;
   Eigen::MatrixXd preds;
 
-  void resize(int N_eval, int block_width, int hidden_dim, int out_dim) {
-    Delta_H0.resize(N_eval, block_width);
+  void resize(int N_eval, int max_block_width, int hidden_dim, int out_dim) {
+    Delta_H0.resize(N_eval, std::max(1, max_block_width));
     A1.resize(N_eval, hidden_dim);
     H1.resize(N_eval, hidden_dim);
     A2.resize(N_eval, hidden_dim);
@@ -64,18 +66,18 @@ struct FeatureImportanceWorkspace {
   Eigen::MatrixXf H0;
   Eigen::MatrixXf A1_base;
   Eigen::MatrixXd base_preds;
-  Eigen::MatrixXf E_zero; // Contiguous (1 + d_proj) x D buffer (column j = zero-input embedding)
+  Eigen::MatrixXf E_zero; // Contiguous max_block_width x D buffer (column j = baseline/occluded embedding)
   std::vector<Eigen::MatrixXf> thread_Z_buf;
   std::vector<ImpThreadScratch> imp_tls;
 
-  void allocate(int N_eval, int D, int out_dim, int hidden_dim, int embed_dim, int d_proj, int k_freq = 0, int max_threads = 1) {
-    if (N_eval <= 0 || D <= 0) return;
-    int block_width = 1 + d_proj;
+  void allocate(int N_eval, int D_total, int out_dim, int hidden_dim, int embed_dim, int max_block_width, int k_freq = 0, int max_threads = 1) {
+    if (N_eval <= 0 || D_total <= 0 || embed_dim <= 0) return;
+    int bw = std::max(1, max_block_width);
     E_base.resize(N_eval, embed_dim);
     H0.resize(N_eval, embed_dim);
     A1_base.resize(N_eval, hidden_dim);
     base_preds.resize(N_eval, out_dim);
-    E_zero.resize(block_width, D);
+    E_zero.resize(bw, D_total);
 
     int actual_threads = std::max(1, max_threads);
     thread_Z_buf.resize(actual_threads);
@@ -84,7 +86,7 @@ struct FeatureImportanceWorkspace {
     }
     imp_tls.resize(actual_threads);
     for (int t = 0; t < actual_threads; ++t) {
-      imp_tls[t].resize(N_eval, block_width, hidden_dim, out_dim);
+      imp_tls[t].resize(N_eval, bw, hidden_dim, out_dim);
     }
   }
 };
