@@ -1,4 +1,4 @@
-# Dimension-reduction transformers: PCA, SVD, UMAP, MCA, FAMD, BG-PCA (+ supervised variants).
+# Dimension-reduction transformers: PCA, SVD, UMAP, PaCMAP, MCA, FAMD, BG-PCA (+ supervised variants).
 # Split out of transformers.R; loaded after it (alphabetical file order).
 
 .cat_cols_to_sparse_ohe <- function(data, cat_cols, max_levels = 256L) {
@@ -361,6 +361,305 @@ evo_transformers$umap <- create_transformer(
     preds[, comp_idx]
   },
   name_generator = function(gene) .gene_col_name(gene, "ump")
+)
+
+# Shared Euclidean kNN helper for PaCMAP fit & inductive transform (exact fallback if quitefastmst fails)
+.pacmap_knn_euclid <- function(x_ref, k, y_query = NULL) {
+  n_ref <- nrow(x_ref)
+  is_self <- is.null(y_query)
+  k_eff <- max(1L, min(as.integer(k), if (is_self) n_ref - 1L else n_ref))
+  res <- tryCatch({
+    if (is_self) {
+      quitefastmst::knn_euclid(x_ref, k = k_eff)
+    } else {
+      quitefastmst::knn_euclid(x_ref, k = k_eff, Y = y_query)
+    }
+  }, error = function(e) NULL)
+
+  if (!is.null(res) && !is.null(res$nn.index) && !is.null(res$nn.dist)) {
+    idx <- res$nn.index
+    dst <- res$nn.dist
+    if (!is.matrix(idx)) idx <- matrix(idx, ncol = k_eff)
+    if (!is.matrix(dst)) dst <- matrix(dst, ncol = k_eff)
+    storage.mode(idx) <- "integer"
+    storage.mode(dst) <- "double"
+    return(list(idx = idx, dist = dst))
+  }
+
+  # Exact Euclidean kNN fallback in row blocks
+  xq <- if (is_self) x_ref else y_query
+  nq <- nrow(xq)
+  ref_sq <- rowSums(x_ref * x_ref)
+  idx_out <- matrix(1L, nrow = nq, ncol = k_eff)
+  dst_out <- matrix(0.0, nrow = nq, ncol = k_eff)
+  block_sz <- 512L
+  for (s in seq.int(1L, nq, by = block_sz)) {
+    e <- min(nq, s + block_sz - 1L)
+    xb <- xq[s:e, , drop = FALSE]
+    q_sq <- rowSums(xb * xb)
+    D2 <- -2.0 * tcrossprod(xb, x_ref) + q_sq + rep(ref_sq, each = nrow(xb))
+    D2[D2 < 0.0] <- 0.0
+    D2[!is.finite(D2)] <- Inf
+    for (r in seq_len(nrow(xb))) {
+      row_d2 <- D2[r, ]
+      if (is_self) row_d2[s + r - 1L] <- Inf
+      ord <- order(row_d2)[seq_len(k_eff)]
+      idx_out[s + r - 1L, ] <- as.integer(ord)
+      dst_out[s + r - 1L, ] <- sqrt(pmax(0.0, row_d2[ord]))
+    }
+  }
+  list(idx = idx_out, dist = dst_out)
+}
+
+# Shared native C++17 PaCMAP fit core (used by pacmap, pacmap_genie, pacmap_lumbermark)
+.pacmap_fit_core <- function(x_s, n_components = NULL, n_neighbors = 10L,
+                             mn_ratio = 0.5, fp_ratio = 2.0,
+                             n_iters = c(100L, 100L, 250L), lr = 1.0,
+                             seed = 42L) {
+  N <- nrow(x_s)
+  P <- ncol(x_s)
+  if (N < 6L || P < 2L) {
+    stop("PaCMAP requires at least 6 rows and 2 columns.")
+  }
+  storage.mode(x_s) <- "double"
+
+  n_comp <- if (is.null(n_components)) {
+    max(2L, as.integer(round(log2(P))))
+  } else {
+    max(2L, as.integer(n_components))
+  }
+  n_nb <- max(2L, min(as.integer(n_neighbors), N - 2L))
+  n_mn <- max(1L, as.integer(round(n_nb * as.numeric(mn_ratio))))
+  n_fp <- max(2L, as.integer(round(n_nb * as.numeric(fp_ratio))))
+  k_search <- min(N - 1L, max(n_nb + 15L, 30L))
+
+  # Compact coordinate basis for fast mid-near distance sweeps & PCA initialization
+  max_dim <- max(50L, n_comp + 2L)
+  if (P <= max_dim) {
+    coords <- x_s
+    proj_center <- NULL
+    proj_rot <- NULL
+  } else {
+    nv <- max(2L, min(max_dim, N - 2L, P - 1L))
+    cm <- colMeans(x_s)
+    xc <- sweep(x_s, 2L, cm, "-")
+    sv <- svd(xc, nu = nv, nv = nv)
+    coords <- sweep(sv$u[, seq_len(nv), drop = FALSE], 2L, sv$d[seq_len(nv)], "*")
+    storage.mode(coords) <- "double"
+    proj_center <- cm
+    proj_rot <- sv$v[, seq_len(nv), drop = FALSE]
+  }
+
+  nn <- .pacmap_knn_euclid(x_s, k = k_search)
+  pairs <- rcpp_pacmap_select_pairs(
+    X_coords = coords,
+    knn_idx = nn$idx,
+    knn_dist = nn$dist,
+    n_nb = n_nb,
+    n_mn = n_mn,
+    n_fp = n_fp,
+    seed = as.integer(seed)
+  )
+
+  # Deterministic PCA-style initialization scaled to 1e-4 (preserving caller's RNG state)
+  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  old_seed <- if (had_seed) get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+  on.exit({
+    if (had_seed) {
+      assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+  set.seed(as.integer(seed))
+
+  Y_init <- matrix(stats::rnorm(N * n_comp, mean = 0, sd = 1e-4), nrow = N, ncol = n_comp)
+  c_copy <- min(n_comp, ncol(coords))
+  init_basis <- tryCatch({
+    if (is.null(proj_rot) && ncol(coords) >= 2L) {
+      sv_init <- svd(sweep(coords, 2L, colMeans(coords), "-"), nu = c_copy, nv = 0L)
+      sweep(sv_init$u[, seq_len(c_copy), drop = FALSE], 2L, sv_init$d[seq_len(c_copy)], "*")
+    } else {
+      coords[, seq_len(c_copy), drop = FALSE]
+    }
+  }, error = function(e) coords[, seq_len(c_copy), drop = FALSE])
+
+  for (j in seq_len(c_copy)) {
+    v <- init_basis[, j]
+    s <- stats::sd(v)
+    if (is.finite(s) && s > 1e-12) {
+      Y_init[, j] <- ((v - mean(v)) / s) * 1e-4
+    }
+  }
+
+  emb <- rcpp_pacmap_optimize(
+    Y_init = Y_init,
+    pair_nb = pairs$pair_nb,
+    pair_mn = pairs$pair_mn,
+    pair_fp = pairs$pair_fp,
+    n_p1 = as.integer(n_iters[1L]),
+    n_p2 = as.integer(n_iters[2L]),
+    n_p3 = as.integer(n_iters[3L]),
+    lr = as.numeric(lr)
+  )
+  if (!all(is.finite(emb))) {
+    stop("PaCMAP optimization produced non-finite embedding values.")
+  }
+
+  list(
+    embedding = emb,
+    x_train = x_s,
+    x_train_coords = coords,
+    sigma = pairs$sigma,
+    proj_center = proj_center,
+    proj_rot = proj_rot,
+    n_nb = n_nb,
+    n_mn = n_mn,
+    n_fp = n_fp,
+    k_search = k_search,
+    n_components = n_comp,
+    n_iters = as.integer(n_iters),
+    lr = as.numeric(lr),
+    seed = as.integer(seed)
+  )
+}
+
+# Shared fixed-basis inductive PaCMAP transform (OpenMP-parallelized in C++)
+.pacmap_transform_core <- function(x_u, model, threads = 1L) {
+  if (nrow(x_u) == 0L) {
+    return(matrix(numeric(0), nrow = 0L, ncol = model$n_components))
+  }
+  storage.mode(x_u) <- "double"
+  x_u_coords <- if (!is.null(model$proj_rot)) {
+    sweep(x_u, 2L, model$proj_center, "-") %*% model$proj_rot
+  } else {
+    x_u
+  }
+  storage.mode(x_u_coords) <- "double"
+  k_q <- min(nrow(model$x_train), model$k_search)
+  nn <- .pacmap_knn_euclid(model$x_train, k = k_q, y_query = x_u)
+
+  rcpp_pacmap_transform(
+    Y_train = model$embedding,
+    sigma_train = model$sigma,
+    X_train_coords = model$x_train_coords,
+    X_new_coords = x_u_coords,
+    knn_idx = nn$idx,
+    knn_dist = nn$dist,
+    n_nb = model$n_nb,
+    n_mn = model$n_mn,
+    n_fp = model$n_fp,
+    n_p1 = model$n_iters[1L],
+    n_p2 = model$n_iters[2L],
+    n_p3 = model$n_iters[3L],
+    lr = model$lr,
+    seed = model$seed,
+    threads = max(1L, as.integer(threads))
+  )
+}
+
+# PaCMAP Dimension Reduction (Native C++17)
+evo_transformers$pacmap <- create_transformer(
+  name = "pacmap",
+  type = "multivariate",
+  input_type = "numeric",
+  fit_func = function(data, gene, target_col = NULL) {
+    input_cols <- gene$input_cols
+    if (nrow(data) == 0L || length(input_cols) < 2L) {
+      return(list(model = NULL, valid = FALSE))
+    }
+    sc <- .fast_extract_and_scale(data, input_cols)
+    x <- sc$X
+
+    verbose <- is_verbose()
+    x_s <- .cluster_prep_x(x, min_rows = 15, verbose = verbose, tag = "PaCMAP Fit")
+    if (is.null(x_s)) {
+      return(list(model = NULL, valid = FALSE))
+    }
+    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+    attr(x_s, "fit_inv_idx") <- NULL
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
+
+    n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 10L
+    if (nrow(x_s) <= n_neighbors + 1L) {
+      n_neighbors <- max(2L, nrow(x_s) - 2L)
+    }
+    mn_ratio <- if (!is.null(gene$params$mn_ratio)) as.numeric(gene$params$mn_ratio) else 0.5
+    fp_ratio <- if (!is.null(gene$params$fp_ratio)) as.numeric(gene$params$fp_ratio) else 2.0
+
+    t0 <- Sys.time()
+    tryCatch({
+      C <- max(2L, as.integer(round(log2(ncol(x_s)))))
+      model <- .pacmap_fit_core(
+        x_s,
+        n_components = C,
+        n_neighbors = n_neighbors,
+        mn_ratio = mn_ratio,
+        fp_ratio = fp_ratio
+      )
+      if (verbose) {
+        message(sprintf("  [PaCMAP Fit] pacmap on %d rows. %d neighbors (mn = %.2f, fp = %.2f). %.3f s",
+                        nrow(x_s), n_neighbors, mn_ratio, fp_ratio,
+                        as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+      }
+
+      preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+      list(
+        model = model,
+        mu = sc$mu,
+        sigma = sc$sigma,
+        valid = TRUE,
+        x_train = x_s,
+        training_embedding = model$embedding,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
+        preds_cache = preds_cache
+      )
+    }, error = function(e) {
+      if (verbose) {
+        message(sprintf("  [PaCMAP Fit] Failed: %s", conditionMessage(e)))
+      }
+      list(model = NULL, valid = FALSE)
+    })
+  },
+  apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(numeric(0))
+    input_cols <- gene$input_cols
+    comp_idx <- if (!is.null(gene$params$comp_idx)) gene$params$comp_idx else 1L
+    verbose <- is_verbose()
+    if (is.null(state) || !isTRUE(state$valid) || is.null(state$x_train) || is.null(state$model)) {
+      if (verbose) {
+        message("  [PaCMAP Apply] Skipped because fitted state is invalid or NULL.")
+      }
+      return(rep(0, nrow(data)))
+    }
+
+    preds <- .cached_multi_preds(data, input_cols, state, function() {
+      if (!is.null(state$mu) && !is.null(state$sigma)) {
+        x <- .fast_extract_and_scale(data, input_cols, stats = state)$X
+      } else {
+        x <- .extract_numeric_matrix(data, input_cols)
+        x[!is.finite(x)] <- 0
+      }
+      inner_state <- state
+      inner_state$preds_cache <- NULL
+      .manifold_apply_dedup(
+        x = x,
+        state = inner_state,
+        transform_fn = function(x_u) {
+          threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+          .pacmap_transform_core(x_u, model = state$model, threads = threads)
+        },
+        train_preds = state$training_embedding,
+        verbose = verbose,
+        tag = "PaCMAP Apply"
+      )
+    })
+
+    if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
+    preds[, comp_idx]
+  },
+  name_generator = function(gene) .gene_col_name(gene, "pmp")
 )
 
 # Random Projection

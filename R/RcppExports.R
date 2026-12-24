@@ -67,6 +67,24 @@ rcpp_apply_post_calibrator <- function(preds, calibrator, threads = 1L) {
     .Call(`_evoFE_rcpp_apply_post_calibrator`, preds, calibrator, threads)
 }
 
+#' Select PaCMAP Near, Mid-Near, and Further Pairs in C++
+#' @keywords internal
+rcpp_pacmap_select_pairs <- function(X_coords, knn_idx, knn_dist, n_nb, n_mn, n_fp, seed = 42L) {
+    .Call(`_evoFE_rcpp_pacmap_select_pairs`, X_coords, knn_idx, knn_dist, n_nb, n_mn, n_fp, seed)
+}
+
+#' 3-Phase PaCMAP Adam Optimizer in C++
+#' @keywords internal
+rcpp_pacmap_optimize <- function(Y_init, pair_nb, pair_mn, pair_fp, n_p1 = 100L, n_p2 = 100L, n_p3 = 250L, lr = 1.0, beta1 = 0.9, beta2 = 0.999, eps = 1e-7) {
+    .Call(`_evoFE_rcpp_pacmap_optimize`, Y_init, pair_nb, pair_mn, pair_fp, n_p1, n_p2, n_p3, lr, beta1, beta2, eps)
+}
+
+#' Fixed-Basis Inductive PaCMAP Transform in C++ (OpenMP-parallelized)
+#' @keywords internal
+rcpp_pacmap_transform <- function(Y_train, sigma_train, X_train_coords, X_new_coords, knn_idx, knn_dist, n_nb, n_mn, n_fp, n_p1 = 100L, n_p2 = 100L, n_p3 = 250L, lr = 1.0, seed = 42L, threads = 1L) {
+    .Call(`_evoFE_rcpp_pacmap_transform`, Y_train, sigma_train, X_train_coords, X_new_coords, knn_idx, knn_dist, n_nb, n_mn, n_fp, n_p1, n_p2, n_p3, lr, seed, threads)
+}
+
 #' Train RealMLP Model in C++
 #'
 #' @param x_train Numeric matrix of training features.

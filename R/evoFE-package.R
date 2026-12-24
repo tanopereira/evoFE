@@ -59,7 +59,7 @@
 #'     Default \code{2}.}
 #'   \item{\code{evoFE.max_clustering_size}}{(integer) Maximum number of unique
 #'     training rows used when fitting clustering/manifold transformers (Genie,
-#'     Lumbermark, UMAP, MST, Deadwood).  Excess rows are randomly downsampled
+#'     Lumbermark, UMAP, PaCMAP, CLARIS, MST, Deadwood).  Excess rows are randomly downsampled
 #'     before fitting.  Set to \code{0} or \code{NULL} to disable downsampling.
 #'     Default \code{5000}.}
 #'   \item{\code{evoFE.redundancy_cor_threshold}}{(numeric in (0, 1]) Pearson

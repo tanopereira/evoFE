@@ -128,6 +128,8 @@ for the evolutionary feature-engineering search.  Every entry is an
   \item{\code{truncated_svd}}{Selected component from truncated SVD.}
   \item{\code{random_projection}}{Random unit-vector linear combination.}
   \item{\code{umap}}{UMAP projection component (requires \pkg{uwot}).}
+  \item{\code{pacmap}}{PaCMAP projection component using native C++17 pair selection,
+    3-phase Adam optimization, and fixed-basis inductive transform.}
 }
 
 \strong{Manifold / graph learning (numeric -> numeric or categorical, stateful)}
@@ -140,6 +142,12 @@ for the evolutionary feature-engineering search.  Every entry is an
     low-dimensional UMAP embedding.  Combines the non-linear structure
     discovery of UMAP with the minimum-spanning-tree-based hierarchical
     clustering of Lumbermark (requires \pkg{uwot} and \pkg{lumbermark}).}
+  \item{\code{pacmap_genie}}{Genie cluster label computed on low-dimensional
+    native C++17 PaCMAP embedding (requires \pkg{genieclust}).}
+  \item{\code{pacmap_lumbermark}}{Lumbermark cluster label computed on a
+    low-dimensional native C++17 PaCMAP embedding (requires \pkg{lumbermark}).}
+  \item{\code{claris}}{Multi-metric consensus cluster label with inductive
+    NN-Descent projection (requires \pkg{claris}).}
   \item{\code{lumbermark}}{Lumbermark hierarchical cluster label (requires
     \pkg{lumbermark}).}
   \item{\code{lumbermark_centroid_dist}}{Distance to each Lumbermark cluster

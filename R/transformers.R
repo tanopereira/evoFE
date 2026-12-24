@@ -194,6 +194,8 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'   \item{\code{truncated_svd}}{Selected component from truncated SVD.}
 #'   \item{\code{random_projection}}{Random unit-vector linear combination.}
 #'   \item{\code{umap}}{UMAP projection component (requires \pkg{uwot}).}
+#'   \item{\code{pacmap}}{PaCMAP projection component using native C++17 pair selection,
+#'     3-phase Adam optimization, and fixed-basis inductive transform.}
 #' }
 #'
 #' \strong{Manifold / graph learning (numeric -> numeric or categorical, stateful)}
@@ -206,6 +208,12 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'     low-dimensional UMAP embedding.  Combines the non-linear structure
 #'     discovery of UMAP with the minimum-spanning-tree-based hierarchical
 #'     clustering of Lumbermark (requires \pkg{uwot} and \pkg{lumbermark}).}
+#'   \item{\code{pacmap_genie}}{Genie cluster label computed on low-dimensional
+#'     native C++17 PaCMAP embedding (requires \pkg{genieclust}).}
+#'   \item{\code{pacmap_lumbermark}}{Lumbermark cluster label computed on a
+#'     low-dimensional native C++17 PaCMAP embedding (requires \pkg{lumbermark}).}
+#'   \item{\code{claris}}{Multi-metric consensus cluster label with inductive
+#'     NN-Descent projection (requires \pkg{claris}).}
 #'   \item{\code{lumbermark}}{Lumbermark hierarchical cluster label (requires
 #'     \pkg{lumbermark}).}
 #'   \item{\code{lumbermark_centroid_dist}}{Distance to each Lumbermark cluster
@@ -523,12 +531,12 @@ is_verbose <- function() {
   x_unique
 }
 
-# Shared dedup-aware UMAP apply helper:
+# Shared dedup-aware manifold apply helper (used by UMAP, PaCMAP, CLARIS):
 # 1. Exact fit-matrix fast path (including duplicate rows via state$fit_inv_idx)
 # 2. Exact unique-matrix fast path
-# 3. Deduplicated test-row transform (only unique rows passed to umap_transform)
-.umap_apply_dedup <- function(x, state, transform_fn, train_preds,
-                              verbose = FALSE, tag = "UMAP Apply") {
+# 3. Deduplicated test-row transform (only unique rows passed to transform_fn)
+.manifold_apply_dedup <- function(x, state, transform_fn, train_preds,
+                                  verbose = FALSE, tag = "Manifold Apply") {
   index_preds <- function(p, idx) {
     if (is.matrix(p)) p[idx, , drop = FALSE] else p[idx]
   }
@@ -582,6 +590,9 @@ is_verbose <- function() {
   }
   preds
 }
+
+# Backward-compatible alias for existing callers/tests
+.umap_apply_dedup <- .manifold_apply_dedup
 
 # Cache-aware and dedup-aware KNN apply for clustering transformers.
 # `get_preds(nearest_indices, state)` maps neighbour indices -> prediction vector.
@@ -706,6 +717,10 @@ is_verbose <- function() {
     lambda = c(0.1, 1.0, 10.0, 100.0),
     degree = c(1L, 2L),
     smoothing = c(2, 5, 10, 25, 50, 200),
+    mn_ratio = c(0.25, 0.5, 1.0),
+    fp_ratio = c(1.0, 2.0, 4.0),
+    embedder = c("pacmap", "umap", "hybrid"),
+    estimate_k = c(FALSE, TRUE),
     NULL
   )
 }
@@ -715,12 +730,16 @@ is_verbose <- function() {
 #' @noRd
 sample_transformer_params <- function(transformer_name, input_cols = character(0), num_class = NULL, data = NULL) {
   params <- list()
-  if (transformer_name %in% c("pca", "truncated_svd", "umap")) {
+  if (transformer_name %in% c("pca", "truncated_svd", "umap", "pacmap")) {
     C <- max(2L, as.integer(round(log2(length(input_cols)))))
     params$comp_idx <- .sample_one(seq_len(C))
     if (transformer_name == "umap") {
       params$n_neighbors <- max(2L, stats::rpois(1, 15))
       params$dens_scale <- round(stats::runif(1, 0, 1), 2)
+    } else if (transformer_name == "pacmap") {
+      params$n_neighbors <- max(2L, stats::rpois(1, 10))
+      params$mn_ratio <- .sample_one(.transformer_discrete_param_space("pacmap", "mn_ratio"))
+      params$fp_ratio <- .sample_one(.transformer_discrete_param_space("pacmap", "fp_ratio"))
     }
   } else if (transformer_name == "supervised_bgpca") {
     C <- max(1L, min(4L, as.integer(round(log2(max(2L, length(input_cols)))))))
@@ -770,6 +789,22 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
     params$n_neighbors <- max(2L, stats::rpois(1, 15))
     params$dens_scale <- round(stats::runif(1, 0, 1), 2)
     params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
+  } else if (transformer_name == "pacmap_genie") {
+    params$n_neighbors <- max(2L, stats::rpois(1, 10))
+    params$mn_ratio <- .sample_one(.transformer_discrete_param_space(transformer_name, "mn_ratio"))
+    params$fp_ratio <- .sample_one(.transformer_discrete_param_space(transformer_name, "fp_ratio"))
+    params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
+    params$gini_threshold <- round(stats::runif(1, 0.1, 0.9), 2)
+  } else if (transformer_name == "pacmap_lumbermark") {
+    params$n_neighbors <- max(2L, stats::rpois(1, 10))
+    params$mn_ratio <- .sample_one(.transformer_discrete_param_space(transformer_name, "mn_ratio"))
+    params$fp_ratio <- .sample_one(.transformer_discrete_param_space(transformer_name, "fp_ratio"))
+    params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
+  } else if (transformer_name == "claris") {
+    params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
+    params$estimate_k <- .sample_one(.transformer_discrete_param_space(transformer_name, "estimate_k"))
+    params$embedder <- .sample_one(.transformer_discrete_param_space(transformer_name, "embedder"))
+    params$n_neighbors <- max(5L, stats::rpois(1, 15))
   } else if (transformer_name %in% c("lumbermark", "knn_target_encode")) {
     params$k <- .sample_one(.transformer_discrete_param_space(transformer_name, "k"))
   } else if (transformer_name %in% c("quantile_binning", "quantile_binning_cat")) {
@@ -828,10 +863,14 @@ mutate_transformer_param <- function(gene, param_name) {
     return(round(stats::runif(1, 0, 1), 2))
   }
   if (param_name == "n_neighbors") {
-    new_val <- max(2L, stats::rpois(1, 15))
+    is_pacmap <- !is.null(t_name) && grepl("^pacmap", t_name)
+    is_claris <- identical(t_name, "claris")
+    lambda_nn <- if (is_pacmap) 10 else 15
+    min_nn <- if (is_claris) 5L else 2L
+    new_val <- max(min_nn, stats::rpois(1, lambda_nn))
     attempts <- 0L
     while (identical(new_val, old_val) && attempts < 5L) {
-      new_val <- max(2L, stats::rpois(1, 15))
+      new_val <- max(min_nn, stats::rpois(1, lambda_nn))
       attempts <- attempts + 1L
     }
     return(new_val)

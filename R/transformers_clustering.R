@@ -1,4 +1,4 @@
-# Graph & clustering transformers: MST scores, Genie/Lumbermark/deadwood.
+# Graph & clustering transformers: MST scores, Genie/Lumbermark/deadwood, UMAP/PaCMAP combos, CLARIS.
 # Split out of transformers.R; loaded after it (alphabetical file order).
 
 .extract_cluster_test_matrix <- function(data, cols, state = NULL) {
@@ -338,6 +338,316 @@ evo_transformers$umap_lumbermark <- create_transformer(
     })
   },
   name_generator = function(gene) .gene_col_name(gene, "ulm")
+)
+
+# Shared apply helper for PaCMAP-embedded clustering transformers (pacmap_genie, pacmap_lumbermark)
+.pacmap_cluster_apply <- function(data, gene, state, tag) {
+  if (nrow(data) == 0L) return(integer(0))
+  if (is.null(state) || !isTRUE(state$valid) || is.null(state$pacmap_model)) {
+    return(rep(1L, nrow(data)))
+  }
+
+  input_cols <- gene$input_cols
+  verbose <- is_verbose()
+
+  .cached_multi_preds(data, input_cols, state, function() {
+    x_test <- .extract_cluster_test_matrix(data, input_cols, state)
+    inner_state <- state
+    inner_state$preds_cache <- NULL
+    .manifold_apply_dedup(
+      x = x_test,
+      state = inner_state,
+      transform_fn = function(x_u) {
+        threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+        x_u_emb <- .pacmap_transform_core(x_u, model = state$pacmap_model, threads = threads)
+        dummy_state <- list(
+          x_train = state$x_train_emb,
+          labels = state$labels,
+          valid = TRUE,
+          preds_cache = NULL
+        )
+        as.integer(.cluster_knn_apply(x_u_emb, dummy_state, function(idx, s) s$labels[idx],
+                                      verbose = FALSE, tag = paste(tag, "Internal")))
+      },
+      train_preds = state$labels,
+      verbose = verbose,
+      tag = tag
+    )
+  })
+}
+
+# PaCMAP-Genie Combo
+evo_transformers$pacmap_genie <- create_transformer(
+  name = "pacmap_genie",
+  type = "multivariate",
+  input_type = "numeric",
+  output_type = "categorical",
+  fit_func = function(data, gene, target_col = NULL) {
+    if (length(gene$input_cols) < 2) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    sc <- .fast_extract_and_scale(data, gene$input_cols)
+    x <- sc$X
+
+    k <- if (!is.null(gene$params$k)) gene$params$k else 2
+    gini_threshold <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.3
+    n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 10L
+    mn_ratio <- if (!is.null(gene$params$mn_ratio)) as.numeric(gene$params$mn_ratio) else 0.5
+    fp_ratio <- if (!is.null(gene$params$fp_ratio)) as.numeric(gene$params$fp_ratio) else 2.0
+
+    verbose <- is_verbose()
+    x_s <- .cluster_prep_x(x, min_rows = max(15L, k), verbose = verbose, tag = "PaCMAP-Genie Fit")
+    if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+    attr(x_s, "fit_inv_idx") <- NULL
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
+
+    if (nrow(x_s) <= n_neighbors + 1L) {
+      n_neighbors <- max(2L, nrow(x_s) - 2L)
+    }
+
+    t0 <- Sys.time()
+    tryCatch({
+      if (!requireNamespace("genieclust", quietly = TRUE)) stop("genieclust package is not available")
+
+      C <- max(2L, as.integer(round(log2(ncol(x_s)))))
+      pacmap_model <- .pacmap_fit_core(
+        x_s,
+        n_components = C,
+        n_neighbors = n_neighbors,
+        mn_ratio = mn_ratio,
+        fp_ratio = fp_ratio
+      )
+      x_s_emb <- pacmap_model$embedding
+
+      labels <- genieclust::genie(x_s_emb, k = k, gini_threshold = gini_threshold)
+
+      if (verbose) {
+        message(sprintf("  [PaCMAP-Genie Fit] pacmap + genie on %d rows. %d components, %d clusters. %.3f s",
+                        nrow(x_s), C, k, as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+      }
+
+      preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+      list(
+        pacmap_model = pacmap_model,
+        x_train = x_s,
+        x_train_emb = x_s_emb,
+        labels = as.integer(labels),
+        mu = sc$mu,
+        sigma = sc$sigma,
+        valid = TRUE,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
+        preds_cache = preds_cache
+      )
+    }, error = function(e) {
+      if (verbose) {
+        message(sprintf("  [PaCMAP-Genie Fit] Failed: %s", conditionMessage(e)))
+      }
+      list(pacmap_model = NULL, x_train = NULL, x_train_emb = NULL, labels = NULL, valid = FALSE)
+    })
+  },
+  apply_func = function(data, gene, state = NULL) {
+    .pacmap_cluster_apply(data, gene, state, tag = "PaCMAP-Genie Apply")
+  },
+  name_generator = function(gene) .gene_col_name(gene, "pmg")
+)
+
+# PaCMAP-Lumbermark Combo
+evo_transformers$pacmap_lumbermark <- create_transformer(
+  name = "pacmap_lumbermark",
+  type = "multivariate",
+  input_type = "numeric",
+  output_type = "categorical",
+  fit_func = function(data, gene, target_col = NULL) {
+    if (length(gene$input_cols) < 2) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    sc <- .fast_extract_and_scale(data, gene$input_cols)
+    x <- sc$X
+
+    k <- if (!is.null(gene$params$k)) gene$params$k else 2
+    n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 10L
+    mn_ratio <- if (!is.null(gene$params$mn_ratio)) as.numeric(gene$params$mn_ratio) else 0.5
+    fp_ratio <- if (!is.null(gene$params$fp_ratio)) as.numeric(gene$params$fp_ratio) else 2.0
+
+    verbose <- is_verbose()
+    x_s <- .cluster_prep_x(x, min_rows = max(15L, 2L * k), verbose = verbose, tag = "PaCMAP-Lumbermark Fit")
+    if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+    attr(x_s, "fit_inv_idx") <- NULL
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
+
+    if (nrow(x_s) <= n_neighbors + 1L) {
+      n_neighbors <- max(2L, nrow(x_s) - 2L)
+    }
+
+    t0 <- Sys.time()
+    tryCatch({
+      if (!requireNamespace("lumbermark", quietly = TRUE)) stop("lumbermark package is not available")
+
+      C <- max(2L, as.integer(round(log2(ncol(x_s)))))
+      pacmap_model <- .pacmap_fit_core(
+        x_s,
+        n_components = C,
+        n_neighbors = n_neighbors,
+        mn_ratio = mn_ratio,
+        fp_ratio = fp_ratio
+      )
+      x_s_emb <- pacmap_model$embedding
+
+      labels <- lumbermark::lumbermark(x_s_emb, k = k, min_cluster_size = 2)
+
+      if (verbose) {
+        message(sprintf("  [PaCMAP-Lumb Fit] pacmap + lumbermark on %d rows. %d components, %d clusters. %.3f s",
+                        nrow(x_s), C, k, as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+      }
+
+      preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+      list(
+        pacmap_model = pacmap_model,
+        x_train = x_s,
+        x_train_emb = x_s_emb,
+        labels = as.integer(labels),
+        mu = sc$mu,
+        sigma = sc$sigma,
+        valid = TRUE,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
+        preds_cache = preds_cache
+      )
+    }, error = function(e) {
+      if (verbose) {
+        message(sprintf("  [PaCMAP-Lumb Fit] Failed: %s", conditionMessage(e)))
+      }
+      list(pacmap_model = NULL, x_train = NULL, x_train_emb = NULL, labels = NULL, valid = FALSE)
+    })
+  },
+  apply_func = function(data, gene, state = NULL) {
+    .pacmap_cluster_apply(data, gene, state, tag = "PaCMAP-Lumb Apply")
+  },
+  name_generator = function(gene) .gene_col_name(gene, "pml")
+)
+
+# CLARIS Multi-Metric Consensus Clustering (optional Suggests: claris)
+evo_transformers$claris <- create_transformer(
+  name = "claris",
+  type = "multivariate",
+  input_type = "numeric",
+  output_type = "categorical",
+  fit_func = function(data, gene, target_col = NULL) {
+    if (length(gene$input_cols) < 2) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    sc <- .fast_extract_and_scale(data, gene$input_cols)
+    x <- sc$X
+
+    k <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
+    estimate_k <- if (!is.null(gene$params$estimate_k)) isTRUE(gene$params$estimate_k) else TRUE
+    embedder <- if (!is.null(gene$params$embedder)) as.character(gene$params$embedder)[1L] else "pacmap"
+    n_neighbors <- if (!is.null(gene$params$n_neighbors)) as.integer(gene$params$n_neighbors) else 15L
+
+    verbose <- is_verbose()
+    x_s <- .cluster_prep_x(x, min_rows = max(20L, 4L * k), verbose = verbose, tag = "CLARIS Fit")
+    if (is.null(x_s)) return(list(x_train = NULL, labels = NULL, valid = FALSE))
+    fit_inv_idx <- attr(x_s, "fit_inv_idx", exact = TRUE)
+    attr(x_s, "fit_inv_idx") <- NULL
+    fit_x_key <- if (!is.null(fit_inv_idx)) digest::digest(x, algo = "xxhash64") else NULL
+
+    colnames(x_s) <- gene$input_cols
+    n_neighbors <- max(4L, min(n_neighbors, nrow(x_s) - 2L))
+    k_fit <- if (estimate_k) max(k, 5L) else k
+    k_fit <- max(2L, min(k_fit, as.integer(floor(nrow(x_s) / 5L))))
+
+    t0 <- Sys.time()
+    tryCatch({
+      if (!requireNamespace("claris", quietly = TRUE)) stop("claris package is not available")
+
+      fit <- claris::claris(
+        x_s,
+        k = k_fit,
+        embedder = embedder,
+        iter = 8L,
+        n_neighbors = n_neighbors,
+        estimate_k = estimate_k,
+        oof_refine = FALSE,
+        compute_stability = FALSE,
+        compute_rules = FALSE,
+        compute_shap = FALSE,
+        build_index = TRUE,
+        seed = 42L,
+        verbose = FALSE
+      )
+
+      raw_lbl <- as.character(fit$clusters)
+      cluster_levels <- sort(unique(raw_lbl[!is.na(raw_lbl)]))
+      if (length(cluster_levels) == 0L || is.null(fit$manifold_index)) {
+        stop("CLARIS returned empty clusters or NULL manifold index.")
+      }
+      labels <- as.integer(match(raw_lbl, cluster_levels))
+      labels[is.na(labels)] <- 1L
+
+      if (verbose) {
+        message(sprintf("  [CLARIS Fit] claris (%s, %s) on %d rows. %d clusters. %.3f s",
+                        embedder, if (estimate_k) sprintf("auto<=%d", k_fit) else sprintf("k=%d", k_fit),
+                        nrow(x_s), length(cluster_levels),
+                        as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+      }
+
+      preds_cache <- new.env(hash = TRUE, parent = emptyenv())
+      list(
+        manifold_index = fit$manifold_index,
+        cluster_levels = cluster_levels,
+        k_probe = min(10L, max(3L, n_neighbors)),
+        x_train = x_s,
+        labels = labels,
+        mu = sc$mu,
+        sigma = sc$sigma,
+        valid = TRUE,
+        fit_x_key = fit_x_key,
+        fit_inv_idx = fit_inv_idx,
+        preds_cache = preds_cache
+      )
+    }, error = function(e) {
+      if (verbose) {
+        message(sprintf("  [CLARIS Fit] Failed: %s", conditionMessage(e)))
+      }
+      list(manifold_index = NULL, x_train = NULL, labels = NULL, valid = FALSE)
+    })
+  },
+  apply_func = function(data, gene, state = NULL) {
+    if (nrow(data) == 0L) return(integer(0))
+    if (is.null(state) || !isTRUE(state$valid) || is.null(state$manifold_index)) {
+      return(rep(1L, nrow(data)))
+    }
+    if (!requireNamespace("claris", quietly = TRUE)) {
+      if (is_verbose()) message("  [CLARIS Apply] claris package is not available.")
+      return(rep(1L, nrow(data)))
+    }
+
+    input_cols <- gene$input_cols
+    verbose <- is_verbose()
+
+    .cached_multi_preds(data, input_cols, state, function() {
+      x_test <- .extract_cluster_test_matrix(data, input_cols, state)
+      colnames(x_test) <- input_cols
+      inner_state <- state
+      inner_state$preds_cache <- NULL
+      .manifold_apply_dedup(
+        x = x_test,
+        state = inner_state,
+        transform_fn = function(x_u) {
+          colnames(x_u) <- input_cols
+          pr <- claris::predict_clusters_inductive(
+            index = state$manifold_index,
+            newdata = x_u,
+            k_probe = state$k_probe
+          )
+          lbl <- as.integer(match(as.character(pr$predicted_cluster), state$cluster_levels))
+          lbl[is.na(lbl)] <- 1L
+          lbl
+        },
+        train_preds = state$labels,
+        verbose = verbose,
+        tag = "CLARIS Apply"
+      )
+    })
+  },
+  name_generator = function(gene) .gene_col_name(gene, "clr")
 )
 
 # Lumbermark Clustering

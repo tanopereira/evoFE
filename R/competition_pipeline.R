@@ -1799,9 +1799,13 @@ run_competition_pipeline <- function(
   }
 
   # Stage 3: Mega-Matrix Synthesis onto 100% of train_dt and test_dt
-  # Preserve already-fitted stochastic UMAP embeddings so Stage 4 trains on the
+  # Preserve already-fitted stochastic manifold embeddings so Stage 4 trains on the
   # exact manifold orientation that earned Stage 2 fitness (projecting once via dedup)
-  s3_preserve_stochastic <- c("umap", "umap_genie", "umap_lumbermark")
+  s3_preserve_stochastic <- c(
+    "umap", "umap_genie", "umap_lumbermark",
+    "pacmap", "pacmap_genie", "pacmap_lumbermark",
+    "claris"
+  )
   .apply_stage3_pool <- function(ind, pool_work_dt, state_cache, preds_cache) {
     stripped <- strip_individual_state(
       ind,

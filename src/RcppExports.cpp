@@ -154,6 +154,69 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// rcpp_pacmap_select_pairs
+List rcpp_pacmap_select_pairs(NumericMatrix X_coords, IntegerMatrix knn_idx, NumericMatrix knn_dist, int n_nb, int n_mn, int n_fp, int seed);
+RcppExport SEXP _evoFE_rcpp_pacmap_select_pairs(SEXP X_coordsSEXP, SEXP knn_idxSEXP, SEXP knn_distSEXP, SEXP n_nbSEXP, SEXP n_mnSEXP, SEXP n_fpSEXP, SEXP seedSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type X_coords(X_coordsSEXP);
+    Rcpp::traits::input_parameter< IntegerMatrix >::type knn_idx(knn_idxSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type knn_dist(knn_distSEXP);
+    Rcpp::traits::input_parameter< int >::type n_nb(n_nbSEXP);
+    Rcpp::traits::input_parameter< int >::type n_mn(n_mnSEXP);
+    Rcpp::traits::input_parameter< int >::type n_fp(n_fpSEXP);
+    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_pacmap_select_pairs(X_coords, knn_idx, knn_dist, n_nb, n_mn, n_fp, seed));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_pacmap_optimize
+NumericMatrix rcpp_pacmap_optimize(NumericMatrix Y_init, IntegerMatrix pair_nb, IntegerMatrix pair_mn, IntegerMatrix pair_fp, int n_p1, int n_p2, int n_p3, double lr, double beta1, double beta2, double eps);
+RcppExport SEXP _evoFE_rcpp_pacmap_optimize(SEXP Y_initSEXP, SEXP pair_nbSEXP, SEXP pair_mnSEXP, SEXP pair_fpSEXP, SEXP n_p1SEXP, SEXP n_p2SEXP, SEXP n_p3SEXP, SEXP lrSEXP, SEXP beta1SEXP, SEXP beta2SEXP, SEXP epsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type Y_init(Y_initSEXP);
+    Rcpp::traits::input_parameter< IntegerMatrix >::type pair_nb(pair_nbSEXP);
+    Rcpp::traits::input_parameter< IntegerMatrix >::type pair_mn(pair_mnSEXP);
+    Rcpp::traits::input_parameter< IntegerMatrix >::type pair_fp(pair_fpSEXP);
+    Rcpp::traits::input_parameter< int >::type n_p1(n_p1SEXP);
+    Rcpp::traits::input_parameter< int >::type n_p2(n_p2SEXP);
+    Rcpp::traits::input_parameter< int >::type n_p3(n_p3SEXP);
+    Rcpp::traits::input_parameter< double >::type lr(lrSEXP);
+    Rcpp::traits::input_parameter< double >::type beta1(beta1SEXP);
+    Rcpp::traits::input_parameter< double >::type beta2(beta2SEXP);
+    Rcpp::traits::input_parameter< double >::type eps(epsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_pacmap_optimize(Y_init, pair_nb, pair_mn, pair_fp, n_p1, n_p2, n_p3, lr, beta1, beta2, eps));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_pacmap_transform
+NumericMatrix rcpp_pacmap_transform(NumericMatrix Y_train, NumericVector sigma_train, NumericMatrix X_train_coords, NumericMatrix X_new_coords, IntegerMatrix knn_idx, NumericMatrix knn_dist, int n_nb, int n_mn, int n_fp, int n_p1, int n_p2, int n_p3, double lr, int seed, int threads);
+RcppExport SEXP _evoFE_rcpp_pacmap_transform(SEXP Y_trainSEXP, SEXP sigma_trainSEXP, SEXP X_train_coordsSEXP, SEXP X_new_coordsSEXP, SEXP knn_idxSEXP, SEXP knn_distSEXP, SEXP n_nbSEXP, SEXP n_mnSEXP, SEXP n_fpSEXP, SEXP n_p1SEXP, SEXP n_p2SEXP, SEXP n_p3SEXP, SEXP lrSEXP, SEXP seedSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type Y_train(Y_trainSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type sigma_train(sigma_trainSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type X_train_coords(X_train_coordsSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type X_new_coords(X_new_coordsSEXP);
+    Rcpp::traits::input_parameter< IntegerMatrix >::type knn_idx(knn_idxSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type knn_dist(knn_distSEXP);
+    Rcpp::traits::input_parameter< int >::type n_nb(n_nbSEXP);
+    Rcpp::traits::input_parameter< int >::type n_mn(n_mnSEXP);
+    Rcpp::traits::input_parameter< int >::type n_fp(n_fpSEXP);
+    Rcpp::traits::input_parameter< int >::type n_p1(n_p1SEXP);
+    Rcpp::traits::input_parameter< int >::type n_p2(n_p2SEXP);
+    Rcpp::traits::input_parameter< int >::type n_p3(n_p3SEXP);
+    Rcpp::traits::input_parameter< double >::type lr(lrSEXP);
+    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_pacmap_transform(Y_train, sigma_train, X_train_coords, X_new_coords, knn_idx, knn_dist, n_nb, n_mn, n_fp, n_p1, n_p2, n_p3, lr, seed, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // rcpp_realmlp_train
 List rcpp_realmlp_train(NumericMatrix x_train, NumericVector y_train, Nullable<NumericMatrix> x_val, Nullable<NumericVector> y_val, std::string task, int n_epochs, int batch_size, double lr, int early_stopping_rounds, int seed, int verbose, int num_classes, int threads, std::string metric, int hidden_dim, int n_cycles, int stop_epoch, bool compute_importances, double p_drop, double weight_decay);
 RcppExport SEXP _evoFE_rcpp_realmlp_train(SEXP x_trainSEXP, SEXP y_trainSEXP, SEXP x_valSEXP, SEXP y_valSEXP, SEXP taskSEXP, SEXP n_epochsSEXP, SEXP batch_sizeSEXP, SEXP lrSEXP, SEXP early_stopping_roundsSEXP, SEXP seedSEXP, SEXP verboseSEXP, SEXP num_classesSEXP, SEXP threadsSEXP, SEXP metricSEXP, SEXP hidden_dimSEXP, SEXP n_cyclesSEXP, SEXP stop_epochSEXP, SEXP compute_importancesSEXP, SEXP p_dropSEXP, SEXP weight_decaySEXP) {
@@ -494,6 +557,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"_evoFE_rcpp_compute_multiclass_metric", (DL_FUNC) &_evoFE_rcpp_compute_multiclass_metric, 5},
     {"_evoFE_rcpp_compute_regression_metric", (DL_FUNC) &_evoFE_rcpp_compute_regression_metric, 4},
     {"_evoFE_rcpp_apply_post_calibrator", (DL_FUNC) &_evoFE_rcpp_apply_post_calibrator, 3},
+    {"_evoFE_rcpp_pacmap_select_pairs", (DL_FUNC) &_evoFE_rcpp_pacmap_select_pairs, 7},
+    {"_evoFE_rcpp_pacmap_optimize", (DL_FUNC) &_evoFE_rcpp_pacmap_optimize, 11},
+    {"_evoFE_rcpp_pacmap_transform", (DL_FUNC) &_evoFE_rcpp_pacmap_transform, 15},
     {"_evoFE_rcpp_realmlp_train", (DL_FUNC) &_evoFE_rcpp_realmlp_train, 20},
     {"_evoFE_rcpp_realmlp_predict", (DL_FUNC) &_evoFE_rcpp_realmlp_predict, 3},
     {"_evoFE_rcpp_rff_train", (DL_FUNC) &_evoFE_rcpp_rff_train, 19},

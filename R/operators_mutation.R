@@ -558,7 +558,7 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
 
         # If the transformer is multi-component, add all components
         new_genes_to_add <- list()
-        if (t_name %in% c("pca", "truncated_svd", "umap", "mca", "famd", "between_group_pca", "genie_centroid_dist", "lumbermark_centroid_dist", "supervised_bgpca", "supervised_mca", "supervised_famd", "fourier_basis")) {
+        if (t_name %in% c("pca", "truncated_svd", "umap", "pacmap", "mca", "famd", "between_group_pca", "genie_centroid_dist", "lumbermark_centroid_dist", "supervised_bgpca", "supervised_mca", "supervised_famd", "fourier_basis")) {
           C <- if (t_name %in% c("genie_centroid_dist", "lumbermark_centroid_dist")) {
             sample(2:5, 1)
           } else if (t_name %in% c("supervised_bgpca", "supervised_mca", "supervised_famd")) {
@@ -586,8 +586,16 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
           }
           
           gini_threshold <- if (t_name == "genie_centroid_dist") round(stats::runif(1, 0.1, 0.9), 2) else NULL
-          n_neighbors <- if (t_name == "umap") max(2L, stats::rpois(1, 15)) else NULL
+          n_neighbors <- if (t_name == "umap") {
+            max(2L, stats::rpois(1, 15))
+          } else if (t_name == "pacmap") {
+            max(2L, stats::rpois(1, 10))
+          } else {
+            NULL
+          }
           dens_scale <- if (t_name == "umap") round(stats::runif(1, 0, 1), 2) else NULL
+          mn_ratio <- if (t_name == "pacmap") .sample_one(.transformer_discrete_param_space("pacmap", "mn_ratio")) else NULL
+          fp_ratio <- if (t_name == "pacmap") .sample_one(.transformer_discrete_param_space("pacmap", "fp_ratio")) else NULL
           fbr_scale <- if (t_name == "fourier_basis") sample(c(0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0), 1) else NULL
           fbr_phase <- if (t_name == "fourier_basis") sample(c(0, round(pi / 6, 4), round(pi / 4, 4), round(pi / 3, 4)), 1) else NULL
           
@@ -600,6 +608,10 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
             } else if (t_name == "umap") {
               g$params$n_neighbors <- n_neighbors
               g$params$dens_scale <- dens_scale
+            } else if (t_name == "pacmap") {
+              g$params$n_neighbors <- n_neighbors
+              g$params$mn_ratio <- mn_ratio
+              g$params$fp_ratio <- fp_ratio
             } else if (t_name == "fourier_basis") {
               g$params$scale <- fbr_scale
               g$params$phase <- fbr_phase

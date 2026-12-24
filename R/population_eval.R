@@ -28,6 +28,8 @@
       TRUE
     } else if (t_nm == "umap" && all(p_nms %in% c("comp_idx", "n_neighbors", "dens_scale"))) {
       TRUE
+    } else if (t_nm == "pacmap" && all(p_nms %in% c("comp_idx", "n_neighbors", "mn_ratio", "fp_ratio"))) {
+      TRUE
     } else if (t_nm == "feature_hash" && all(p_nms %in% c("comp_idx", "num_bins"))) {
       TRUE
     } else if (t_nm == "smooth_clip" && all(p_nms %in% c("low_pct", "high_pct"))) {
@@ -37,6 +39,12 @@
     } else if (t_nm == "umap_genie" && all(p_nms %in% c("k", "gini_threshold", "n_neighbors", "dens_scale"))) {
       TRUE
     } else if (t_nm == "umap_lumbermark" && all(p_nms %in% c("k", "n_neighbors", "dens_scale"))) {
+      TRUE
+    } else if (t_nm == "pacmap_genie" && all(p_nms %in% c("k", "gini_threshold", "n_neighbors", "mn_ratio", "fp_ratio"))) {
+      TRUE
+    } else if (t_nm == "pacmap_lumbermark" && all(p_nms %in% c("k", "n_neighbors", "mn_ratio", "fp_ratio"))) {
+      TRUE
+    } else if (t_nm == "claris" && all(p_nms %in% c("k", "estimate_k", "embedder", "n_neighbors"))) {
       TRUE
     } else if (t_nm == "genie" && all(p_nms %in% c("k", "gini_threshold"))) {
       TRUE

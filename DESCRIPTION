@@ -11,7 +11,8 @@ Description: Automates feature engineering using evolutionary algorithms
     'XGBoost'). Built-in transformers include arithmetic, logarithmic, and
     power operations, interaction terms, target encoding, quantile and
     log-based binning, principal component analysis, truncated singular value
-    decomposition, Uniform Manifold Approximation and Projection (UMAP)
+    decomposition, Uniform Manifold Approximation and Projection (UMAP) and
+    Pairwise Controlled Manifold Approximation and Projection (PaCMAP)
     dimensionality reduction, and minimum spanning tree (MST) graph-based
     clustering. The evolutionary search yields an optimised feature recipe
     that can be applied to new data for prediction. Methods are described in
@@ -53,6 +54,7 @@ Suggests:
     rmarkdown,
     lumbermark,
     deadwood,
+    claris,
     keras3,
     httpuv,
     jsonlite,
@@ -64,4 +66,5 @@ Suggests:
     spacefillr,
     withr
 VignetteBuilder: knitr
+Additional_repositories: https://tanopereira.r-universe.dev
 Config/roxygen2/version: 8.1.0

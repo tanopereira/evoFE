@@ -6,7 +6,7 @@
 \alias{evoFE-package}
 \title{evoFE: Evolutionary Feature Engineering}
 \description{
-Automates feature engineering using evolutionary algorithms inspired by genetic programming. Starting from raw input features, the package evolves candidate transformation recipes through selection, crossover, and mutation, evaluating fitness via cross-validation or train/validation splits with gradient-boosted tree models ('LightGBM' or 'XGBoost'). Built-in transformers include arithmetic, logarithmic, and power operations, interaction terms, target encoding, quantile and log-based binning, principal component analysis, truncated singular value decomposition, Uniform Manifold Approximation and Projection (UMAP) dimensionality reduction, and minimum spanning tree (MST) graph-based clustering. The evolutionary search yields an optimised feature recipe that can be applied to new data for prediction. Methods are described in McInnes et al. (2018) \doi{10.21105/joss.00861}, Ke et al. (2017) \doi{10.48550/arXiv.1711.08789}, Chen and Guestrin (2016) \doi{10.1145/2939672.2939785}, Gagolewski (2021) \doi{10.1016/j.softx.2021.100722}, Gagolewski (2026) \doi{10.32614/CRAN.package.lumbermark}, and Gagolewski (2026) \doi{10.32614/CRAN.package.deadwood}.
+Automates feature engineering using evolutionary algorithms inspired by genetic programming. Starting from raw input features, the package evolves candidate transformation recipes through selection, crossover, and mutation, evaluating fitness via cross-validation or train/validation splits with gradient-boosted tree models ('LightGBM' or 'XGBoost'). Built-in transformers include arithmetic, logarithmic, and power operations, interaction terms, target encoding, quantile and log-based binning, principal component analysis, truncated singular value decomposition, Uniform Manifold Approximation and Projection (UMAP) and Pairwise Controlled Manifold Approximation and Projection (PaCMAP) dimensionality reduction, and minimum spanning tree (MST) graph-based clustering. The evolutionary search yields an optimised feature recipe that can be applied to new data for prediction. Methods are described in McInnes et al. (2018) \doi{10.21105/joss.00861}, Ke et al. (2017) \doi{10.48550/arXiv.1711.08789}, Chen and Guestrin (2016) \doi{10.1145/2939672.2939785}, Gagolewski (2021) \doi{10.1016/j.softx.2021.100722}, Gagolewski (2026) \doi{10.32614/CRAN.package.lumbermark}, and Gagolewski (2026) \doi{10.32614/CRAN.package.deadwood}.
 
 \pkg{evoFE} automates tabular feature engineering using a genetic algorithm
 inspired by genetic programming.  Starting from raw input features the
@@ -62,7 +62,7 @@ behaviour at runtime:
     Default \code{2}.}
   \item{\code{evoFE.max_clustering_size}}{(integer) Maximum number of unique
     training rows used when fitting clustering/manifold transformers (Genie,
-    Lumbermark, UMAP, MST, Deadwood).  Excess rows are randomly downsampled
+    Lumbermark, UMAP, PaCMAP, CLARIS, MST, Deadwood).  Excess rows are randomly downsampled
     before fitting.  Set to \code{0} or \code{NULL} to disable downsampling.
     Default \code{5000}.}
   \item{\code{evoFE.redundancy_cor_threshold}}{(numeric in (0, 1]) Pearson
