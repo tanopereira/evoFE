@@ -252,7 +252,7 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
   }
 
   weights <- object$weights
-  active_names <- names(weights[weights > 0])
+  active_names <- names(weights[abs(weights) > 1e-12])
   if (length(active_names) == 0) {
     stop("No active island models with positive weights found in evo_ensemble.")
   }
@@ -375,10 +375,10 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
 
   eff_space <- if (!is.null(object$stack_space)) object$stack_space else "prob"
   active_w <- weights[active_names]
-  weighted_preds <- .blend_ensemble_preds(preds_list, active_w, stack_space = eff_space)
+  weighted_preds <- .blend_ensemble_preds(preds_list, active_w, stack_space = eff_space, intercept = object$intercept)
 
   if (!is.null(object$residual_blender)) {
-    weighted_preds <- .predict_residual_blender(object$residual_blender, weighted_preds, dt_base)
+    weighted_preds <- .predict_residual_blender(object$residual_blender, weighted_preds, dt_base, preds_list = preds_list)
   }
 
   if (!is.null(object$calibrator) && !isTRUE(object$rank_average)) {
@@ -386,4 +386,78 @@ predict_model.evo_ensemble <- function(object, newdata, bag_folds = NULL, ...) {
   }
 
   weighted_preds
+}
+
+#' @rdname predict_model
+#' @export
+predict_model.evo_competition_run <- function(object, newdata, bag_folds = NULL, ...) {
+  if (!is.data.frame(newdata) || nrow(newdata) < 1L) {
+    stop("'newdata' must be a data.frame or data.table with at least 1 row.", call. = FALSE)
+  }
+  spec <- object$inference_spec
+  if (is.null(spec) || is.null(object$final_model)) {
+    stop("This evo_competition_run object does not contain a complete inference_spec or final_model.", call. = FALSE)
+  }
+
+  if (isTRUE(spec$has_external_oof) && inherits(object$final_model, "evo_ensemble")) {
+    act_nms <- names(object$final_model$weights[abs(object$final_model$weights) > 1e-12])
+    for (nm in act_nms) {
+      if (identical(object$final_model$active_evaluators[[nm]], "precomputed_oof")) {
+        mod_i <- object$final_model$active_models[[nm]]
+        tp_i <- if (!is.null(mod_i)) mod_i$test_preds else NULL
+        if (is.null(tp_i) || NROW(tp_i) != nrow(newdata)) {
+          stop(sprintf(
+            "Cannot score arbitrary 'newdata' (%d rows) because active external_oof member '%s' has %d stored test predictions.",
+            nrow(newdata), nm, if (is.null(tp_i)) 0L else NROW(tp_i)
+          ), call. = FALSE)
+        }
+      }
+    }
+  }
+
+  user_args <- list(...)
+  resolved_th <- resolve_param_aliases(user_args)$threads
+  th <- if (!is.null(resolved_th)) {
+    as.integer(resolved_th)
+  } else if (!is.null(object$final_model$threads)) {
+    as.integer(object$final_model$threads)
+  } else {
+    default_threads()
+  }
+  eff_bag <- if (!is.null(bag_folds)) isTRUE(bag_folds) else isTRUE(object$bag_folds)
+
+  raw_cols <- spec$raw_features
+  keep_raw <- intersect(unique(c(raw_cols, spec$aux_cols)), names(newdata))
+  new_dt <- shallow_copy_dt(.shallow_select_dt(data.table::as.data.table(newdata), keep_raw))
+  new_dt <- .apply_raw_schema(new_dt, spec$raw_col_schema)
+
+  tf_obj <- spec$stage3_transformer
+  new_mega <- if (!is.null(tf_obj)) {
+    data.table::as.data.table(stats::predict(tf_obj, newdata = new_dt, threads = th))
+  } else {
+    shallow_copy_dt(new_dt)
+  }
+
+  for (aux_col in spec$aux_cols) {
+    if (!is.null(aux_col) && nzchar(aux_col) && aux_col %in% names(new_dt) && !aux_col %in% names(new_mega)) {
+      new_mega[[aux_col]] <- new_dt[[aux_col]]
+    }
+  }
+
+  mega_cols <- spec$mega_features
+  missing_mega <- setdiff(mega_cols, names(new_mega))
+  if (length(missing_mega) > 0L) {
+    n_new <- nrow(new_mega)
+    for (mc in missing_mega) {
+      def_v <- if (!is.null(spec$mega_defaults[[mc]])) spec$mega_defaults[[mc]] else 0.0
+      new_mega[, (mc) := rep(def_v, n_new)]
+    }
+  }
+  extra_mega <- setdiff(names(new_mega), mega_cols)
+  if (length(extra_mega) > 0L) {
+    new_mega[, (extra_mega) := NULL]
+  }
+  data.table::setcolorder(new_mega, mega_cols)
+
+  predict_model(object$final_model, new_mega, bag_folds = eff_bag, threads = th, ...)
 }

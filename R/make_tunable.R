@@ -620,7 +620,8 @@
                            bhbo_explore_frac = 0.15, bhbo_time_limit = NULL,
                            bhbo_keep_top_k = 1L, mbo_design = c("sobol", "lhs"),
                            best_params = NULL, seed = NULL, verbose = FALSE,
-                           base_model_name = "model", retain_top_k_models = TRUE) {
+                           base_model_name = "model", retain_top_k_models = TRUE,
+                           score_blend_fn = NULL) {
   mode <- match.arg(mode)
   mbo_design <- match.arg(mbo_design)
   k_max <- max(1L, as.integer(k_max))
@@ -762,12 +763,128 @@
     tr
   }
 
+  # Diversity-aware greedy portfolio selection over completed full-fidelity trials
+  extract_trial_oof_sub <- function(tr) {
+    if (is.null(tr$fold_res) || length(tr$fold_res) == 0L) return(NULL)
+    parts <- vector("list", length(tr$fold_res))
+    for (fi in seq_along(tr$fold_res)) {
+      fr <- tr$fold_res[[fi]]
+      if (is.null(fr) || is.null(fr$predictions)) return(NULL)
+      p <- as.numeric(fr$predictions)
+      parts[[fi]] <- p
+    }
+    vec <- unlist(parts, use.names = FALSE)
+    n_v <- length(vec)
+    if (n_v == 0L) return(NULL)
+    if (n_v > 8000L) {
+      idx <- as.integer(round(seq.int(1L, n_v, length.out = 8000L)))
+      vec <- vec[idx]
+    }
+    vec
+  }
+
+  trial_has_models <- function(tr) {
+    if (identical(mode, "cv_folds")) {
+      !is.null(tr$fold_res) && length(tr$fold_res) >= k_max &&
+        all(vapply(tr$fold_res[seq_len(k_max)], function(fr) !is.null(fr) && !is.null(fr$model), logical(1L)))
+    } else {
+      !is.null(tr$res) && !is.null(tr$res$model)
+    }
+  }
+
+  select_diverse_top_k <- function(cand_ids, k_slots, require_models = FALSE) {
+    if (length(cand_ids) == 0L || k_slots <= 0L) return(integer(0))
+    if (isTRUE(require_models)) {
+      has_m <- vapply(trials[cand_ids], trial_has_models, logical(1L))
+      if (any(has_m)) cand_ids <- cand_ids[has_m]
+    }
+    sc <- vapply(trials[cand_ids], function(t) t$raw_score, numeric(1L))
+    ord <- order(sc, decreasing = TRUE)
+    cand_ids <- cand_ids[ord]
+    sc <- sc[ord]
+    if (k_slots <= 1L || length(cand_ids) <= 1L) {
+      return(cand_ids[seq_len(min(k_slots, length(cand_ids)))])
+    }
+
+    # Build compact OOF vectors for diversity & blend checks (only in cv_folds mode)
+    oof_vecs <- if (identical(mode, "cv_folds")) {
+      lapply(trials[cand_ids], extract_trial_oof_sub)
+    } else {
+      NULL
+    }
+    has_oofs <- !is.null(oof_vecs) && all(!vapply(oof_vecs, is.null, logical(1L)))
+    if (!has_oofs) {
+      return(cand_ids[seq_len(min(k_slots, length(cand_ids)))])
+    }
+
+    selected_pos <- 1L
+    best_solo <- sc[1L]
+    sc_sd <- if (length(sc) >= 2L) stats::sd(sc) else 0.0
+    if (!is.finite(sc_sd)) sc_sd <- 0.0
+    score_floor <- best_solo - max(3.0 * sc_sd, 0.05 * max(1.0, abs(best_solo)))
+
+    eval_blend_pos <- function(pos_vec) {
+      if (is.function(score_blend_fn)) {
+        res_b <- tryCatch(score_blend_fn(trials[cand_ids[pos_vec]]), error = function(e) NA_real_)
+        if (length(res_b) == 1L && is.finite(res_b)) return(as.numeric(res_b))
+      }
+      mean(sc[pos_vec])
+    }
+
+    max_cor_to_selected <- function(pos_c) {
+      vc <- oof_vecs[[pos_c]]
+      if (length(vc) < 3L || stats::sd(vc) <= 1e-12) return(1.0)
+      mc <- -1.0
+      for (sp in selected_pos) {
+        vs <- oof_vecs[[sp]]
+        if (length(vs) != length(vc) || stats::sd(vs) <= 1e-12) next
+        cv <- suppressWarnings(stats::cor(vc, vs))
+        if (is.finite(cv) && cv > mc) mc <- cv
+      }
+      if (!is.finite(mc)) 1.0 else mc
+    }
+
+    while (length(selected_pos) < min(k_slots, length(cand_ids))) {
+      rem_pos <- setdiff(seq_along(cand_ids), selected_pos)
+      cur_blend <- eval_blend_pos(selected_pos)
+      best_div_pos <- NA_integer_
+      best_div_score <- -Inf
+      best_any_div_pos <- NA_integer_
+      best_any_div_solo <- -Inf
+
+      for (rp in rem_pos) {
+        mc <- max_cor_to_selected(rp)
+        if (mc >= 0.995) next
+        b_sc <- eval_blend_pos(c(selected_pos, rp))
+        if (is.finite(b_sc) && (b_sc > cur_blend || sc[rp] >= score_floor)) {
+          if (b_sc > best_div_score) {
+            best_div_score <- b_sc
+            best_div_pos <- rp
+          }
+        }
+        if (sc[rp] > best_any_div_solo) {
+          best_any_div_solo <- sc[rp]
+          best_any_div_pos <- rp
+        }
+      }
+
+      next_pos <- if (!is.na(best_div_pos)) {
+        best_div_pos
+      } else if (!is.na(best_any_div_pos)) {
+        best_any_div_pos
+      } else {
+        rem_pos[1L]
+      }
+      selected_pos <- c(selected_pos, next_pos)
+    }
+
+    cand_ids[selected_pos]
+  }
+
   protected_ids <- function() {
     full_ids <- which(vapply(trials, function(t) isTRUE(t$full_eval) && !isTRUE(t$failed) && is.finite(t$raw_score), logical(1L)))
     if (length(full_ids) == 0L) return(integer(0))
-    sc <- vapply(trials[full_ids], function(t) t$raw_score, numeric(1L))
-    ord <- order(sc, decreasing = TRUE)
-    full_ids[ord[seq_len(min(keep_model_slots, length(ord)))]]
+    select_diverse_top_k(full_ids, keep_model_slots, require_models = isTRUE(retain_top_k_models))
   }
 
   sync_retained_models <- function() {
@@ -1052,9 +1169,7 @@
 
   top_k_configs <- NULL
   if (keep_top_k > 1L && length(full_ids) > 0L) {
-    sc_full <- vapply(trials[full_ids], function(t) t$raw_score, numeric(1L))
-    ord_full <- full_ids[order(sc_full, decreasing = TRUE)]
-    sel <- ord_full[seq_len(min(keep_top_k, length(ord_full)))]
+    sel <- select_diverse_top_k(full_ids, keep_top_k, require_models = isTRUE(retain_top_k_models))
     top_k_configs <- lapply(trials[sel], function(t) {
       list(
         params = t$domain_params,
@@ -1345,33 +1460,7 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
 
     keep_models <- isTRUE(extra_args$retain_fold_models)
     strip_shadowed_aliases <- function(params, proposal) {
-      p_nms <- names(proposal)
-      if ("eta" %in% p_nms) params$learning_rate <- NULL
-      if ("learning_rate" %in% p_nms) params$eta <- NULL
-      if ("s" %in% p_nms) params$lm_s <- NULL
-      if ("lm_s" %in% p_nms) params[["s"]] <- NULL
-      if ("realmlp_lr" %in% p_nms) params$lr <- NULL
-      if ("lr" %in% p_nms) {
-        params$realmlp_lr <- NULL
-        params$tabm_lr <- NULL
-      }
-      if ("realmlp_epochs" %in% p_nms || "tabm_epochs" %in% p_nms) params$epochs <- NULL
-      if ("epochs" %in% p_nms) {
-        params$realmlp_epochs <- NULL
-        params$tabm_epochs <- NULL
-      }
-      if ("d_block" %in% p_nms) {
-        params$tabm_hidden_dim <- NULL
-        params$hidden_dim <- NULL
-      }
-      if ("k_ensemble" %in% p_nms) params$tabm_k <- NULL
-      if ("weight_decay" %in% p_nms) params$tabm_weight_decay <- NULL
-      if ("dropout" %in% p_nms) params$tabm_dropout <- NULL
-      if ("n_blocks" %in% p_nms) params$tabm_n_blocks <- NULL
-      if ("n_rounds" %in% p_nms) params$nrounds <- NULL
-      if ("nrounds" %in% p_nms) params$n_rounds <- NULL
-      if ("stage" %in% p_nms) params$tabweave_stage <- NULL
-      if ("tabweave_stage" %in% p_nms) params$stage <- NULL
+      params <- .strip_shadowed_evaluator_aliases(params, names(proposal))
       params$retain_fold_models <- NULL
       params
     }
@@ -1608,6 +1697,50 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         y_train
       }
 
+      bhbo_score_blend_fn <- if (identical(bhbo_mode, "cv_folds")) {
+        active_fd_list <- if (use_fold_data) fold_data else cv_fold_data
+        n_fd <- length(active_fd_list)
+        # Precompute deterministic per-fold subsample indices (<= 8000 total rows) for instant portfolio scoring
+        fold_y_subs <- vector("list", n_fd)
+        fold_idx_subs <- vector("list", n_fd)
+        per_f_cap <- max(50L, as.integer(ceiling(8000L / max(1L, n_fd))))
+        for (fi in seq_len(n_fd)) {
+          fd_i <- active_fd_list[[fi]]
+          yv_i <- if (!is.null(fd_i$y_val_raw)) fd_i$y_val_raw else fd_i$y_val
+          n_vi <- length(yv_i)
+          sub_i <- if (n_vi > per_f_cap) as.integer(round(seq.int(1L, n_vi, length.out = per_f_cap))) else seq_len(n_vi)
+          fold_idx_subs[[fi]] <- sub_i
+          fold_y_subs[[fi]] <- yv_i[sub_i]
+        }
+        function(trial_sub_list) {
+          m_t <- length(trial_sub_list)
+          if (m_t == 0L) return(-Inf)
+          f_scores <- numeric(n_fd)
+          for (fi in seq_len(n_fd)) {
+            sub_i <- fold_idx_subs[[fi]]
+            fd_i <- active_fd_list[[fi]]
+            blend_p <- NULL
+            for (ti in seq_len(m_t)) {
+              fr <- trial_sub_list[[ti]]$fold_res[[fi]]
+              if (is.null(fr) || is.null(fr$predictions)) return(-Inf)
+              pr <- fr$predictions
+              pr_s <- if (is.matrix(pr)) pr[sub_i, , drop = FALSE] else pr[sub_i]
+              if (!is.null(fr$tt_state)) {
+                pr_s <- .invert_target_transform(pr_s, fr$tt_state, use_smearing = isTRUE(fd_i$use_smearing))
+              }
+              blend_p <- if (is.null(blend_p)) pr_s else blend_p + pr_s
+            }
+            blend_p <- blend_p / m_t
+            sc_f <- compute_metric(fold_y_subs[[fi]], blend_p, task, metric = metric, num_class = num_class, threads = threads)
+            if (!is.finite(sc_f)) return(-Inf)
+            f_scores[fi] <- sc_f
+          }
+          mean(f_scores)
+        }
+      } else {
+        NULL
+      }
+
       bhbo_res <- .bhbo_optimize(
         eval_fold_fn = function(dom, k) eval_single_cv_fold(dom, k, retain_model = keep_models),
         eval_split_fn = function(dom, active_folds = -1L, retain_model = TRUE) {
@@ -1634,7 +1767,8 @@ make_tunable <- function(base_model_name, param_ranges, tuner_name = paste0(base
         seed = extra_args$seed,
         verbose = verbose,
         base_model_name = base_model_name,
-        retain_top_k_models = isTRUE(keep_models)
+        retain_top_k_models = isTRUE(keep_models),
+        score_blend_fn = bhbo_score_blend_fn
       )
 
       best_trial_cache$tune_history <- bhbo_res$tune_history

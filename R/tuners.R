@@ -104,6 +104,8 @@ make_tunable(
     hidden_dim       = list(type = "integer", lower = 128L, upper = 512L),
     realmlp_lr       = list(type = "numeric", lower = 0.01, upper = 0.35, log = TRUE),
     realmlp_n_cycles = list(type = "integer", lower = 1L, upper = 4L),
+    realmlp_wd       = list(type = "numeric", lower = 1e-4, upper = 0.1, log = TRUE),
+    realmlp_p_drop   = list(type = "numeric", lower = 0.0, upper = 0.4),
     batch_size       = list(type = "discrete", values = c(256L, 512L, 1024L, 2048L))
   ),
   tuner_name = "realmlp_tabarena"

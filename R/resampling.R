@@ -507,10 +507,19 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
 
   x_list <- vector("list", length(shared_cols))
   names(x_list) <- shared_cols
+  q_list <- vector("list", length(shared_cols))
+  names(q_list) <- shared_cols
   col_specs <- vector("list", length(shared_cols))
   names(col_specs) <- shared_cols
   feat_aucs <- numeric(length(shared_cols))
   names(feat_aucs) <- shared_cols
+
+  calc_rank_auc <- function(score_vec) {
+    r_sum <- sum(data.table::frankv(score_vec, ties.method = "average")[(n_w_tr + 1L):n_tot])
+    u_stat <- r_sum - (as.numeric(n_w_te) * (as.numeric(n_w_te) + 1.0)) / 2.0
+    auc_raw <- u_stat / (as.numeric(n_w_tr) * as.numeric(n_w_te))
+    if (!is.finite(auc_raw)) 0.5 else max(auc_raw, 1.0 - auc_raw)
+  }
 
   for (col in shared_cols) {
     v_tr <- tr_work[[col]]
@@ -570,13 +579,26 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     } else {
       z <- pmin(pmax((vec - mu) / s, -10.0), 10.0)
       x_list[[col]] <- z
-      # Mann-Whitney U statistic via C radix rank for single-feature drift AUC
-      r_sum <- sum(data.table::frankv(z, ties.method = "average")[(n_w_tr + 1L):n_tot])
-      u_stat <- r_sum - (as.numeric(n_w_te) * (as.numeric(n_w_te) + 1.0)) / 2.0
-      auc_raw <- u_stat / (as.numeric(n_w_tr) * as.numeric(n_w_te))
-      feat_aucs[[col]] <- max(auc_raw, 1.0 - auc_raw)
+      auc_lin <- calc_rank_auc(z)
+      has_quad <- FALSE
+      mu2 <- 0.0
+      s2 <- 1.0
+      auc_quad <- 0.5
+      if (is_num_col) {
+        z2_raw <- z * z
+        mu2 <- mean(z2_raw)
+        s2 <- stats::sd(z2_raw)
+        if (!is.na(s2) && is.finite(s2) && s2 >= 1e-12) {
+          z2 <- pmin(pmax((z2_raw - mu2) / s2, -10.0), 10.0)
+          q_list[[col]] <- z2
+          has_quad <- TRUE
+          auc_quad <- calc_rank_auc(z2)
+        }
+      }
+      feat_aucs[[col]] <- max(auc_lin, auc_quad)
       col_specs[[col]] <- list(
         active = TRUE, is_num = is_num_col, mu = mu, s = s,
+        has_quad = has_quad, mu2 = mu2, s2 = s2,
         cat_keys = cat_keys, cat_rates = cat_rates
       )
     }
@@ -593,7 +615,13 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
     ))
   }
   active_cols <- shared_cols[keep_cols]
-  X <- cbind(1.0, X[, keep_cols, drop = FALSE])
+  quad_cols <- active_cols[vapply(active_cols, function(cn) isTRUE(col_specs[[cn]]$has_quad), logical(1L))]
+  if (length(quad_cols) > 0L) {
+    X_quad <- do.call(cbind, q_list[quad_cols])
+    X <- cbind(1.0, X[, keep_cols, drop = FALSE], X_quad)
+  } else {
+    X <- cbind(1.0, X[, keep_cols, drop = FALSE])
+  }
   p_dim <- ncol(X)
 
   # 3-fold stratified OOF ridge propensity scoring with n-scaled regularization
@@ -622,6 +650,11 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
   train_scores <- if (is_sub) {
     beta_full <- tryCatch(solve(crossprod(X) + pen_diag, crossprod(X, is_test)), error = function(e) rep(0.0, p_dim))
     lin_score <- rep(beta_full[1L], n_tr)
+    quad_pos_map <- if (length(quad_cols) > 0L) {
+      stats::setNames(1L + length(active_cols) + seq_along(quad_cols), quad_cols)
+    } else {
+      integer(0)
+    }
     for (k in seq_along(active_cols)) {
       col <- active_cols[k]
       sp <- col_specs[[col]]
@@ -645,6 +678,10 @@ compute_adversarial_weights <- function(train_data, test_data, target_col = NULL
       if (any(bad_f)) v_full[bad_f] <- sp$mu
       z_full <- pmin(pmax((v_full - sp$mu) / sp$s, -10.0), 10.0)
       lin_score <- lin_score + beta_full[k + 1L] * z_full
+      if (isTRUE(sp$has_quad) && col %in% names(quad_pos_map)) {
+        z2_full <- pmin(pmax((z_full * z_full - sp$mu2) / sp$s2, -10.0), 10.0)
+        lin_score <- lin_score + beta_full[quad_pos_map[[col]]] * z2_full
+      }
     }
     lin_score
   } else {

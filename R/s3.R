@@ -360,6 +360,8 @@ print.evo_ensemble <- function(x, ...) {
   method <- if (!is.null(x$method)) x$method else "caruana"
   method_str <- if (method == "stack") {
     "Stacked"
+  } else if (method == "ridge_stack") {
+    "Ridge-Stacked"
   } else if (method == "laps") {
     "LAPS"
   } else if (method %in% c("equal", "uniform", "average")) {
@@ -378,11 +380,11 @@ print.evo_ensemble <- function(x, ...) {
   }
   cat(sprintf("  Single Best Fitness:  %.4f\n", x$single_best_fitness))
   cat(sprintf("  Ensemble Fitness:     %.4f\n", x$ensemble_val_fitness))
-  if (method == "stack" && !is.null(x$stack_cv_fitness)) {
+  if (method %in% c("stack", "ridge_stack") && !is.null(x$stack_cv_fitness)) {
     cat(sprintf("  Stack CV Fitness:     %.4f  (honest nested estimate)\n", x$stack_cv_fitness))
   }
 
-  active_names <- names(x$weights[x$weights > 0])
+  active_names <- names(x$weights[abs(x$weights) > 1e-12])
   cat(sprintf("  Active Islands:       %d / %d\n", length(active_names), length(x$weights)))
 
   if (!is.null(x$baseline_fitness) && is.finite(x$baseline_fitness)) {
@@ -414,7 +416,7 @@ print.evo_ensemble <- function(x, ...) {
 #' @return An object of class \code{summary_evo_ensemble} containing detailed ensemble statistics.
 #' @export
 summary.evo_ensemble <- function(object, ...) {
-  active_names <- names(object$weights[object$weights > 0])
+  active_names <- names(object$weights[abs(object$weights) > 1e-12])
 
   weights_df <- data.frame(
     Island = active_names,
@@ -465,6 +467,8 @@ print.summary_evo_ensemble <- function(x, ...) {
   method <- if (is.null(x$method)) "caruana" else x$method
   method_str <- if (method == "stack") {
     "Stacked"
+  } else if (method == "ridge_stack") {
+    "Ridge-Stacked"
   } else if (method == "laps") {
     "LAPS"
   } else if (method %in% c("equal", "uniform", "average")) {
@@ -526,9 +530,25 @@ print.evo_competition_run <- function(x, ...) {
     "Features: %d raw --> %d Mega-Matrix | Evaluators: %s%s\n",
     x$raw_feature_count, x$mega_feature_count, paste(x$evaluators, collapse = ", "), tuning_str
   ))
+  if (!is.null(x$stage5_method) && nzchar(x$stage5_method)) {
+    sp_str <- if (!is.null(x$stage5_stack_space) && nzchar(x$stage5_stack_space)) sprintf("/%s", x$stage5_stack_space) else ""
+    pp_parts <- character(0)
+    pp <- x$post_processing_summary
+    if (!is.null(pp) && isTRUE(pp$residual_blender_active)) {
+      pp_parts <- c(pp_parts, sprintf("residual:%s", pp$residual_blender_mode))
+    }
+    if (!is.null(pp) && isTRUE(pp$calibrator_active)) {
+      pp_parts <- c(pp_parts, sprintf("cal:%s", pp$calibrator_type))
+    }
+    pp_str <- if (length(pp_parts) > 0L) sprintf(" | Post: %s", paste(pp_parts, collapse = ", ")) else ""
+    cat(sprintf("Stage 5: %s%s%s\n", x$stage5_method, sp_str, pp_str))
+  }
   if (!is.null(x$final_cv_fitness) && is.finite(x$final_cv_fitness)) {
     ens_met_lbl <- if (!is.null(x$ensemble_metric)) .format_metric_label(x$ensemble_metric) else .format_metric_label(x$metric)
     cat(sprintf("Final Stacked CV Fitness (%s): %.5f\n", ens_met_lbl, x$final_cv_fitness))
+  }
+  if (!is.null(x$stage_timings) && is.finite(x$stage_timings[["total"]])) {
+    cat(sprintf("Elapsed: %.1fs\n", x$stage_timings[["total"]]))
   }
   invisible(x)
 }
@@ -540,19 +560,37 @@ print.evo_competition_run <- function(x, ...) {
 #' @return A \code{summary_evo_competition_run} object.
 #' @export
 summary.evo_competition_run <- function(object, ...) {
+  ev_keys <- names(object$stage4_fitness)
   eval_labels <- if (!is.null(object$stage4_evaluators)) {
-    lbls <- unname(object$stage4_evaluators[names(object$stage4_fitness)])
-    fallback <- names(object$stage4_fitness)
-    ifelse(is.na(lbls) | !nzchar(lbls), fallback, lbls)
+    lbls <- unname(object$stage4_evaluators[ev_keys])
+    ifelse(is.na(lbls) | !nzchar(lbls), ev_keys, lbls)
   } else {
-    names(object$stage4_fitness)
+    ev_keys
   }
+  view_labels <- if (!is.null(object$stage3_views)) {
+    vapply(ev_keys, function(ev) {
+      v <- object$stage3_views[[ev]]
+      if (!is.null(v) && !is.null(v$selected)) {
+        sprintf("%s(%d)", v$selected, length(v$cols))
+      } else "-"
+    }, character(1L))
+  } else NULL
   s4_df <- data.frame(
     Evaluator = eval_labels,
     OOF_Fitness = as.numeric(object$stage4_fitness),
-    Stack_Weight = as.numeric(object$weights[names(object$stage4_fitness)]),
+    Stack_Weight = as.numeric(object$weights[ev_keys]),
     stringsAsFactors = FALSE
   )
+  if (!is.null(view_labels)) {
+    s4_df$View <- view_labels
+    s4_df <- s4_df[, c("Evaluator", "View", "OOF_Fitness", "Stack_Weight"), drop = FALSE]
+  }
+  if (!is.null(object$stage4_diversity)) {
+    div_vals <- as.numeric(object$stage4_diversity[ev_keys])
+    if (any(is.finite(div_vals))) {
+      s4_df$Diversity <- round(div_vals, 4L)
+    }
+  }
   structure(
     list(
       preset = object$preset,
@@ -570,8 +608,14 @@ summary.evo_competition_run <- function(object, ...) {
       raw_feature_count = object$raw_feature_count,
       mega_feature_count = object$mega_feature_count,
       adversarial_auc = if (!is.null(object$adversarial)) object$adversarial$adversarial_auc else NA_real_,
+      dropped_constant_features = object$dropped_constant_features,
       dropped_drifting_features = object$dropped_drifting_features,
+      dropped_mega_features = object$dropped_mega_features,
       stage4_table = s4_df,
+      stage5_method = object$stage5_method,
+      stage5_stack_space = object$stage5_stack_space,
+      post_processing_summary = object$post_processing_summary,
+      stage_timings = object$stage_timings,
       final_cv_fitness = object$final_cv_fitness
     ),
     class = "summary_evo_competition_run"
@@ -604,14 +648,40 @@ print.summary_evo_competition_run <- function(x, ...) {
   if (is.finite(x$adversarial_auc)) {
     cat(sprintf("Adversarial Train-vs-Test AUC: %.4f\n", x$adversarial_auc))
   }
+  if (length(x$dropped_constant_features) > 0L) {
+    cat(sprintf("Dropped Constant Features: %d\n", length(x$dropped_constant_features)))
+  }
   if (length(x$dropped_drifting_features) > 0L) {
     cat(sprintf("Dropped Drifting Features: %s\n", paste(x$dropped_drifting_features, collapse = ", ")))
   }
+  if (length(x$dropped_mega_features) > 0L) {
+    cat(sprintf("Pruned Collinear/Constant Mega Features: %d\n", length(x$dropped_mega_features)))
+  }
   cat("\nStage 4 Model OOF Fitness & Stack Weights:\n")
   print(x$stage4_table, row.names = FALSE)
+  if (!is.null(x$stage5_method) && nzchar(x$stage5_method)) {
+    sp_str <- if (!is.null(x$stage5_stack_space) && nzchar(x$stage5_stack_space)) sprintf(" (space: %s)", x$stage5_stack_space) else ""
+    cat(sprintf("\nStage 5 Ensembling: %s%s\n", x$stage5_method, sp_str))
+  }
+  pp <- x$post_processing_summary
+  if (!is.null(pp) && isTRUE(pp$residual_blender_active)) {
+    g_str <- if (!is.null(pp$residual_blender_gain) && is.finite(pp$residual_blender_gain)) sprintf(" (%+.5f OOF)", pp$residual_blender_gain) else ""
+    cat(sprintf("  Residual Blender: %s%s\n", pp$residual_blender_mode, g_str))
+  }
+  if (!is.null(pp) && isTRUE(pp$calibrator_active)) {
+    g_str <- if (!is.null(pp$calibrator_gain) && is.finite(pp$calibrator_gain)) sprintf(" (%+.5f nested OOF)", pp$calibrator_gain) else ""
+    cat(sprintf("  Post-Calibrator:  %s [%s]%s\n", pp$calibrator_type, pp$calibrator_detail, g_str))
+  }
   if (!is.null(x$final_cv_fitness) && is.finite(x$final_cv_fitness)) {
     ens_met_lbl <- if (!is.null(x$ensemble_metric)) .format_metric_label(x$ensemble_metric) else .format_metric_label(x$metric)
     cat(sprintf("\nFinal Stacked CV Fitness (%s): %.5f\n", ens_met_lbl, x$final_cv_fitness))
+  }
+  if (!is.null(x$stage_timings) && length(x$stage_timings) > 0L) {
+    tm <- x$stage_timings
+    cat(sprintf(
+      "Timings: S0=%.1fs | S2=%.1fs | S3=%.1fs | S4=%.1fs | S5=%.1fs | Total=%.1fs\n",
+      tm[["stage0"]], tm[["stage2"]], tm[["stage3"]], tm[["stage4"]], tm[["stage5"]], tm[["total"]]
+    ))
   }
   invisible(x)
 }

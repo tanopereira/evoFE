@@ -1922,6 +1922,619 @@ test_that("umap and umap_genie use dedup fast path on training rows and deduplic
   expect_null(ind_s3$genes[[2L]]$state)
 })
 
+test_that("Phase 1: metric-aware target transform, constant hygiene, nonlinear drift, and MetaCV headroom selection work", {
+  # 1. Metric-aware .resolve_target_transform
+  y_mild <- seq(1, 100) # low skew (< 1.5), non-negative
+  expect_equal(evoFE:::.resolve_target_transform(y_mild, "regression", "auto", metric = "rmsle"), "log1p")
+  expect_equal(evoFE:::.resolve_target_transform(y_mild, "regression", "auto", metric = "rmse"), "none")
+  y_skew_ord <- c(rep(0, 60), rep(1, 20), rep(2, 10), rep(3, 5), rep(4, 5))
+  expect_equal(evoFE:::.resolve_target_transform(y_skew_ord, "regression", "auto", metric = "qwk"), "none")
+
+  # 2. Nonlinear variance-shift adversarial detection
+  withr::local_seed(1101)
+  n_adv <- 400L
+  tr_v <- data.table::data.table(x1 = stats::rnorm(n_adv, 0, 1), x2 = stats::rnorm(n_adv))
+  te_v <- data.table::data.table(x1 = stats::rnorm(n_adv, 0, 4), x2 = stats::rnorm(n_adv))
+  adv_v <- compute_adversarial_weights(tr_v, te_v)
+  expect_gt(adv_v$adversarial_auc, 0.70)
+  expect_gt(adv_v$feature_auc[["x1"]], 0.70)
+
+  # 3. Stage 2 MetaCV champion selection prefers headroom/improvement over easier raw fold
+  inds_mock <- list(list(id = 1L), list(id = 2L))
+  # Island 1 had easier fold (raw fitness -10, gain +1, headroom 0.05)
+  # Island 2 had harder fold (raw fitness -20, gain +8, headroom 0.30)
+  pick_mc <- evoFE:::.pick_stage2_evaluator_champion(
+    ev_inds = inds_mock,
+    ev_fits = c(-10, -20),
+    ev_headroom = c(0.05, 0.30),
+    ev_impr = c(1, 8),
+    use_metacv = TRUE
+  )
+  expect_equal(pick_mc, 2L)
+  pick_cv <- evoFE:::.pick_stage2_evaluator_champion(
+    ev_inds = inds_mock,
+    ev_fits = c(-10, -20),
+    ev_headroom = c(0.05, 0.30),
+    ev_impr = c(1, 8),
+    use_metacv = FALSE
+  )
+  expect_equal(pick_cv, 1L)
+})
+
+test_that("Phase 2: Stage 3 Mega-Matrix hygiene prunes constant/collinear engineered cols and confirms finalists on 2 folds", {
+  withr::local_seed(1102)
+  n <- 120L
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  tr_m <- data.table::data.table(
+    x1 = x1,
+    x2 = x2,
+    eng_const = rep(5.0, n),
+    eng_dup = 2.0 * x1 + 1.0,
+    eng_good = x1 * x2
+  )
+  te_m <- data.table::data.table(
+    x1 = stats::rnorm(30L),
+    x2 = stats::rnorm(30L),
+    eng_const = rep(5.0, 30L),
+    eng_dup = stats::rnorm(30L),
+    eng_good = stats::rnorm(30L)
+  )
+  hyg <- evoFE:::.prune_mega_matrix_hygiene(tr_m, te_m, protected_cols = c("x1", "x2"))
+  expect_true("eng_const" %in% hyg$dropped_const)
+  expect_true("eng_dup" %in% hyg$dropped_collinear)
+  expect_true(all(c("x1", "x2", "eng_good") %in% names(hyg$train_mega)))
+  expect_identical(names(hyg$train_mega), names(hyg$test_mega))
+})
+
+test_that("Phase 3: realmlp_tabarena exposes WD/dropout and Stage 4 multi-seed bagging works", {
+  skip_if_not_installed("glmnet")
+  skip_if_not_installed("paradox")
+
+  rmlp_env <- environment(get_evaluator("realmlp_tabarena")$train_func)
+  expect_true(all(c("realmlp_wd", "realmlp_p_drop") %in% names(rmlp_env$tunable_defs)))
+
+  withr::local_seed(1103)
+  n_tr <- 90L
+  n_te <- 25L
+  tr <- data.table::data.table(
+    x1 = stats::rnorm(n_tr),
+    x2 = stats::rnorm(n_tr),
+    const_col = rep(1.0, n_tr)
+  )
+  tr[, y := 2.5 * x1 - 1.5 * x2 + stats::rnorm(n_tr, sd = 0.4)]
+  te <- data.table::data.table(
+    x1 = stats::rnorm(n_te),
+    x2 = stats::rnorm(n_te),
+    const_col = rep(1.0, n_te)
+  )
+
+  run_ms <- run_competition_pipeline(
+    train = tr,
+    test = te,
+    target_col = "y",
+    task = "regression",
+    evaluators = "lm",
+    islands_per_evaluator = 1L,
+    preset = "fast",
+    preset_overrides = list(islands = 1L, s2_gen = 1L, s2_pop = 2L),
+    stage4_seeds = 2L,
+    cv_folds = 3L,
+    bag_folds = TRUE,
+    threads = 1L,
+    seed = 1103L,
+    verbose = FALSE
+  )
+  expect_true("const_col" %in% run_ms$dropped_constant_features)
+  expect_equal(run_ms$stage4_seeds_used[["lm"]], 2L)
+  expect_equal(length(run_ms$stage4_recipes[["lm"]]$fold_models), 6L)
+  expect_length(run_ms$oof_predictions, n_tr)
+  expect_true(all(is.finite(run_ms$oof_predictions)))
+
+  # Phase 6: end-to-end production inference on unseen data with missing/extra columns
+  te_unseen <- data.table::data.table(x1 = stats::rnorm(15L), x2 = stats::rnorm(15L), extra_junk = 1:15)
+  p_unseen <- predict_model(run_ms, te_unseen)
+  expect_length(p_unseen, 15L)
+  expect_true(all(is.finite(p_unseen)))
+})
+
+test_that("Phase 4: ridge_stack handles negative de-biasing weights, intercept, and auto residual blending", {
+  withr::local_seed(1104)
+  n <- 300L
+  folds <- rep(1:5, length.out = n)
+  y_true <- stats::rnorm(n, mean = 5.0, sd = 2.0)
+  shared_err <- stats::rnorm(n, sd = 1.5)
+  # m1 has y + shared_err + bias; m2 has y + 2 * shared_err + bias -> 2*m1 - m2 cancels shared_err!
+  p1 <- y_true + shared_err + 1.2 + stats::rnorm(n, sd = 0.1)
+  p2 <- y_true + 2.0 * shared_err + 1.2 + stats::rnorm(n, sd = 0.1)
+  vp <- list(m1 = p1, m2 = p2)
+
+  st_simp <- evoFE:::.stack_select(y_true, vp, task = "regression", metric = "rmse",
+                                   fold_partition = folds, seed = 1104L)
+  st_ridge <- evoFE:::.ridge_stack_select(y_true, vp, task = "regression", metric = "rmse",
+                                          fold_partition = folds, seed = 1104L)
+  expect_gt(st_ridge$stack_cv_fitness, st_simp$stack_cv_fitness + 0.5)
+  expect_lt(st_ridge$weights[["m2"]], 0.0)
+  expect_lt(st_ridge$intercept, 0.0)
+
+  # Binary logit-space ridge_stack with systematic intercept bias
+  eta <- stats::rnorm(n, sd = 1.2)
+  y_bin <- stats::rbinom(n, 1L, stats::plogis(eta))
+  pb1 <- stats::plogis(eta + 1.5 + stats::rnorm(n, sd = 0.15))
+  pb2 <- stats::plogis(eta + 1.5 + stats::rnorm(n, sd = 0.15))
+  rs_bin <- evoFE:::.ridge_stack_select(y_bin, list(b1 = pb1, b2 = pb2),
+                                        task = "classification", metric = "logloss",
+                                        fold_partition = folds, seed = 1104L)
+  st_bin <- evoFE:::.stack_select(y_bin, list(b1 = pb1, b2 = pb2),
+                                  task = "classification", metric = "logloss",
+                                  fold_partition = folds, stack_space = "logit", seed = 1104L)
+  expect_gt(rs_bin$stack_cv_fitness, st_bin$stack_cv_fitness + 0.05)
+
+  # Auto selection picks ridge_stack and returns precomputed selection_res cleanly
+  sel_auto <- evoFE:::.select_nested_stage5_method(
+    y_true = y_true, val_preds_list = vp, task = "regression", metric = "rmse",
+    fold_partition = folds, seed = 1104L
+  )
+  expect_equal(sel_auto$method, "ridge_stack")
+  expect_false(is.null(sel_auto$selection_res))
+  expect_equal(length(sel_auto$selection_res$pooled_preds), n)
+})
+
+test_that("Phase 5: nested-CV post-processing covers Platt, multiclass Macro-F1 multipliers, QWK cutpoints, and regression clip", {
+  withr::local_seed(1105)
+  n <- 350L
+  folds <- rep(1:5, length.out = n)
+
+  # 1. Binary Platt scaling beats 1-param TS under intercept shift
+  eta <- stats::rnorm(n, sd = 1.1)
+  y_b <- stats::rbinom(n, 1L, stats::plogis(eta))
+  p_shifted <- stats::plogis(1.4 + 0.8 * eta)
+  cal_pl <- evoFE:::.fit_nested_gated_calibrator(y_b, p_shifted, task = "classification",
+                                                 metric = "logloss", fold_partition = folds)
+  expect_false(is.null(cal_pl))
+  expect_equal(cal_pl$type, "platt")
+  expect_gt(cal_pl$nested_improvement, 0.01)
+
+  # 2. Multiclass Macro-F1 class multipliers on imbalanced 3-class problem
+  n_mc <- 450L
+  f_mc <- rep(1:5, length.out = n_mc)
+  y_mc <- sample(0:2, n_mc, replace = TRUE, prob = c(0.75, 0.18, 0.07))
+  Z <- matrix(stats::rnorm(n_mc * 3L, sd = 0.6), nrow = n_mc, ncol = 3L)
+  Z[cbind(seq_len(n_mc), y_mc + 1L)] <- Z[cbind(seq_len(n_mc), y_mc + 1L)] + 1.6
+  # Skew prior severely against minority class 2 so argmax rarely picks it
+  Z[, 1L] <- Z[, 1L] + 1.4
+  Z[, 3L] <- Z[, 3L] - 1.2
+  ez <- exp(Z - apply(Z, 1L, max))
+  P_mc <- ez / rowSums(ez)
+  colnames(P_mc) <- c("c0", "c1", "c2")
+  cal_mf1 <- evoFE:::.fit_nested_gated_calibrator(y_mc, P_mc, task = "multiclass",
+                                                  metric = "macro_f1", num_class = 3L,
+                                                  fold_partition = f_mc)
+  expect_false(is.null(cal_mf1))
+  expect_equal(cal_mf1$type, "mc_multipliers")
+  expect_gt(cal_mf1$nested_improvement, 0.02)
+  P_cal <- evoFE:::apply_post_calibrator(P_mc, cal_mf1)
+  expect_equal(colnames(P_cal), colnames(P_mc))
+  expect_equal(rowSums(P_cal), rep(1.0, n_mc), tolerance = 1e-8)
+
+  # 3. Regression QWK Nelder-Mead ordinal cutpoints on shifted/compressed scores
+  y_q <- sample(0:4, n, replace = TRUE, prob = c(0.15, 0.25, 0.30, 0.20, 0.10))
+  p_q <- 1.2 + 0.45 * y_q + stats::rnorm(n, sd = 0.25)
+  cal_q <- evoFE:::.fit_nested_gated_calibrator(y_q, p_q, task = "regression",
+                                                metric = "qwk", fold_partition = folds)
+  expect_false(is.null(cal_q))
+  expect_equal(cal_q$type, "qwk_cutpoints")
+  expect_gt(cal_q$nested_improvement, 0.05)
+
+  # 4. Regression domain clip + affine on biased/overshooting predictions
+  y_r <- stats::rexp(n, rate = 0.5)
+  p_r <- 1.35 * y_r - 1.5 + stats::rnorm(n, sd = 0.3)
+  cal_r <- evoFE:::.fit_nested_gated_calibrator(y_r, p_r, task = "regression",
+                                                metric = "rmse", fold_partition = folds)
+  expect_false(is.null(cal_r))
+  expect_equal(cal_r$type, "reg_clip_affine")
+  expect_gt(cal_r$nested_improvement, 0.1)
+  p_r_cal <- evoFE:::apply_post_calibrator(c(-50, 5, 1e6), cal_r)
+  expect_true(p_r_cal[1L] >= 0.0)
+  expect_true(p_r_cal[3L] <= max(y_r) + 1e-9)
+})
+
+test_that("Phase 6: multi-evaluator competition run exposes diagnostics, timings, diversity, and predict_model()", {
+  skip_if_not_installed("glmnet")
+  skip_if_not_installed("lightgbm")
+  withr::local_seed(1106)
+
+  n_tr <- 120L
+  n_te <- 25L
+  tr <- data.table::data.table(
+    x1 = stats::rnorm(n_tr),
+    x2 = stats::rnorm(n_tr),
+    cat1 = factor(sample(c("a", "b", "c"), n_tr, replace = TRUE))
+  )
+  tr[, y := as.integer(stats::rbinom(n_tr, 1L, stats::plogis(1.2 * x1 - 0.8 * x2 + ifelse(cat1 == "a", 0.7, -0.3))))]
+  te <- data.table::data.table(
+    x1 = stats::rnorm(n_te),
+    x2 = stats::rnorm(n_te),
+    cat1 = factor(sample(c("a", "b", "c"), n_te, replace = TRUE))
+  )
+
+  run_full <- run_competition_pipeline(
+    train = tr,
+    test = te,
+    target_col = "y",
+    task = "classification",
+    metric = "logloss",
+    evaluators = c("lm", "lightgbm"),
+    islands_per_evaluator = 1L,
+    preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 2L),
+    stage5_method = "auto",
+    stage5_residual_blender = "auto",
+    cv_folds = 3L,
+    threads = 1L,
+    seed = 1106L,
+    verbose = FALSE
+  )
+
+  expect_s3_class(run_full, "evo_competition_run")
+  expect_length(run_full$oof_predictions, n_tr)
+  expect_true(all(is.finite(run_full$oof_predictions)))
+  expect_true(is.matrix(run_full$oof_correlation_matrix))
+  expect_equal(dim(run_full$oof_correlation_matrix), c(2L, 2L))
+  expect_true(all(c("stage0", "stage2", "stage3", "stage4", "stage5", "total") %in% names(run_full$stage_timings)))
+  expect_true(is.list(run_full$post_processing_summary))
+  expect_true("ridge_stack" %in% run_full$stage5_selection_table$method)
+
+  # predict_model on the original test set reproduces finite predictions of exact length
+  p_new <- predict_model(run_full, te)
+  expect_length(p_new, n_te)
+  expect_true(all(is.finite(p_new) & p_new >= 0 & p_new <= 1))
+
+  # print & summary render cleanly without error
+  out_p <- utils::capture.output(print(run_full))
+  out_s <- utils::capture.output(print(summary(run_full)))
+  expect_true(any(grepl("Stage 5:", out_p, fixed = TRUE)))
+  expect_true(any(grepl("Timings:", out_s, fixed = TRUE)))
+
+  # external_oof fail-fast check on mismatched newdata length in predict_model.evo_competition_run
+  ext_oof <- as_oof_recipe(
+    oof_preds = run_full$oof_predictions,
+    y_true = tr$y,
+    test_preds = run_full$predictions,
+    task = "classification",
+    metric = "logloss",
+    fold_ids = run_full$fold_ids,
+    name = "ext_m"
+  )
+  run_ext <- run_competition_pipeline(
+    train = tr,
+    test = te,
+    target_col = "y",
+    task = "classification",
+    metric = "logloss",
+    evaluators = "lm",
+    islands_per_evaluator = 1L,
+    preset = "fast",
+    preset_overrides = list(islands = 1L, s2_gen = 1L, s2_pop = 2L),
+    stage5_method = "equal",
+    external_oof = list(ext_m = ext_oof),
+    fold_ids = run_full$fold_ids,
+    cv_folds = 3L,
+    threads = 1L,
+    seed = 1106L,
+    verbose = FALSE
+  )
+  expect_error(predict_model(run_ext, te[1:5, ]), "Cannot score arbitrary 'newdata'")
+})
+
+test_that("Phase 3 & 5 extras: BHBO diversity portfolio prefers blend-improving trial and multiclass QWK cutpoints work", {
+  # 1. Multiclass QWK cutpoint optimization
+  withr::local_seed(1107)
+  n_q <- 360L
+  f_q <- rep(1:4, length.out = n_q)
+  y_q <- sample(0:3, n_q, replace = TRUE, prob = c(0.10, 0.25, 0.45, 0.20))
+  # Build compressed class probabilities whose expected value sits in [0.9, 2.1]
+  P_q <- matrix(0.05, nrow = n_q, ncol = 4L)
+  for (i in seq_len(n_q)) {
+    mu_i <- 1.0 + 0.35 * y_q[i] + stats::rnorm(1L, sd = 0.20)
+    w_i <- exp(-2.5 * (0:3 - mu_i)^2)
+    P_q[i, ] <- w_i / sum(w_i)
+  }
+  colnames(P_q) <- paste0("g", 0:3)
+  cal_qmc <- evoFE:::.fit_nested_gated_calibrator(
+    y_q, P_q, task = "multiclass", metric = "qwk", num_class = 4L, fold_partition = f_q
+  )
+  expect_false(is.null(cal_qmc))
+  expect_equal(cal_qmc$type, "qwk_cutpoints")
+  expect_gt(cal_qmc$nested_improvement, 0.05)
+  P_q_cal <- evoFE:::apply_post_calibrator(P_q, cal_qmc)
+  expect_equal(dim(P_q_cal), dim(P_q))
+  expect_equal(rowSums(P_q_cal), rep(1.0, n_q), tolerance = 1e-8)
+
+  # 2. BHBO diversity-aware portfolio selection prefers complementary error over near-clone
+  skip_if_not_installed("paradox")
+  n_b <- 120L
+  y_b <- stats::rnorm(n_b)
+  e1 <- stats::rnorm(n_b, sd = 0.40)
+  e2 <- -0.8 * e1 + stats::rnorm(n_b, sd = 0.25) # anti-correlated error -> huge blend lift!
+  # Synthetic parameter space over discrete trial id 1..3
+  ps <- paradox::ps(cfg_id = paradox::p_int(lower = 1L, upper = 3L))
+  tdefs <- list(cfg_id = list(type = "integer", lower = 1L, upper = 3L))
+  f_idx <- list(1:60, 61:120)
+  preds_map <- list(
+    "1" = y_b + e1,          # best solo
+    "2" = y_b + 1.02 * e1,   # near-clone of 1 (cor = 1.0, slightly worse solo)
+    "3" = y_b + e2           # noisier solo, massively diverse blend partner
+  )
+  eval_f <- function(dom, k) {
+    id_s <- as.character(dom$cfg_id)
+    idx <- f_idx[[k]]
+    p <- preds_map[[id_s]][idx]
+    sc <- -sqrt(mean((p - y_b[idx])^2))
+    list(ok = TRUE, score = sc, res = list(predictions = p, model = list(id = id_s)), best_iteration = NULL, best_lambda = NULL)
+  }
+  score_blend <- function(tlist) {
+    m <- length(tlist)
+    mean(vapply(1:2, function(k) {
+      idx <- f_idx[[k]]
+      bp <- Reduce("+", lapply(tlist, function(t) t$fold_res[[k]]$predictions)) / m
+      -sqrt(mean((bp - y_b[idx])^2))
+    }, numeric(1L)))
+  }
+  bh <- evoFE:::.bhbo_optimize(
+    eval_fold_fn = eval_f,
+    eval_split_fn = NULL,
+    cleanup_trial_fn = function(tr) tr,
+    search_ps = ps,
+    tunable_defs = tdefs,
+    fixed_params = list(),
+    mode = "cv_folds",
+    k_max = 2L,
+    n_rows_total = n_b,
+    y_all = y_b,
+    task = "regression",
+    mbo_init_design = 3L,
+    mbo_iters = 0L,
+    bhbo_min_folds = 2L,
+    bhbo_budget_folds = 6L,
+    bhbo_keep_top_k = 2L,
+    seed = 1107L,
+    verbose = FALSE,
+    retain_top_k_models = TRUE,
+    score_blend_fn = score_blend
+  )
+  sel_ids <- vapply(bh$top_k_configs, function(cfg) cfg$params$cfg_id, integer(1L))
+  expect_true(all(c(1L, 3L) %in% sel_ids))
+})
+
+test_that("TabWeave multi-seed bagging propagates seed/stage aliases and Stage 3 Fold-2 confirmation adapts", {
+  # Snapshot and restore any TabWeave evaluator registrations across this test
+  tw_keys <- grep("^tabweave", ls(evo_evaluators, all.names = TRUE), value = TRUE)
+  saved_tw <- lapply(stats::setNames(tw_keys, tw_keys), function(k) get(k, envir = evo_evaluators))
+  on.exit({
+    cur_tw <- grep("^tabweave", ls(evo_evaluators, all.names = TRUE), value = TRUE)
+    if (length(cur_tw) > 0L) rm(list = cur_tw, envir = evo_evaluators)
+    for (k in names(saved_tw)) {
+      assign(k, saved_tw[[k]], envir = evo_evaluators)
+    }
+  }, add = TRUE)
+
+  # 1. Shared alias stripping + resolve_tuned_evaluator
+  stripped <- evoFE:::.strip_shadowed_evaluator_aliases(
+    list(tabweave_stage = 5L, stage = 4L, weight_decay = 0.01, realmlp_wd = 0.05,
+         p_drop = 0.1, dropout = 0.2, realmlp_p_drop = 0.3),
+    override_keys = c("stage", "realmlp_wd", "realmlp_p_drop")
+  )
+  expect_equal(stripped$stage, 4L)
+  expect_null(stripped$tabweave_stage)
+  expect_equal(stripped$realmlp_wd, 0.05)
+  expect_null(stripped$weight_decay)
+  expect_equal(stripped$realmlp_p_drop, 0.3)
+  expect_null(stripped$p_drop)
+  expect_null(stripped$dropout)
+
+  # Keep both when caller explicitly provides both sides of an alias pair
+  both_kept <- evoFE:::.strip_shadowed_evaluator_aliases(
+    list(stage = 4L, tabweave_stage = 5L),
+    override_keys = c("stage", "tabweave_stage")
+  )
+  expect_equal(both_kept$stage, 4L)
+  expect_equal(both_kept$tabweave_stage, 5L)
+
+  # 2. Mock TabWeave + tuned TabWeave for Stage 4 multi-seed seed & alias verification
+  log_env <- new.env(parent = emptyenv())
+  log_env$base_calls <- list()
+  log_env$tuned_calls <- list()
+
+  tw_base_train <- function(x_train, y_train, x_val = NULL, task = "classification",
+                            threads = 1L, num_class = NULL, nrounds = 50L, ...) {
+    extra <- list(...)
+    log_env$base_calls[[length(log_env$base_calls) + 1L]] <- list(
+      serializable = extra$serializable,
+      seed = extra$seed,
+      tabweave_seed = extra$tabweave_seed,
+      stage = extra$stage,
+      tabweave_stage = extra$tabweave_stage,
+      ncol = ncol(x_train)
+    )
+    eff_seed <- if (!is.null(extra$tabweave_seed)) as.integer(extra$tabweave_seed) else if (!is.null(extra$seed)) as.integer(extra$seed) else 42L
+    shift <- ((eff_seed %% 97L) - 48L) * 1e-3
+    val_p <- if (!is.null(x_val)) stats::plogis(0.7 * x_val[, 1L] + shift) else NULL
+    list(
+      model = list(shift = shift),
+      predictions = val_p,
+      importances = stats::setNames(seq_len(ncol(x_train)), colnames(x_train))
+    )
+  }
+  tw_base_pred <- function(model, x_new, task = "classification", ...) {
+    stats::plogis(0.7 * x_new[, 1L] + model$shift)
+  }
+  tw_tuned_train <- function(x_train, y_train, x_val = NULL, task = "classification",
+                             threads = 1L, num_class = NULL, fold_data = NULL, ...) {
+    extra <- list(...)
+    log_env$tuned_calls[[length(log_env$tuned_calls) + 1L]] <- list(
+      seed = extra$seed,
+      tabweave_seed = extra$tabweave_seed,
+      stage = extra$stage,
+      tabweave_stage = extra$tabweave_stage
+    )
+    if (!is.null(fold_data)) {
+      fold_res <- lapply(fold_data, function(fd) {
+        p <- stats::plogis(0.7 * fd$x_val[, 1L])
+        sc <- evoFE:::compute_metric(fd$y_val, p, task, metric = if (!is.null(extra$metric)) extra$metric else "logloss")
+        list(model = list(shift = 0.0), predictions = p, score = sc,
+             importances = stats::setNames(seq_len(ncol(fd$x_train)), colnames(fd$x_train)))
+      })
+      return(list(best_params = list(stage = 4L), fold_res = fold_res))
+    }
+    res <- tw_base_train(x_train, y_train, x_val = x_val, task = task, threads = threads, ...)
+    res$best_params <- list(stage = 4L)
+    res
+  }
+  tw_traits <- list(is_tree = FALSE, iteration_param = NULL, scale_iterations_with_data = FALSE)
+  register_evaluator("tabweave", train_func = tw_base_train, predict_func = tw_base_pred, traits = tw_traits)
+  register_evaluator(
+    "tabweave_tabarena",
+    train_func = tw_tuned_train,
+    predict_func = tw_base_pred,
+    base_evaluator = "tabweave",
+    traits = tw_traits
+  )
+
+  res_unw <- evoFE:::resolve_tuned_evaluator(
+    "tabweave_tabarena",
+    best_params = list(stage = 4L),
+    extra_args = list(tabweave_stage = 5L, preset = "balanced"),
+    always_unwrap = TRUE
+  )
+  expect_equal(res_unw$evaluator, "tabweave")
+  expect_equal(res_unw$extra_args$stage, 4L)
+  expect_null(res_unw$extra_args$tabweave_stage)
+  expect_equal(res_unw$extra_args$preset, "balanced")
+
+  withr::local_seed(1201)
+  n_tr <- 90L
+  n_te <- 20L
+  tr_dt <- data.table::data.table(x1 = stats::rnorm(n_tr), x2 = stats::rnorm(n_tr))
+  tr_dt[, y := as.integer(stats::rbinom(.N, 1L, stats::plogis(0.9 * x1 - 0.5 * x2)))]
+  te_dt <- data.table::data.table(x1 = stats::rnorm(n_te), x2 = stats::rnorm(n_te))
+
+  # 2a. Explicit tabweave_seed advances across Stage 4 multi-seed bagging
+  res_s4_seed <- run_competition_pipeline(
+    train = tr_dt, test = te_dt, target_col = "y", task = "classification",
+    metric = "logloss", evaluators = "tabweave",
+    preset = "fast", preset_overrides = list(s2_gen = 1L, s2_pop = 2L),
+    evaluator_args = list(tabweave = list(tabweave_seed = 42L)),
+    stage4_seeds = 2L, cv_folds = 3L, bag_folds = TRUE,
+    threads = 1L, seed = 1201L, verbose = FALSE
+  )
+  expect_s3_class(res_s4_seed, "evo_competition_run")
+  expect_equal(res_s4_seed$stage4_seeds_used[["tabweave"]], 2L)
+  s4_base <- Filter(function(r) !isFALSE(r$serializable), log_env$base_calls)
+  tw_seeds_seen <- sort(unique(vapply(s4_base, function(r) as.integer(r$tabweave_seed), integer(1L))))
+  expect_identical(tw_seeds_seen, c(42L, 10042L))
+  gen_seeds_seen <- sort(unique(vapply(s4_base, function(r) as.integer(r$seed), integer(1L))))
+  expect_equal(length(gen_seeds_seen), 2L)
+  expect_equal(diff(gen_seeds_seen), 10000L)
+
+  # 2b. Tuned tabweave_tabarena with best_params=list(stage=4L) clears shadowed tabweave_stage on seed 2
+  log_env$base_calls <- list()
+  log_env$tuned_calls <- list()
+  res_s4_tuned <- run_competition_pipeline(
+    train = tr_dt, test = te_dt, target_col = "y", task = "classification",
+    metric = "logloss", evaluators = "tabweave_tabarena",
+    preset = "fast", preset_overrides = list(s2_gen = 1L, s2_pop = 2L),
+    stage4_seeds = 2L, cv_folds = 3L, bag_folds = TRUE,
+    threads = 1L, seed = 1202L, verbose = FALSE
+  )
+  expect_s3_class(res_s4_tuned, "evo_competition_run")
+  expect_gt(length(log_env$tuned_calls), 0L)
+  s4_unwrapped <- Filter(function(r) !isFALSE(r$serializable), log_env$base_calls)
+  expect_gt(length(s4_unwrapped), 0L)
+  expect_true(all(vapply(s4_unwrapped, function(r) identical(r$stage, 4L) && is.null(r$tabweave_stage), logical(1L))))
+  expect_true(all(vapply(s4_unwrapped, function(r) !is.null(r$tabweave_seed) && is.finite(r$tabweave_seed), logical(1L))))
+
+  # 3. Stage 3 adaptive Fold-2 confirmation for heavy TabWeave (decisive vs close Fold-1 race)
+  s3_dt <- data.table::data.table(
+    x1 = stats::rnorm(120L),
+    x2 = stats::rnorm(120L),
+    own_f1 = stats::rnorm(120L),
+    mega_f1 = stats::rnorm(120L),
+    mega_f2 = stats::rnorm(120L)
+  )
+  s3_dt[, y := as.integer(stats::rbinom(.N, 1L, stats::plogis(0.8 * x1)))]
+  fake_rec <- list(
+    target_col = "y",
+    best_individual = list(
+      numeric_cols = c("x1", "x2", "own_f1"),
+      categorical_cols = character(0),
+      datetime_cols = character(0),
+      genes = list()
+    )
+  )
+  cfg_s3 <- evoFE:::.competition_preset_config("fast")
+
+  mode_env <- new.env(parent = emptyenv())
+  mode_env$mode <- "decisive"
+  mode_env$eval_n_cols <- integer(0)
+  tw_s3_train <- function(x_train, y_train, x_val = NULL, task = "classification",
+                          threads = 1L, num_class = NULL, ...) {
+    nc <- ncol(x_train)
+    mode_env$eval_n_cols <- c(mode_env$eval_n_cols, nc)
+    extra <- list(...)
+    yv <- extra$y_val
+    p <- if (identical(mode_env$mode, "decisive")) {
+      # Mega (5 cols) decisively beats own (3 cols) and raw (2 cols)
+      if (nc >= 5L) ifelse(yv == 1, 0.92, 0.08) else ifelse(yv == 1, 0.62, 0.38)
+    } else {
+      # All views nearly tied within close_tol
+      prob_hi <- if (nc >= 5L) 0.752 else if (nc == 3L) 0.751 else 0.750
+      ifelse(yv == 1, prob_hi, 1.0 - prob_hi)
+    }
+    list(
+      model = list(nc = nc),
+      predictions = p,
+      importances = stats::setNames(rep(1.0, nc), colnames(x_train))
+    )
+  }
+  register_evaluator("tabweave", train_func = tw_s3_train, predict_func = tw_base_pred, traits = tw_traits)
+
+  # 3a. Decisive Fold-1 winner -> skips Fold 2 completely
+  v_dec <- evoFE:::.select_stage3_views(
+    train_mega = s3_dt,
+    stage2_recipes = list(tabweave = fake_rec),
+    scout_ens = NULL,
+    active_evaluators = "tabweave",
+    target_col = "y", task = "classification", metric = "logloss",
+    cv_folds = 3L, cv_strategy = "random", group_col = NULL, time_col = NULL,
+    max_search_rows = 500L, adv_weights = NULL, target_transform = "none",
+    cfg = cfg_s3, evaluator_args = list(), threads = 1L, seed = 1203L,
+    verbose = FALSE, raw_cols = c("x1", "x2")
+  )
+  expect_equal(v_dec$views$tabweave$n_confirm_folds, 1L)
+  expect_equal(v_dec$views$tabweave$selected, "mega")
+  n_calls_dec <- length(mode_env$eval_n_cols)
+
+  # 3b. Close Fold-1 race -> confirms on Fold 2 with at most 2 extra calls (top-2 finalists only)
+  mode_env$mode <- "close"
+  mode_env$eval_n_cols <- integer(0)
+  v_close <- evoFE:::.select_stage3_views(
+    train_mega = s3_dt,
+    stage2_recipes = list(tabweave = fake_rec),
+    scout_ens = NULL,
+    active_evaluators = "tabweave",
+    target_col = "y", task = "classification", metric = "logloss",
+    cv_folds = 3L, cv_strategy = "random", group_col = NULL, time_col = NULL,
+    max_search_rows = 500L, adv_weights = NULL, target_transform = "none",
+    cfg = cfg_s3, evaluator_args = list(), threads = 1L, seed = 1203L,
+    verbose = FALSE, raw_cols = c("x1", "x2")
+  )
+  expect_equal(v_close$views$tabweave$n_confirm_folds, 2L)
+  expect_lte(length(mode_env$eval_n_cols) - n_calls_dec, 2L)
+})
+
+
+
 
 
 

@@ -4,6 +4,7 @@
 \alias{predict_model}
 \alias{predict_model.evo_recipe}
 \alias{predict_model.evo_ensemble}
+\alias{predict_model.evo_competition_run}
 \title{Predict target values using the fully evolved model or ensemble}
 \usage{
 predict_model(object, newdata, ...)
@@ -11,6 +12,8 @@ predict_model(object, newdata, ...)
 \method{predict_model}{evo_recipe}(object, newdata, bag_folds = NULL, ...)
 
 \method{predict_model}{evo_ensemble}(object, newdata, bag_folds = NULL, ...)
+
+\method{predict_model}{evo_competition_run}(object, newdata, bag_folds = NULL, ...)
 }
 \arguments{
 \item{object}{An evo_recipe or evo_ensemble object containing trained model(s)}

@@ -61,7 +61,7 @@
 #'
 #' @keywords internal
 #' @noRd
-.blend_ensemble_preds <- function(preds_list, weights, stack_space = "prob") {
+.blend_ensemble_preds <- function(preds_list, weights, stack_space = "prob", intercept = NULL) {
   is_mat <- is.matrix(preds_list[[1L]])
   use_logit <- identical(stack_space, "logit")
   w_names <- names(weights)
@@ -75,7 +75,7 @@
     } else {
       weights[j]
     }
-    if (!is.finite(wj) || wj <= 0) next
+    if (!is.finite(wj) || abs(wj) <= 1e-15) next
     pj <- preds_list[[j]]
     if (use_logit) {
       pj <- .prob_to_logit(pj)
@@ -87,14 +87,21 @@
 
   if (!is_mat) {
     if (is.null(out)) {
-      return(numeric(length(preds_list[[1L]])))
+      out <- numeric(length(preds_list[[1L]]))
+    }
+    if (!is.null(intercept) && length(intercept) == 1L && is.finite(intercept)) {
+      out <- out + as.numeric(intercept)
     }
     return(if (use_logit) .logit_to_prob(out) else as.vector(out))
   }
   if (is.null(out)) return(NULL)
+  if (!is.null(intercept) && length(intercept) == ncol(out) && all(is.finite(intercept))) {
+    out <- sweep(out, 2L, as.numeric(intercept), "+")
+  }
   if (use_logit) {
     return(.logit_to_prob(out))
   }
+  out <- pmax(out, 0.0)
   rs <- rowSums(out)
   pos <- is.finite(rs) & rs > 0
   if (any(pos)) {
@@ -962,6 +969,418 @@
   )
 }
 
+#' Fit Regularized Ridge Meta-Stacker Shrunk Toward Uniform Simplex With Intercept
+#'
+#' Allows bounded signed de-biasing weights and intercept correction (in raw space
+#' for regression and logit space for classification/multiclass), selecting L2
+#' shrinkage via inner CV and verifying honestly on outer nested folds.
+#'
+#' @keywords internal
+#' @noRd
+.fit_ridge_meta_weights <- function(y_clean, work_clean, task, num_class = NULL,
+                                    foldid = NULL, seed = NULL) {
+  M <- length(work_clean)
+  u0 <- rep(1.0 / M, M)
+  n_clean <- length(y_clean)
+  if (M <= 1L || n_clean < 6L) {
+    b0_def <- if (identical(task, "multiclass")) rep(0.0, if (!is.null(num_class)) as.integer(num_class) else ncol(work_clean[[1L]])) else 0.0
+    return(list(weights = rep(1.0, M), intercept = b0_def))
+  }
+
+  pen <- .compute_stack_penalty_factor(work_clean)
+  if (length(pen) != M || any(!is.finite(pen))) pen <- rep(1.0, M)
+  lam_grid <- c(1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
+
+  if (identical(task, "regression")) {
+    y_num <- as.numeric(y_clean)
+    y_var <- max(1e-12, stats::var(y_num))
+    P_mat <- do.call(cbind, lapply(work_clean, as.numeric))
+    X_full <- cbind(1.0, P_mat)
+    r0_full <- y_num - as.numeric(P_mat %*% u0)
+
+    prepare_rows <- function(idx) {
+      Xs <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) X_full else X_full[idx, , drop = FALSE]
+      rs <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) r0_full else r0_full[idx]
+      ys <- y_num[idx]
+      ns <- length(ys)
+      list(XtX = crossprod(Xs) / ns, Xtr = as.numeric(crossprod(Xs, rs)) / ns, Xs = Xs, ys = ys, n = ns)
+    }
+    solve_prep <- function(prep, lam, par_init = NULL) {
+      # Regularize delta = w - u0; intercept b0 gets tiny stabilizing ridge 1e-8
+      reg_diag <- c(1e-8, lam * y_var * pen)
+      A <- prep$XtX + diag(reg_diag, nrow = M + 1L, ncol = M + 1L)
+      sol <- tryCatch(solve(A, prep$Xtr), error = function(e) NULL)
+      if (is.null(sol) || any(!is.finite(sol))) {
+        return(list(w = u0, b0 = 0.0))
+      }
+      w <- u0 + sol[-1L]
+      # Safety cap on L1 weight norm to prevent extreme extrapolation
+      if (sum(abs(w)) > 3.0) {
+        sc <- 3.0 / sum(abs(w))
+        w <- u0 + sc * (w - u0)
+      }
+      list(w = w, b0 = as.numeric(sol[1L]))
+    }
+    loss_prep <- function(fit, prep) {
+      pred <- fit$b0 + as.numeric(prep$Xs[, -1L, drop = FALSE] %*% fit$w)
+      mean((pred - prep$ys)^2)
+    }
+    full_prep <- prepare_rows(seq_len(n_clean))
+    b0_zero <- 0.0
+  } else if (identical(task, "classification")) {
+    y_num <- as.numeric(encode_binary_target(y_clean))
+    Z_mat <- do.call(cbind, lapply(work_clean, as.numeric))
+
+    prepare_rows <- function(idx) {
+      Zs <- if (length(idx) == n_clean && identical(idx, seq_len(n_clean))) Z_mat else Z_mat[idx, , drop = FALSE]
+      ys <- y_num[idx]
+      list(Z = Zs, y = ys, n = length(ys))
+    }
+    loss_prep <- function(fit, prep) {
+      eta <- fit$b0 + as.numeric(prep$Z %*% fit$w)
+      mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - prep$y * eta)
+    }
+    solve_prep <- function(prep, lam, par_init = NULL) {
+      if (is.null(par_init)) par_init <- c(0.0, u0)
+      Zs <- prep$Z
+      ys <- prep$y
+      ns <- prep$n
+      sp <- lam * pen
+      last_p <- NULL
+      last_r <- NULL
+      cache_p <- function(par) {
+        if (!identical(par, last_p)) {
+          b0 <- par[1L]
+          w <- par[-1L]
+          eta <- b0 + as.numeric(Zs %*% w)
+          val <- mean(log1p(exp(-abs(eta))) + pmax(eta, 0.0) - ys * eta) +
+            sum(sp * (w - u0)^2) + 1e-6 * b0 * b0
+          p_hat <- stats::plogis(pmin(pmax(eta, -35.0), 35.0))
+          diff_y <- p_hat - ys
+          gb0 <- mean(diff_y) + 2e-6 * b0
+          gw <- as.numeric(crossprod(Zs, diff_y)) / ns + 2.0 * sp * (w - u0)
+          last_p <<- par
+          last_r <<- list(val = val, gr = c(gb0, gw))
+        }
+        last_r
+      }
+      opt <- tryCatch(
+        stats::optim(
+          par_init,
+          fn = function(par) cache_p(par)$val,
+          gr = function(par) cache_p(par)$gr,
+          method = "BFGS",
+          control = list(maxit = 150L, reltol = 1e-9)
+        ),
+        error = function(e) NULL
+      )
+      if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+        w <- opt$par[-1L]
+        if (sum(abs(w)) > 3.0) {
+          sc <- 3.0 / sum(abs(w))
+          w <- u0 + sc * (w - u0)
+        }
+        list(w = w, b0 = as.numeric(opt$par[1L]), par = c(as.numeric(opt$par[1L]), w))
+      } else {
+        list(w = u0, b0 = 0.0, par = c(0.0, u0))
+      }
+    }
+    full_prep <- prepare_rows(seq_len(n_clean))
+    b0_zero <- 0.0
+  } else {
+    C <- if (!is.null(num_class)) as.integer(num_class) else ncol(work_clean[[1L]])
+    y_col <- .encode_multiclass_zero_index(y_clean, C) + 1L
+    Z_mats <- work_clean
+
+    prepare_rows <- function(idx) {
+      ns <- length(idx)
+      Z_flat <- vapply(Z_mats, function(Zm) {
+        if (ns == n_clean && identical(idx, seq_len(n_clean))) as.numeric(Zm) else as.numeric(Zm[idx, , drop = FALSE])
+      }, numeric(ns * C))
+      if (!is.matrix(Z_flat)) Z_flat <- matrix(Z_flat, nrow = ns * C, ncol = M)
+      list(Z_flat = Z_flat, idx_mat = cbind(seq_len(ns), y_col[idx]), n = ns)
+    }
+    loss_prep <- function(fit, prep) {
+      ns <- prep$n
+      H <- matrix(as.numeric(prep$Z_flat %*% fit$w), nrow = ns, ncol = C)
+      H <- sweep(H, 2L, fit$b0, "+")
+      rmax <- H[cbind(seq_len(ns), max.col(H, ties.method = "first"))]
+      eh <- exp(H - rmax)
+      mean(rmax + log(rowSums(eh)) - H[prep$idx_mat])
+    }
+    solve_prep <- function(prep, lam, par_init = NULL) {
+      if (is.null(par_init)) par_init <- c(rep(0.0, C), u0)
+      ns <- prep$n
+      Z_flat <- prep$Z_flat
+      idx_mat <- prep$idx_mat
+      sp <- lam * pen
+      last_p <- NULL
+      last_r <- NULL
+      cache_p <- function(par) {
+        if (!identical(par, last_p)) {
+          b0 <- par[seq_len(C)]
+          w <- par[(C + 1L):(C + M)]
+          H <- matrix(as.numeric(Z_flat %*% w), nrow = ns, ncol = C)
+          H <- sweep(H, 2L, b0, "+")
+          rmax <- H[cbind(seq_len(ns), max.col(H, ties.method = "first"))]
+          eh <- exp(H - rmax)
+          rs <- rowSums(eh)
+          val <- mean(rmax + log(rs) - H[idx_mat]) + sum(sp * (w - u0)^2) + 1e-4 * sum(b0 * b0)
+          D <- eh / rs
+          D[idx_mat] <- D[idx_mat] - 1.0
+          gb0 <- colMeans(D) + 2e-4 * b0
+          gw <- as.numeric(crossprod(Z_flat, as.numeric(D))) / ns + 2.0 * sp * (w - u0)
+          last_p <<- par
+          last_r <<- list(val = val, gr = c(gb0, gw))
+        }
+        last_r
+      }
+      opt <- tryCatch(
+        stats::optim(
+          par_init,
+          fn = function(par) cache_p(par)$val,
+          gr = function(par) cache_p(par)$gr,
+          method = "BFGS",
+          control = list(maxit = 150L, reltol = 1e-9)
+        ),
+        error = function(e) NULL
+      )
+      if (!is.null(opt) && is.finite(opt$value) && all(is.finite(opt$par))) {
+        b0 <- opt$par[seq_len(C)]
+        b0 <- b0 - mean(b0)
+        w <- opt$par[(C + 1L):(C + M)]
+        if (sum(abs(w)) > 3.0) {
+          sc <- 3.0 / sum(abs(w))
+          w <- u0 + sc * (w - u0)
+        }
+        list(w = w, b0 = b0, par = c(b0, w))
+      } else {
+        list(w = u0, b0 = rep(0.0, C), par = c(rep(0.0, C), u0))
+      }
+    }
+    full_prep <- prepare_rows(seq_len(n_clean))
+    b0_zero <- rep(0.0, C)
+  }
+
+  u_folds <- if (!is.null(foldid) && length(foldid) == n_clean) sort(unique(foldid)) else integer(0)
+  use_inner_cv <- length(u_folds) >= 2L && n_clean >= 10L
+  if (!use_inner_cv) {
+    sol <- solve_prep(full_prep, 0.1)
+    return(list(weights = sol$w, intercept = sol$b0))
+  }
+
+  max_inner_cv_rows <- 40000L
+  if (!identical(task, "regression") && n_clean > max_inner_cv_rows) {
+    cv_pool_idx <- with_seed(if (!is.null(seed)) as.integer(seed) + 41337L else 41337L, function() {
+      per_fold <- lapply(u_folds, function(fk) {
+        f_rows <- which(foldid == fk)
+        take_k <- max(2L, as.integer(round(max_inner_cv_rows * (length(f_rows) / n_clean))))
+        if (length(f_rows) <= take_k) f_rows else sort(sample(f_rows, take_k))
+      })
+      sort(unlist(per_fold, use.names = FALSE))
+    })
+    foldid_cv <- foldid[cv_pool_idx]
+    fold_tr_idx <- lapply(u_folds, function(fk) cv_pool_idx[foldid_cv != fk])
+    fold_va_idx <- lapply(u_folds, function(fk) cv_pool_idx[foldid_cv == fk])
+    n_cv_tot <- length(cv_pool_idx)
+  } else {
+    fold_tr_idx <- lapply(u_folds, function(fk) which(foldid != fk))
+    fold_va_idx <- lapply(u_folds, function(fk) which(foldid == fk))
+    n_cv_tot <- n_clean
+  }
+  fold_wts <- vapply(fold_va_idx, length, integer(1L)) / n_cv_tot
+  fold_tr_preps <- lapply(fold_tr_idx, prepare_rows)
+  fold_va_preps <- lapply(fold_va_idx, prepare_rows)
+
+  n_lam <- length(lam_grid)
+  lam_cv <- rep(0.0, n_lam)
+  for (fi in seq_along(u_folds)) {
+    tr_p <- fold_tr_preps[[fi]]
+    va_p <- fold_va_preps[[fi]]
+    wt_f <- fold_wts[fi]
+    par_curr <- NULL
+    for (li in rev(seq_len(n_lam))) {
+      sol <- if (identical(task, "regression") || is.null(par_curr)) {
+        solve_prep(tr_p, lam_grid[li])
+      } else {
+        solve_prep(tr_p, lam_grid[li], par_init = par_curr)
+      }
+      if (!is.null(sol$par)) par_curr <- sol$par
+      lam_cv[li] <- lam_cv[li] + wt_f * loss_prep(sol, va_p)
+    }
+  }
+  lam_cv[!is.finite(lam_cv)] <- Inf
+  best_li <- which.min(lam_cv)
+  best_lam <- lam_grid[best_li]
+  best_lam_loss <- lam_cv[best_li]
+
+  u0_fit <- list(w = u0, b0 = b0_zero)
+  u0_cv_loss <- sum(vapply(seq_along(u_folds), function(fi) fold_wts[fi] * loss_prep(u0_fit, fold_va_preps[[fi]]), numeric(1L)))
+  if (is.finite(u0_cv_loss) && u0_cv_loss <= best_lam_loss - 1e-12) {
+    return(list(weights = u0, intercept = b0_zero))
+  }
+  sol_full <- solve_prep(full_prep, best_lam)
+  list(weights = sol_full$w, intercept = sol_full$b0)
+}
+
+#' Internal Regularized Ridge Meta-Stacking Engine (Signed Weights + Intercept)
+#' @keywords internal
+#' @noRd
+.ridge_stack_select <- function(y_true, val_preds_list, task, metric,
+                                num_class = NULL, classes = NULL,
+                                stack_folds = 5L, fold_partition = NULL,
+                                seed = NULL, rank_average = FALSE,
+                                stack_space = "auto", verbose = FALSE) {
+  n_candidates <- length(val_preds_list)
+  candidate_names <- names(val_preds_list)
+  n_obs <- if (is.matrix(val_preds_list[[1L]])) nrow(val_preds_list[[1L]]) else length(val_preds_list[[1L]])
+
+  if (isTRUE(rank_average)) {
+    val_preds_list <- lapply(val_preds_list, rank_transform_predictions)
+  }
+
+  # Always operate in logit space for classification/multiclass to guarantee valid probabilities
+  resolved_space <- if (task %in% c("classification", "multiclass")) "logit" else "prob"
+  preds_for_fit <- if (identical(resolved_space, "logit")) {
+    lapply(val_preds_list, .prob_to_logit)
+  } else {
+    val_preds_list
+  }
+
+  eval_fitness <- function(y, p) {
+    if (is.null(p) || length(p) == 0L) return(-Inf)
+    mask <- if (is.matrix(p)) !is.na(p[, 1L]) & !is.na(y) else !is.na(p) & !is.na(y)
+    if (!any(mask)) return(-Inf)
+    res <- tryCatch(
+      if (is.matrix(p)) compute_metric(y[mask], p[mask, , drop = FALSE], task = task, metric = metric, num_class = num_class)
+      else compute_metric(y[mask], p[mask], task = task, metric = metric),
+      error = function(e) -Inf
+    )
+    if (length(res) != 1L || !is.finite(res)) -Inf else res
+  }
+
+  folds <- if (!is.null(fold_partition) && length(fold_partition) == n_obs && anyDuplicated(fold_partition) > 0L &&
+               length(unique(fold_partition)) >= 2L) {
+    as.integer(factor(fold_partition))
+  } else {
+    with_seed(if (!is.null(seed)) seed + 7919L else NULL, function() {
+      sample(rep(seq_len(stack_folds), length.out = n_obs))
+    })
+  }
+  nest_folds <- sort(unique(folds))
+
+  valid_all <- if (is.matrix(y_true)) rowSums(is.na(y_true)) == 0L else !is.na(y_true)
+  for (pv in preds_for_fit) {
+    valid_all <- valid_all & (if (is.matrix(pv)) rowSums(!is.finite(pv)) == 0L else is.finite(pv))
+  }
+
+  fit_fold <- function(rows) {
+    keep_rows <- rows[valid_all[rows]]
+    b0_def <- if (identical(task, "multiclass")) rep(0.0, if (!is.null(num_class)) as.integer(num_class) else ncol(preds_for_fit[[1L]])) else 0.0
+    if (length(keep_rows) < 6L) {
+      return(list(weights = stats::setNames(rep(1.0 / n_candidates, n_candidates), candidate_names), intercept = b0_def))
+    }
+    y_sub <- if (is.matrix(y_true)) y_true[keep_rows, , drop = FALSE] else y_true[keep_rows]
+    w_sub <- lapply(preds_for_fit, function(p) if (is.matrix(p)) p[keep_rows, , drop = FALSE] else p[keep_rows])
+    nf_in <- max(2L, min(5L, length(keep_rows) %/% 4L))
+    in_fid <- with_seed(if (!is.null(seed)) as.integer(seed) + length(keep_rows) else NULL, function() {
+      if (identical(task, "regression")) {
+        sample(rep(seq_len(nf_in), length.out = length(keep_rows)))
+      } else {
+        stratified_kfold_ids(y_sub, nf_in, task = task)
+      }
+    })
+    res_f <- tryCatch(
+      .fit_ridge_meta_weights(y_clean = y_sub, work_clean = w_sub, task = task,
+                              num_class = num_class, foldid = in_fid, seed = seed),
+      error = function(e) list(weights = rep(1.0 / n_candidates, n_candidates), intercept = b0_def)
+    )
+    list(weights = stats::setNames(as.numeric(res_f$weights), candidate_names), intercept = res_f$intercept)
+  }
+
+  blend_with <- function(fit_obj, rows = NULL) {
+    preds_sub <- if (is.null(rows)) {
+      val_preds_list
+    } else {
+      lapply(val_preds_list, function(p) if (is.matrix(p)) p[rows, , drop = FALSE] else p[rows])
+    }
+    .blend_ensemble_preds(preds_sub, fit_obj$weights, stack_space = resolved_space, intercept = fit_obj$intercept)
+  }
+
+  is_mat <- is.matrix(val_preds_list[[1L]])
+  pooled_preds <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = num_class) else rep(NA_real_, n_obs)
+  for (f in nest_folds) {
+    te <- which(folds == f)
+    tr <- which(folds != f)
+    fit_f <- fit_fold(tr)
+    preds_te <- blend_with(fit_f, te)
+    if (is_mat) pooled_preds[te, ] <- preds_te else pooled_preds[te] <- preds_te
+  }
+  if (is_mat && !is.null(classes)) colnames(pooled_preds) <- classes
+
+  stack_cv_fitness <- eval_fitness(y_true, pooled_preds)
+  final_fit <- fit_fold(seq_len(n_obs))
+  final_fitness <- eval_fitness(y_true, blend_with(final_fit))
+
+  if (verbose) {
+    message(sprintf("  Ridge-Stack CV Fitness (honest, space = %s): %.4f  |  Full-Fit Ensemble Fitness: %.4f",
+                    resolved_space, stack_cv_fitness, final_fitness))
+  }
+
+  list(
+    weights = final_fit$weights,
+    intercept = final_fit$intercept,
+    stack_space = resolved_space,
+    history = NULL,
+    final_fitness = final_fitness,
+    stack_cv_fitness = stack_cv_fitness,
+    pooled_preds = pooled_preds
+  )
+}
+
+#' Compute Row-Wise Base-Model Disagreement Meta-Features for Residual Blending
+#' @keywords internal
+#' @noRd
+.build_disagreement_meta_features <- function(preds_list, task, stack_space = "prob") {
+  if (is.null(preds_list) || length(preds_list) < 2L) return(NULL)
+  use_logit <- identical(stack_space, "logit") && task %in% c("classification", "multiclass")
+  if (!is.matrix(preds_list[[1L]])) {
+    M <- length(preds_list)
+    n <- length(preds_list[[1L]])
+    mat <- matrix(0.0, nrow = n, ncol = M)
+    for (j in seq_len(M)) {
+      v <- as.numeric(preds_list[[j]])
+      if (use_logit) v <- .prob_to_logit(v)
+      v[!is.finite(v)] <- 0.0
+      mat[, j] <- v
+    }
+    rmean <- rowMeans(mat)
+    # Vectorized unbiased row SD and range (zero per-row apply overhead)
+    rsd <- sqrt(pmax(0.0, rowSums((mat - rmean)^2) / max(1.0, as.numeric(M - 1L))))
+    rmin <- do.call(pmin, lapply(seq_len(M), function(j) mat[, j]))
+    rmax <- do.call(pmax, lapply(seq_len(M), function(j) mat[, j]))
+    out <- cbind(ens_disagree_sd = rsd, ens_disagree_range = rmax - rmin)
+    return(out)
+  }
+  # Multiclass: per-row average across-class SD across base models + top-1 spread
+  M <- length(preds_list)
+  n <- nrow(preds_list[[1L]])
+  C <- ncol(preds_list[[1L]])
+  mean_m <- Reduce("+", preds_list) / M
+  var_acc <- matrix(0.0, nrow = n, ncol = C)
+  top1_mat <- matrix(0.0, nrow = n, ncol = M)
+  for (j in seq_len(M)) {
+    pj <- preds_list[[j]]
+    pj[!is.finite(pj)] <- 1.0 / C
+    var_acc <- var_acc + (pj - mean_m)^2
+    top1_mat[, j] <- pj[cbind(seq_len(n), max.col(pj, ties.method = "first"))]
+  }
+  avg_sd <- rowMeans(sqrt(pmax(0.0, var_acc / max(1.0, as.numeric(M - 1L)))))
+  t1_min <- do.call(pmin, lapply(seq_len(M), function(j) top1_mat[, j]))
+  t1_max <- do.call(pmax, lapply(seq_len(M), function(j) top1_mat[, j]))
+  cbind(ens_disagree_sd = avg_sd, ens_disagree_top1_range = t1_max - t1_min)
+}
+
 #' Build Feature Matrix for Residual Blender
 #'
 #' Extracts the union of active recipe features on \code{data}, sanitizes and
@@ -1139,7 +1558,8 @@
                                   active_recipes, data, target_col,
                                   task, metric, num_class = NULL, classes = NULL,
                                   stack_space = "prob",
-                                  residual_blender = c("none", "lm", "spline_lm"),
+                                  intercept = NULL,
+                                  residual_blender = c("none", "auto", "lm", "spline_lm"),
                                   fold_partition = NULL,
                                   active_cat_schemas = NULL,
                                   base_oof = NULL,
@@ -1153,11 +1573,14 @@
     return(NULL)
   }
 
+  is_auto_rb <- identical(residual_blender, "auto")
+  eff_mode <- if (is_auto_rb) "lm" else residual_blender
+
   n_y <- length(y_true)
   use_provided_oof <- !is.null(base_oof) &&
     (if (is.matrix(base_oof)) nrow(base_oof) == n_y && !any(!is.finite(base_oof)) else length(base_oof) == n_y && !any(!is.finite(base_oof)))
   if (!use_provided_oof) {
-    base_oof <- .blend_ensemble_preds(val_preds_list, weights, stack_space = stack_space)
+    base_oof <- .blend_ensemble_preds(val_preds_list, weights, stack_space = stack_space, intercept = intercept)
   }
   if (is.null(base_oof)) return(NULL)
 
@@ -1194,10 +1617,26 @@
     data = data,
     target_col = target_col,
     active_cat_schemas = active_cat_schemas,
-    mode = residual_blender
+    mode = eff_mode
   )
   if (is.null(design) || ncol(design$x) == 0L || nrow(design$x) != length(y_fit)) {
     return(NULL)
+  }
+
+  # Augment with base-model disagreement meta-features in "auto" mode
+  use_disagreement <- is_auto_rb && length(val_preds_list) >= 2L
+  x_fit <- design$x
+  if (isTRUE(use_disagreement)) {
+    dis_mat <- .build_disagreement_meta_features(val_preds_list, task = task, stack_space = stack_space)
+    if (!is.null(dis_mat) && nrow(dis_mat) == nrow(x_fit)) {
+      x_fit <- if (inherits(x_fit, "Matrix")) {
+        cbind(x_fit, Matrix::Matrix(dis_mat, sparse = TRUE))
+      } else {
+        cbind(x_fit, dis_mat)
+      }
+    } else {
+      use_disagreement <- FALSE
+    }
   }
 
   n_obs <- length(y_fit)
@@ -1212,7 +1651,7 @@
 
   fit <- tryCatch({
     glmnet::cv.glmnet(
-      x = design$x,
+      x = x_fit,
       y = y_fit,
       family = fam,
       alpha = 0,
@@ -1254,7 +1693,21 @@
 
   base_score <- eval_fn(y_true, base_oof)
   blend_score <- eval_fn(y_true, oof_pred)
-  if (!is.finite(blend_score) || blend_score <= base_score + 1e-6) {
+  min_gain <- if (is_auto_rb) 1e-5 else 1e-6
+  passes_fold_majority <- TRUE
+  if (is_auto_rb) {
+    u_f <- sort(unique(foldid))
+    if (length(u_f) >= 3L) {
+      f_wins <- sum(vapply(u_f, function(fk) {
+        idx_k <- which(foldid == fk)
+        pb <- if (is.matrix(base_oof)) base_oof[idx_k, , drop = FALSE] else base_oof[idx_k]
+        pr <- if (is.matrix(oof_pred)) oof_pred[idx_k, , drop = FALSE] else oof_pred[idx_k]
+        eval_fn(y_true[idx_k], pr) > eval_fn(y_true[idx_k], pb)
+      }, logical(1L)))
+      passes_fold_majority <- f_wins > (length(u_f) / 2.0)
+    }
+  }
+  if (!is.finite(blend_score) || blend_score <= base_score + min_gain || !passes_fold_majority) {
     if (verbose) {
       message(sprintf("  Residual blender (%s) did not improve OOF (%.4f <= %.4f); keeping base ensemble.",
                       residual_blender, blend_score, base_score))
@@ -1277,7 +1730,8 @@
       task = task,
       classes = if (task == "multiclass") levels(y_fit) else classes,
       stack_space = stack_space,
-      mode = residual_blender,
+      mode = eff_mode,
+      use_disagreement = isTRUE(use_disagreement),
       base_score = base_score,
       blender_score = blend_score,
       oof_preds = oof_pred
@@ -1290,7 +1744,7 @@
 #'
 #' @keywords internal
 #' @noRd
-.predict_residual_blender <- function(blender, base_preds, newdata) {
+.predict_residual_blender <- function(blender, base_preds, newdata, preds_list = NULL) {
   if (is.null(blender) || is.null(blender$fit)) return(base_preds)
 
   design <- .build_residual_design(
@@ -1302,6 +1756,21 @@
     fit_spec = blender$spec
   )
   if (is.null(design)) return(base_preds)
+
+  x_new <- design$x
+  if (isTRUE(blender$use_disagreement)) {
+    dis_new <- .build_disagreement_meta_features(
+      preds_list,
+      task = blender$task,
+      stack_space = blender$stack_space
+    )
+    if (is.null(dis_new) || nrow(dis_new) != nrow(x_new)) return(base_preds)
+    x_new <- if (inherits(x_new, "Matrix")) {
+      cbind(x_new, Matrix::Matrix(dis_new, sparse = TRUE))
+    } else {
+      cbind(x_new, dis_new)
+    }
+  }
 
   newoffset <- if (blender$task == "regression") {
     as.numeric(base_preds)
@@ -1316,7 +1785,7 @@
   pred <- tryCatch({
     stats::predict(
       blender$fit,
-      newx = design$x,
+      newx = x_new,
       s = "lambda.min",
       newoffset = newoffset,
       type = "response"
@@ -1327,7 +1796,7 @@
   if (blender$task == "multiclass") {
     p_mat <- pred[, , 1L, drop = TRUE]
     if (!is.matrix(p_mat)) {
-      p_mat <- matrix(p_mat, nrow = nrow(design$x), ncol = length(blender$classes))
+      p_mat <- matrix(p_mat, nrow = nrow(x_new), ncol = length(blender$classes))
     }
     return(format_multiclass_predictions(p_mat, blender$classes))
   }

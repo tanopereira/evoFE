@@ -8,7 +8,7 @@ ensemble_islands(
   recipe,
   data,
   target_col = NULL,
-  method = c("caruana", "stack", "laps", "equal"),
+  method = c("caruana", "stack", "ridge_stack", "laps", "equal", "auto"),
   caruana_rounds = 50,
   bag_samples = FALSE,
   sample_ratio = 0.8,
@@ -17,7 +17,7 @@ ensemble_islands(
   metric = NULL,
   rank_average = NULL,
   stack_space = c("prob", "logit", "auto"),
-  residual_blender = c("none", "lm", "spline_lm"),
+  residual_blender = c("none", "auto", "lm", "spline_lm"),
   bag_folds = NULL,
   seed = NULL,
   threads = NULL,
@@ -36,11 +36,14 @@ during evolution. Required for lazy final model training of surviving islands.}
 it is inferred from the recipe or data.}
 
 \item{method}{Character string. Ensembling strategy: \code{"caruana"} (greedy forward
-selection with replacement), \code{"stack"} (non-negative elastic-net stacking of
+selection with replacement), \code{"stack"} (non-negative simplex stacking of
 out-of-fold island predictions with an honest nested cross-validated performance
-estimate), \code{"laps"} (16-bagged look-ahead pair selection capped at 40 rounds),
-or \code{"equal"} (uniform weighting across all islands; aliases \code{"uniform"},
-\code{"average"}). Default: \code{"caruana"}.}
+estimate), \code{"ridge_stack"} (L2-regularized signed-weight + intercept meta-stacker
+shrunk toward uniform weights), \code{"laps"} (16-bagged look-ahead pair selection),
+\code{"equal"} (uniform weighting across all islands; aliases \code{"uniform"},
+\code{"average"}), or \code{"auto"} (honest nested-CV tournament across
+\code{"stack"}, \code{"ridge_stack"}, \code{"laps"}, and \code{"equal"}).
+Default: \code{"caruana"}.}
 
 \item{caruana_rounds}{Positive integer. Number of greedy selection rounds (default: 50).
 Only used when \code{method = "caruana"}.}
@@ -75,8 +78,9 @@ predictions: \code{"prob"} (default, linear probability averaging),
 
 \item{residual_blender}{Character string. Optional second-stage residual model
 fit on top of base ensemble out-of-fold margins: \code{"none"} (default),
-\code{"lm"} (ridge-regularized linear residual), or \code{"spline_lm"}
-(ridge-regularized B-spline residual).}
+\code{"auto"} (nested-CV gated ridge residual with base-model disagreement
+meta-features), \code{"lm"} (ridge-regularized linear residual), or
+\code{"spline_lm"} (ridge-regularized B-spline residual).}
 
 \item{bag_folds}{Logical or \code{NULL}. Whether to train and retain per-fold
 models (\code{fold_models}) during out-of-fold evaluation for bagged prediction.

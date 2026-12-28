@@ -272,6 +272,60 @@ is_tuned_evaluator <- function(evaluator) {
 #'
 #' @param evaluator Character name of evaluator or tuner.
 #' @param best_params Optional named list of pre-tuned hyperparameters.
+#' Clear Shadowed Evaluator Parameter Aliases
+#'
+#' When an override (such as a tuner proposal, winning \code{best_params}, or
+#' caller-supplied custom arguments) supplies one side of a parameter alias pair
+#' (e.g. \code{stage} vs \code{tabweave_stage}), remove the shadowed counterpart
+#' from \code{params} unless that counterpart was also present in
+#' \code{override_keys}.
+#' @keywords internal
+#' @noRd
+.strip_shadowed_evaluator_aliases <- function(params, override_keys) {
+  if (!is.list(params) || length(params) == 0L || length(override_keys) == 0L) {
+    return(params)
+  }
+  ok <- unique(as.character(override_keys))
+  clear_if_shadowed <- function(trigger_keys, shadowed_keys) {
+    if (any(trigger_keys %in% ok)) {
+      for (sk in shadowed_keys) {
+        if (!(sk %in% ok)) params[[sk]] <<- NULL
+      }
+    }
+  }
+  clear_if_shadowed("eta", "learning_rate")
+  clear_if_shadowed("learning_rate", "eta")
+  clear_if_shadowed("s", "lm_s")
+  clear_if_shadowed("lm_s", "s")
+  clear_if_shadowed("realmlp_lr", "lr")
+  clear_if_shadowed("tabm_lr", "lr")
+  clear_if_shadowed("lr", c("realmlp_lr", "tabm_lr"))
+  clear_if_shadowed("realmlp_wd", "weight_decay")
+  clear_if_shadowed("tabm_weight_decay", "weight_decay")
+  clear_if_shadowed("weight_decay", c("realmlp_wd", "tabm_weight_decay"))
+  clear_if_shadowed("realmlp_p_drop", c("p_drop", "dropout"))
+  clear_if_shadowed("p_drop", "realmlp_p_drop")
+  clear_if_shadowed("tabm_dropout", "dropout")
+  clear_if_shadowed("dropout", c("realmlp_p_drop", "tabm_dropout"))
+  clear_if_shadowed("realmlp_ls", "label_smoothing")
+  clear_if_shadowed("label_smoothing", "realmlp_ls")
+  clear_if_shadowed(c("realmlp_epochs", "tabm_epochs"), "epochs")
+  clear_if_shadowed("epochs", c("realmlp_epochs", "tabm_epochs"))
+  clear_if_shadowed("d_block", c("tabm_hidden_dim", "hidden_dim"))
+  clear_if_shadowed(c("tabm_hidden_dim", "hidden_dim"), "d_block")
+  clear_if_shadowed("k_ensemble", "tabm_k")
+  clear_if_shadowed("tabm_k", "k_ensemble")
+  clear_if_shadowed("n_blocks", "tabm_n_blocks")
+  clear_if_shadowed("tabm_n_blocks", "n_blocks")
+  clear_if_shadowed("d_embedding", "d_cat")
+  clear_if_shadowed("d_cat", "d_embedding")
+  clear_if_shadowed("n_rounds", "nrounds")
+  clear_if_shadowed("nrounds", "n_rounds")
+  clear_if_shadowed("stage", "tabweave_stage")
+  clear_if_shadowed("tabweave_stage", "stage")
+  params
+}
+
 #' @param extra_args List of additional arguments to pass to the evaluator.
 #' @param always_unwrap Logical. If TRUE, unwraps \code{evaluator} even when
 #'   \code{best_params} is empty (used for holdout and final full-data refits).
@@ -281,9 +335,14 @@ is_tuned_evaluator <- function(evaluator) {
 resolve_tuned_evaluator <- function(evaluator, best_params = NULL, extra_args = list(), always_unwrap = FALSE) {
   extra_args <- .expand_evaluator_extra_args(evaluator, as.list(extra_args))
   has_params <- !is.null(best_params) && length(best_params) > 0
+  if (has_params) {
+    bp <- as.list(best_params)
+    extra_args <- utils::modifyList(extra_args, bp)
+    extra_args <- .strip_shadowed_evaluator_aliases(extra_args, names(bp))
+  }
   list(
     evaluator = if (always_unwrap || has_params) unwrap_evaluator(evaluator) else evaluator,
-    extra_args = if (has_params) utils::modifyList(extra_args, as.list(best_params)) else extra_args
+    extra_args = extra_args
   )
 }
 
