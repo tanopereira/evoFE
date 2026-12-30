@@ -16,7 +16,9 @@ mutate(
   migrated_genes = list(),
   gene_migration_prob = 0.2,
   raw_toggle_prob = 0.15,
-  recalculate_mask_prob = 0.05
+  recalculate_mask_prob = 0.05,
+  transformer_bandit = NULL,
+  stagnation_ratio = 0
 )
 }
 \arguments{
@@ -51,6 +53,13 @@ mask rather than adding/modifying/removing a gene.  Default \code{0.15}.}
 \item{recalculate_mask_prob}{Numeric in \code{[0, 1]}. Probability that a
 mutation event completely recalculates the active raw feature mask from
 scratch using feature importances.  Default \code{0.05}.}
+
+\item{transformer_bandit}{Optional adaptive per-island transformer bandit state
+produced by \code{.init_transformer_bandit()}. When \code{NULL} (default),
+transformers are sampled uniformly.}
+
+\item{stagnation_ratio}{Numeric in \code{[0, 1]}. Current island stagnation ratio
+used to widen bandit exploration under stagnation. Default \code{0.0}.}
 }
 \value{
 An \code{evo_individual} with the mutation applied

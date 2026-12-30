@@ -2533,6 +2533,74 @@ test_that("TabWeave multi-seed bagging propagates seed/stage aliases and Stage 3
   expect_lte(length(mode_env$eval_n_cols) - n_calls_dec, 2L)
 })
 
+test_that("Batch 1: adaptive pure-fitness transformer bandit computes smart priors, learns without wall-time penalty, and runs end-to-end", {
+  withr::local_seed(1402)
+  n <- 120L
+  df_clean <- data.frame(
+    x_rep = sample(c(1.0, 2.0, 3.0, 4.0, 5.0), n, replace = TRUE),
+    x_skew = exp(stats::rnorm(n, sd = 1.5)),
+    cat_hc = factor(sample(paste0("lvl_", 1:20), n, replace = TRUE)),
+    y = stats::rbinom(n, 1L, 0.5)
+  )
+
+  # 1. Tree vs neural/linear priors and zero-NA / repeated-numeric / high-card data DNA
+  pr_tree <- evoFE:::.compute_data_transformer_priors(df_clean, target_col = "y", evaluator = "lightgbm")
+  pr_nn <- evoFE:::.compute_data_transformer_priors(df_clean, target_col = "y", evaluator = "realmlp")
+
+  expect_lt(pr_tree[["log"]], pr_tree[["groupby_mean"]])
+  expect_gt(pr_nn[["yeo_johnson"]], pr_tree[["yeo_johnson"]])
+  expect_lt(pr_tree[["is_na"]], 0.05)
+  expect_lt(pr_tree[["row_na_count"]], 0.05)
+  expect_gt(pr_tree[["numeric_freq"]], pr_tree[["add"]] * 0.9)
+  # Slow manifold ops are never penalized by wall-time in priors
+  expect_gt(pr_tree[["pacmap_genie"]], pr_tree[["log"]])
+
+  # With NAs present, is_na / row_na_count keep full prior weight
+  df_na <- df_clean
+  df_na$x_skew[1:10] <- NA_real_
+  pr_na <- evoFE:::.compute_data_transformer_priors(df_na, target_col = "y", evaluator = "lightgbm")
+  expect_gt(pr_na[["is_na"]], pr_tree[["is_na"]] * 10)
+
+  # 2. Pure-fitness bandit updates reward winning families and strips transient evo_mut_meta
+  bandit <- evoFE:::.init_transformer_bandit(df_clean, target_col = "y", evaluator = "lightgbm",
+                                             allowed_t = c("subtract", "divide", "log", "sqrt"))
+  ind_win <- create_individual(numeric_cols = c("x_rep", "x_skew"), categorical_cols = "cat_hc")
+  ind_win$fitness <- 0.85
+  attr(ind_win, "evo_mut_meta") <- list(op = "subtract", parent_fitness = 0.80, added_cols = "sub_1")
+
+  ind_lose <- create_individual(numeric_cols = c("x_rep", "x_skew"), categorical_cols = "cat_hc")
+  ind_lose$fitness <- 0.78
+  attr(ind_lose, "evo_mut_meta") <- list(op = "log", parent_fitness = 0.80, added_cols = "log_1")
+
+  up <- evoFE:::.update_transformer_bandit(bandit, list(ind_win, ind_lose))
+  expect_null(attr(up$pop[[1L]], "evo_mut_meta", exact = TRUE))
+  expect_null(attr(up$pop[[2L]], "evo_mut_meta", exact = TRUE))
+  expect_gt(up$bandit$op_rewards[["subtract"]], 0.5)
+  expect_equal(up$bandit$op_rewards[["log"]], 0.0)
+  expect_gt(up$bandit$fam_rewards[["binary_arith"]], up$bandit$fam_rewards[["unary_monotonic"]])
+
+  # 3. End-to-end multi-island evolve_features runs cleanly with per-island bandits & strips metadata
+  rec <- evolve_features(
+    data = df_clean,
+    target_col = "y",
+    task = "classification",
+    evaluator = c("lightgbm", "lm"),
+    allowed_transformers = c("add", "subtract", "log", "yeo_johnson", "groupby_mean", "frequency_encode"),
+    generations = 3L,
+    pop_size = 4L,
+    islands = 2L,
+    cv_folds = 2L,
+    threads = 1L,
+    seed = 1402L,
+    verbose = FALSE
+  )
+  expect_s3_class(rec, "evo_recipe")
+  expect_null(attr(rec$best_individual, "evo_mut_meta", exact = TRUE))
+  for (ib in rec$island_bests) {
+    expect_null(attr(ib, "evo_mut_meta", exact = TRUE))
+  }
+})
+
 
 
 

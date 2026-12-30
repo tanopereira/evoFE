@@ -20,6 +20,11 @@
 #' @param recalculate_mask_prob Numeric in \code{[0, 1]}. Probability that a
 #'   mutation event completely recalculates the active raw feature mask from
 #'   scratch using feature importances.  Default \code{0.05}.
+#' @param transformer_bandit Optional adaptive per-island transformer bandit state
+#'   produced by \code{.init_transformer_bandit()}. When \code{NULL} (default),
+#'   transformers are sampled uniformly.
+#' @param stagnation_ratio Numeric in \code{[0, 1]}. Current island stagnation ratio
+#'   used to widen bandit exploration under stagnation. Default \code{0.0}.
 #' @return An \code{evo_individual} with the mutation applied
 #'   (gene added, removed, or modified) and \code{fitness} reset
 #'   to \code{NA_real_}.
@@ -32,8 +37,10 @@
 #' mutated_ind <- mutate(ind)
 #' }
 #' @export
-mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeric(0), temperature = 1.0, task = "classification", tested_gene_outputs = NULL, allowed_transformers = NULL, migrated_genes = list(), gene_migration_prob = 0.2, raw_toggle_prob = 0.15, recalculate_mask_prob = 0.05) {
+mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeric(0), temperature = 1.0, task = "classification", tested_gene_outputs = NULL, allowed_transformers = NULL, migrated_genes = list(), gene_migration_prob = 0.2, raw_toggle_prob = 0.15, recalculate_mask_prob = 0.05, transformer_bandit = NULL, stagnation_ratio = 0.0) {
   if (length(ind$all_numeric_cols) == 0 && length(ind$all_categorical_cols) == 0 && length(ind$all_datetime_cols) == 0) return(ind)
+  orig_fitness <- if (!is.null(ind$fitness) && is.finite(ind$fitness)) as.numeric(ind$fitness) else NA_real_
+  mut_meta <- NULL
   
   if (!force_add) {
     r <- stats::runif(1)
@@ -420,6 +427,11 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       if (!conflict_found) {
         ind$genes <- cand_genes[kept_mask]
         ind$fitness <- NA_real_
+        mut_meta <- list(
+          op = t_name,
+          parent_fitness = orig_fitness,
+          added_cols = gene_to_mod$output_col
+        )
       } else {
         mut_type <- 3 # Conflict, fallback to add
       }
@@ -468,6 +480,11 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
         ind$genes <- c(ind$genes, bundle_new)
         ind$fitness <- NA_real_
         injected <- TRUE
+        mut_meta <- list(
+          op = g_mig$transformer_name,
+          parent_fitness = orig_fitness,
+          added_cols = vapply(bundle_new, function(gx) gx$output_col, character(1L))
+        )
         if (verbose) {
           message(sprintf("    [Mutation] Injected %d migrated gene(s) starting with %s (%s)",
                           length(bundle_new), bundle_new[[1L]]$output_col, gene_to_formula(bundle_new[[1L]])))
@@ -491,7 +508,11 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       
       max_add_attempts <- if (force_add) 25L else 5L
       for (add_attempt in seq_len(max_add_attempts)) {
-        t_name <- .sample_one(allowed_t)
+        t_name <- if (!is.null(transformer_bandit)) {
+          .sample_bandit_transformer(allowed_t, transformer_bandit, stagnation_ratio = stagnation_ratio)
+        } else {
+          .sample_one(allowed_t)
+        }
         t_def <- evo_transformers[[t_name]]
 
         req_unsup <- .requires_unsupervised_inputs(t_name) && length(tainted_cols) > 0L
@@ -656,6 +677,11 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
         }
         if (added_any) {
           ind$fitness <- NA_real_
+          mut_meta <- list(
+            op = t_name,
+            parent_fitness = orig_fitness,
+            added_cols = vapply(new_genes_to_add, function(gx) gx$output_col, character(1L))
+          )
           break
         }
       }
@@ -667,6 +693,9 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
   ind <- .ensure_min_active_mask(ind)
   if (is.na(ind$fitness)) {
     ind <- strip_loo_state(.clear_eval_artifacts(ind))
+  }
+  if (!is.null(transformer_bandit) && !is.null(mut_meta)) {
+    attr(ind, "evo_mut_meta") <- mut_meta
   }
   ind
 }

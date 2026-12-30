@@ -1070,6 +1070,54 @@ test_that("same-gene different-best_params portfolio members keep isolated pre-t
   expect_identical(ens$active_recipes[[2L]]$best_params, list(alpha = 0.9))
 })
 
+test_that("auto ensemble selection supports Hybrid D1+LAPS nested blend and formats print cleanly", {
+  withr::local_seed(1401)
+  n <- 300L
+  folds <- rep(1:5, length.out = n)
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  x3 <- stats::rnorm(n)
+  y <- as.integer(1.4 * x1 + 1.1 * x2 + 0.9 * x3 + stats::rnorm(n, sd = 0.6) > 0)
+
+  # Create 5 diverse models including near-duplicate cluster so D1 and LAPS differ
+  m1 <- stats::plogis(1.2 * x1 + 0.6 * x2 + stats::rnorm(n, sd = 0.35))
+  m2 <- stats::plogis(0.7 * x1 + 1.3 * x2 + stats::rnorm(n, sd = 0.35))
+  m3 <- stats::plogis(0.5 * x1 + 0.5 * x2 + 1.2 * x3 + stats::rnorm(n, sd = 0.35))
+  m4 <- stats::plogis(stats::qlogis(pmin(pmax(m1, 1e-4), 1 - 1e-4)) + stats::rnorm(n, sd = 0.03))
+  m5 <- stats::plogis(stats::qlogis(pmin(pmax(m1, 1e-4), 1 - 1e-4)) + stats::rnorm(n, sd = 0.03))
+  vp <- list(m1 = m1, m2 = m2, m3 = m3, m4 = m4, m5 = m5)
+
+  sel <- evoFE:::.select_nested_stage5_method(
+    y_true = y, val_preds_list = vp, task = "classification", metric = "auc",
+    fold_partition = folds, rank_average = TRUE, stack_space_opt = "prob",
+    seed = 1401L, threads = 1L
+  )
+  expect_true(sel$method %in% c("equal", "stack", "ridge_stack", "stack_laps", "laps"))
+  expect_true(is.finite(sel$nested_cv_fitness))
+  expect_equal(sum(sel$selection_res$weights), 1.0, tolerance = 1e-6)
+  expect_true(all(sel$selection_res$weights >= 0))
+
+  # Verify print.evo_ensemble & print.summary_evo_ensemble format stack_laps cleanly
+  fake_ens <- structure(
+    list(
+      method = "stack_laps",
+      evaluator = "lightgbm",
+      task = "classification",
+      metric = "auc",
+      rank_average = TRUE,
+      single_best_fitness = 0.85,
+      ensemble_val_fitness = 0.88,
+      stack_cv_fitness = 0.875,
+      weights = c(m1 = 0.5, m2 = 0.5),
+      active_recipes = list(m1 = list(genes = list()), m2 = list(genes = list()))
+    ),
+    class = "evo_ensemble"
+  )
+  expect_output(print(fake_ens), "Hybrid D1\\+LAPS")
+  expect_output(print(fake_ens), "Stack CV Fitness")
+  expect_output(print(summary(fake_ens)), "Hybrid D1\\+LAPS")
+})
+
 
 
 

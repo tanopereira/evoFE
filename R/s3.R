@@ -362,6 +362,8 @@ print.evo_ensemble <- function(x, ...) {
     "Stacked"
   } else if (method == "ridge_stack") {
     "Ridge-Stacked"
+  } else if (method == "stack_laps") {
+    "Hybrid D1+LAPS"
   } else if (method == "laps") {
     "LAPS"
   } else if (method %in% c("equal", "uniform", "average")) {
@@ -380,7 +382,7 @@ print.evo_ensemble <- function(x, ...) {
   }
   cat(sprintf("  Single Best Fitness:  %.4f\n", x$single_best_fitness))
   cat(sprintf("  Ensemble Fitness:     %.4f\n", x$ensemble_val_fitness))
-  if (method %in% c("stack", "ridge_stack") && !is.null(x$stack_cv_fitness)) {
+  if (method %in% c("stack", "ridge_stack", "stack_laps") && !is.null(x$stack_cv_fitness)) {
     cat(sprintf("  Stack CV Fitness:     %.4f  (honest nested estimate)\n", x$stack_cv_fitness))
   }
 
@@ -469,6 +471,8 @@ print.summary_evo_ensemble <- function(x, ...) {
     "Stacked"
   } else if (method == "ridge_stack") {
     "Ridge-Stacked"
+  } else if (method == "stack_laps") {
+    "Hybrid D1+LAPS"
   } else if (method == "laps") {
     "LAPS"
   } else if (method %in% c("equal", "uniform", "average")) {

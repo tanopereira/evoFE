@@ -206,6 +206,64 @@
       pooled_preds = laps_oof
     )
 
+    # Hybrid D1 + LAPS nested convex blend (S6E11 architecture; zero extra base fits)
+    if (n_cands >= 3L && !is.null(st_res$pooled_preds) &&
+        is.finite(st_res$stack_cv_fitness) && is.finite(laps_cv_sc)) {
+      lam_grid <- c(0.35, 0.50, 0.65, 0.80)
+      hyb_oof <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = ncol(preds_rank[[1L]])) else rep(NA_real_, n_obs)
+      st_oof_all <- st_res$pooled_preds
+      for (f in u_folds) {
+        tr <- which(folds != f)
+        te <- which(folds == f)
+        st_tr <- if (is_mat) st_oof_all[tr, , drop = FALSE] else st_oof_all[tr]
+        lp_tr <- if (is_mat) laps_oof[tr, , drop = FALSE] else laps_oof[tr]
+        y_tr <- if (is.matrix(y_true)) y_true[tr, , drop = FALSE] else y_true[tr]
+        best_lam <- 0.65
+        best_tr_sc <- -Inf
+        for (lam in lam_grid) {
+          bl_tr <- .blend_ensemble_preds(list(st_tr, lp_tr), c(lam, 1.0 - lam), stack_space = sp)
+          sc_tr <- eval_metric(y_tr, bl_tr)
+          if (is.finite(sc_tr) && sc_tr > best_tr_sc) {
+            best_tr_sc <- sc_tr
+            best_lam <- lam
+          }
+        }
+        st_te <- if (is_mat) st_oof_all[te, , drop = FALSE] else st_oof_all[te]
+        lp_te <- if (is_mat) laps_oof[te, , drop = FALSE] else laps_oof[te]
+        bl_te <- .blend_ensemble_preds(list(st_te, lp_te), c(best_lam, 1.0 - best_lam), stack_space = sp)
+        if (is_mat) hyb_oof[te, ] <- bl_te else hyb_oof[te] <- bl_te
+      }
+      hyb_cv_sc <- eval_metric(y_true, hyb_oof)
+      best_single_oof <- if (st_res$stack_cv_fitness >= laps_cv_sc) st_oof_all else laps_oof
+      best_single_sc <- max(st_res$stack_cv_fitness, laps_cv_sc)
+      fold_wins_hyb <- 0L
+      for (f in u_folds) {
+        te <- which(folds == f)
+        p_h_te <- if (is_mat) hyb_oof[te, , drop = FALSE] else hyb_oof[te]
+        p_s_te <- if (is_mat) best_single_oof[te, , drop = FALSE] else best_single_oof[te]
+        y_te <- if (is.matrix(y_true)) y_true[te, , drop = FALSE] else y_true[te]
+        if (eval_metric(y_te, p_h_te) > eval_metric(y_te, p_s_te) + 1e-12) {
+          fold_wins_hyb <- fold_wins_hyb + 1L
+        }
+      }
+      req_hyb_wins <- max(1L, as.integer(ceiling(0.6 * length(u_folds))))
+      if (is.finite(hyb_cv_sc) && hyb_cv_sc > best_single_sc + 1e-7 && fold_wins_hyb >= req_hyb_wins) {
+        rows_tbl[[length(rows_tbl) + 1L]] <- list(
+          method = "stack_laps",
+          stack_space = sp,
+          nested_cv_fitness = hyb_cv_sc
+        )
+        cand_res_list[[length(cand_res_list) + 1L]] <- list(
+          method_deferred = "stack_laps",
+          stack_space = sp,
+          stack_cv_fitness = hyb_cv_sc,
+          pooled_preds = hyb_oof,
+          st_res = st_res,
+          laps_oof = laps_oof
+        )
+      }
+    }
+
     w_eq <- stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_rank))
     eq_oof <- .blend_ensemble_preds(preds_rank, w_eq, stack_space = sp)
     eq_sc <- eval_metric(y_true, eq_oof)
@@ -263,8 +321,8 @@
     stringsAsFactors = FALSE
   )
 
-  # Tie-break within 1e-6 by simplicity: equal > stack > ridge_stack > laps, and default_space first
-  parsimony_rank <- c(equal = 4L, stack = 3L, ridge_stack = 2L, laps = 1L)
+  # Tie-break within 1e-6 by simplicity: equal > stack > ridge_stack > stack_laps > laps, and default_space first
+  parsimony_rank <- c(equal = 5L, stack = 4L, ridge_stack = 3L, stack_laps = 2L, laps = 1L)
   fin_idx <- which(is.finite(tbl$nested_cv_fitness))
   if (length(fin_idx) == 0L) {
     return(list(method = "stack", stack_space = default_space, nested_cv_fitness = NA_real_, table = tbl, selection_res = NULL))
@@ -306,6 +364,56 @@
       final_fitness = laps_full$final_fitness,
       stack_cv_fitness = picked_res$stack_cv_fitness,
       pooled_preds = picked_res$pooled_preds
+    )
+  } else if (!is.null(picked_res) && identical(picked_res$method_deferred, "stack_laps")) {
+    laps_full <- caruana_select(
+      y_true = y_true,
+      val_preds_list = preds_rank,
+      task = task,
+      metric = metric,
+      rounds = 16L,
+      patience = 6L,
+      bag_samples = TRUE,
+      bag_bags = if (n_obs > 5000L) 3L else 6L,
+      pair_lookahead = (n_cands <= 8L && n_obs <= 5000L),
+      seed = seed,
+      num_class = num_class,
+      rank_average = FALSE,
+      stack_space = picked_res$stack_space,
+      verbose = FALSE
+    )
+    lam_grid <- c(0.35, 0.50, 0.65, 0.80)
+    lam_full <- 0.65
+    best_full_sc <- -Inf
+    for (lam in lam_grid) {
+      bl_f <- .blend_ensemble_preds(
+        list(picked_res$st_res$pooled_preds, picked_res$laps_oof),
+        c(lam, 1.0 - lam),
+        stack_space = picked_res$stack_space
+      )
+      sc_f <- eval_metric(y_true, bl_f)
+      if (is.finite(sc_f) && sc_f > best_full_sc) {
+        best_full_sc <- sc_f
+        lam_full <- lam
+      }
+    }
+    w_st <- picked_res$st_res$weights
+    w_lp <- laps_full$weights[names(w_st)]
+    w_lp[is.na(w_lp)] <- 0.0
+    w_hyb <- lam_full * w_st + (1.0 - lam_full) * w_lp
+    w_hyb <- w_hyb / sum(w_hyb)
+    final_fit_hyb <- eval_metric(
+      y_true,
+      .blend_ensemble_preds(preds_rank, w_hyb, stack_space = picked_res$stack_space)
+    )
+    picked_res <- list(
+      weights = w_hyb,
+      intercept = NULL,
+      history = laps_full$history,
+      final_fitness = final_fit_hyb,
+      stack_cv_fitness = picked_res$stack_cv_fitness,
+      pooled_preds = picked_res$pooled_preds,
+      hybrid_lambda = lam_full
     )
   }
 
