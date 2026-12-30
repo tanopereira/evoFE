@@ -2873,6 +2873,32 @@ test_that("Batch 4: fold-local lgb_oof_encode, cross-family Stage 4 OOF seeds, a
   p_fresh <- predict_model(run_b4, te_dt[1:10, ], threads = 1L)
   expect_length(p_fresh, 10L)
   expect_true(all(is.finite(p_fresh)))
+
+  # 4. When tune_stage4 != "none", Stage 4 multi-view runner-up runs its own tuning (not unwrapped/copied)
+  if (requireNamespace("paradox", quietly = TRUE)) {
+    run_b4_tuned <- run_competition_pipeline(
+      train = tr_dt,
+      test = te_dt,
+      target_col = "y",
+      task = "classification",
+      metric = "auc",
+      preset = "fast",
+      preset_overrides = list(mbo_iters = 1L, mbo_init_design = 2L),
+      evaluators = "lm",
+      tune_stage4 = "mbo",
+      cv_folds = 2L,
+      stage3_dae = "all",
+      stage4_multi_view = "all",
+      stage4_oof_stack_features = "none",
+      threads = 1L,
+      seed = 1603L,
+      verbose = FALSE
+    )
+    expect_gte(length(run_b4_tuned$stage4_alt_recipes), 1L)
+    alt_rec <- run_b4_tuned$stage4_alt_recipes[[1L]]
+    expect_true(is_tuned_evaluator(alt_rec$evaluator))
+    expect_true(!is.null(alt_rec$best_individual$best_params))
+  }
 })
 
 test_that("Batch 5: C++ Swap-Noise DAE transformer, transductive Stage 3 DAE, and Stage 4.5 fold-honest pseudo-labeling work cleanly", {

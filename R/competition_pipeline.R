@@ -3797,21 +3797,17 @@ run_competition_pipeline <- function(
       s4_alt_common$data <- train_mega_alt
       s4_alt_common$seed_genes <- if (length(alt_seed_genes) > 0L) alt_seed_genes else NULL
       s4_alt_common$seed <- s4_seed + 5000L + idx
-      s4_alt_common$verbose <- FALSE
-      if (is_tuned_evaluator(s4_ev)) {
-        res_u_alt <- resolve_tuned_evaluator(s4_ev, rec_s1$best_individual$best_params, ev_evolve_args, always_unwrap = TRUE)
-        s4_alt_common$evaluator <- res_u_alt$evaluator
-        u_alt_map <- .map_evaluator_args_for_evolve(res_u_alt$extra_args)
-        for (uk in names(u_alt_map)) s4_alt_common[[uk]] <- u_alt_map[[uk]]
-        bp_alt_keys <- names(.map_evaluator_args_for_evolve(as.list(rec_s1$best_individual$best_params)))
-        s4_alt_common <- .strip_shadowed_evaluator_aliases(s4_alt_common, bp_alt_keys)
-        s4_alt_common$bhbo_keep_top_k <- NULL
-        s4_alt_common$mbo_iters <- NULL
-        s4_alt_common$mbo_init_design <- NULL
-      }
+      s4_alt_common$verbose <- verbose
       if (show_msg) {
-        message(sprintf("[Stage 4 Multi-View] Training runner-up '%s' view (%d cols) for '%s'...",
-                        alt_v$type, ncol(train_mega_alt) - 1L, ev))
+        if (is_tuned_evaluator(s4_ev)) {
+          mbo_trials_alt <- if (!is.null(ev_args$mbo_iters)) ev_args$mbo_iters else cfg$mbo_iters
+          tune_tag_alt <- if (grepl("tabarena", s4_ev)) "TabArena" else "MBO"
+          message(sprintf("[Stage 4 Multi-View] Tuning runner-up '%s' view (%d cols) for '%s' (%s, iters: %d)...",
+                          alt_v$type, ncol(train_mega_alt) - 1L, s4_ev, tune_tag_alt, mbo_trials_alt))
+        } else {
+          message(sprintf("[Stage 4 Multi-View] Training runner-up '%s' view (%d cols) for '%s'...",
+                          alt_v$type, ncol(train_mega_alt) - 1L, s4_ev))
+        }
       }
       rec_alt <- tryCatch(do.call(evolve_features, s4_alt_common), error = function(e) NULL)
       if (!is.null(rec_alt) && !is.null(rec_alt$best_individual$val_preds)) {
