@@ -247,7 +247,9 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
 #' @keywords internal
 #' @noRd
 .probe_evaluator_family_priors <- function(data, target_col, task, metric, evaluator,
-                                           allowed_t, threads = 1L, max_probe_sec = 6.0) {
+                                           allowed_t, threads = 1L, max_probe_sec = 6.0,
+                                           verbose = FALSE) {
+  show_msg <- isTRUE(verbose) || (is.numeric(verbose) && length(verbose) == 1L && is.finite(verbose) && verbose >= 1L)
   if (is.null(data) || is.null(target_col) || !(target_col %in% names(data))) return(NULL)
   n_all <- nrow(data)
   if (is.null(n_all) || n_all < 250L) return(NULL)
@@ -383,7 +385,15 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   t0 <- proc.time()[["elapsed"]]
   base_sc <- eval_probe_genes(list())
   t_base <- proc.time()[["elapsed"]] - t0
-  if (!is.finite(base_sc) || t_base > 2.5) return(NULL)
+  if (!is.finite(base_sc) || t_base > 2.5) {
+    if (show_msg && t_base > 2.5) {
+      message(sprintf(
+        "  [Prior Micro-Probe] '%s': baseline took %.2fs (>2.5s); keeping neutral Beta(1,1) family priors.",
+        probe_ev, t_base
+      ))
+    }
+    return(NULL)
+  }
 
   make_det_gene <- function(t_nm, cols, params_list = list()) {
     if (!(t_nm %in% resolved_t) || is.null(evo_transformers[[t_nm]])) return(NULL)
@@ -462,6 +472,21 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   fin_d <- deltas[is.finite(deltas)]
   if (length(fin_d) == 0L) return(NULL)
 
+  t_tot <- proc.time()[["elapsed"]] - t0
+  if (show_msg) {
+    ord_d <- sort(fin_d, decreasing = TRUE)
+    d_str <- paste(sprintf("%s(%+.4f)", names(ord_d), ord_d), collapse = ", ")
+    trunc_tag <- if (length(fin_d) < length(bundles)) {
+      sprintf(", %d/%d families within %.1fs cap", length(fin_d), length(bundles), max_probe_sec)
+    } else {
+      ""
+    }
+    message(sprintf(
+      "  [Prior Micro-Probe] '%s' (%d rows, base %.4f, %.2fs%s): %s",
+      probe_ev, n_p, base_sc, t_tot, trunc_tag, d_str
+    ))
+  }
+
   # Convert measured empirical deltas into weak conjugate Beta pseudo-observations (total weight 1.5/family)
   s_scale <- max(1e-4, if (length(fin_d) >= 2L) stats::sd(fin_d) else 0.0, max(abs(fin_d)) * 0.5)
   if (!is.finite(s_scale) || s_scale <= 0) s_scale <- 1e-3
@@ -473,8 +498,37 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     beta_add = stats::setNames(w_probe * (1.0 - p_fam), names(fin_d)),
     deltas = fin_d,
     base_score = base_sc,
-    n_probe_rows = n_p
+    n_probe_rows = n_p,
+    elapsed_sec = t_tot
   )
+}
+
+#' Format top transformer families by conjugate Beta posterior mean for concise logging
+#' @keywords internal
+#' @noRd
+.format_bandit_top_families <- function(bandit, top_n = 3L) {
+  if (is.null(bandit) || length(bandit$fam_alpha) == 0L) return("")
+  fa <- bandit$fam_alpha
+  fb <- bandit$fam_beta[names(fa)]
+  mu <- fa / pmax(1e-12, fa + fb)
+  mu <- mu[is.finite(mu)]
+  if (length(mu) == 0L) return("")
+  ord <- order(mu, decreasing = TRUE)
+  take <- ord[seq_len(min(as.integer(top_n), length(ord)))]
+  paste(sprintf("%s(%.2f)", names(mu)[take], mu[take]), collapse = ", ")
+}
+
+#' Format top C++ residual-guided gene proposals for concise logging
+#' @keywords internal
+#' @noRd
+.format_residual_proposals <- function(proposals, top_n = 3L) {
+  if (is.null(proposals) || length(proposals) == 0L) return("")
+  take <- seq_len(min(as.integer(top_n), length(proposals)))
+  parts <- vapply(take, function(i) {
+    p <- proposals[[i]]
+    sprintf("%s(%s): %.4f", p$op, paste(p$input_cols, collapse = ","), as.numeric(p$score))
+  }, character(1L))
+  paste(parts, collapse = ", ")
 }
 
 #' Compute hierarchical Beta-bandit posterior mean & SD for requested operators

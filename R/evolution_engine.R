@@ -287,6 +287,11 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
   best_fitness <- pop[[1]]$fitness
   if (verbose) message(sprintf("  Gen %d Best Fitness: %.4f", g, best_fitness))
   if (verbose) message(sprintf("  Gen %d Best Recipe: %s", g, individual_to_recipe_string(pop[[1]])))
+  if (verbose && !is.null(transformer_bandit) && is.finite(transformer_bandit$total_pulls) &&
+      transformer_bandit$total_pulls > 0) {
+    message(sprintf("  [Bandit] Top families (%.1f eff. pulls): %s",
+                    transformer_bandit$total_pulls, .format_bandit_top_families(transformer_bandit, 3L)))
+  }
 
   if (g == 1 || (!is.na(best_fitness) && (is.na(global_best_fitness) || best_fitness > global_best_fitness))) {
     global_best_fitness <- best_fitness
@@ -392,6 +397,10 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
         threads = threads
       )
     )
+    if (verbose && length(residual_cache$proposals) > 0L) {
+      message(sprintf("  [Residual Proposer] Refreshed %d proposals; top: %s",
+                      length(residual_cache$proposals), .format_residual_proposals(residual_cache$proposals, 3L)))
+    }
   }
 
   breed_res <- .breed_next_generation(
@@ -516,6 +525,11 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
     if (verbose) {
       message(sprintf("    [Island %d] Gen %d Best Fitness: %.4f", j, g, best_fitness_island))
       message(sprintf("    [Island %d] Gen %d Best Recipe: %s", j, g, individual_to_recipe_string(pop_list[[j]][[1]])))
+      if (!is.null(island_bandits) && length(island_bandits) >= j &&
+          is.finite(island_bandits[[j]]$total_pulls) && island_bandits[[j]]$total_pulls > 0) {
+        message(sprintf("    [Island %d Bandit] Top families (%.1f eff. pulls): %s",
+                        j, island_bandits[[j]]$total_pulls, .format_bandit_top_families(island_bandits[[j]], 3L)))
+      }
     }
 
     if (!is.na(best_fitness_island) && (is.na(island_best_fitness[j]) || best_fitness_island > island_best_fitness[j])) {
@@ -757,6 +771,11 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
           threads = threads
         )
       )
+      if (verbose && length(island_residual_caches[[j]]$proposals) > 0L) {
+        message(sprintf("    [Island %d Residual Proposer] Refreshed %d proposals; top: %s",
+                        j, length(island_residual_caches[[j]]$proposals),
+                        .format_residual_proposals(island_residual_caches[[j]]$proposals, 3L)))
+      }
     }
 
     breed_res <- .breed_next_generation(
@@ -844,7 +863,8 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
     probe_seed_1 <- if (can_probe_priors) {
       .probe_evaluator_family_priors(
         data = data, target_col = target_col, task = task, metric = metric,
-        evaluator = evaluator, allowed_t = allowed_transformers, threads = threads
+        evaluator = evaluator, allowed_t = allowed_transformers, threads = threads,
+        verbose = verbose
       )
     } else NULL
     transformer_bandit <- .init_transformer_bandit(
@@ -855,6 +875,14 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
       data_profile = shared_data_profile,
       probe_seed = probe_seed_1
     )
+    if (generations > 1L || pop_size > 1L) {
+      if (isTRUE(verbose) || (is.numeric(verbose) && length(verbose) == 1L && is.finite(verbose) && verbose >= 1L)) {
+        if (!isTRUE(shared_data_profile$has_na) &&
+            any(c("is_na", "row_na_count") %in% names(transformer_bandit$degen_mask))) {
+          message("  [Prior Gate] Dataset has 0 NAs; gating is_na/row_na_count to 0.01x.")
+        }
+      }
+    }
     residual_cache <- list(key = NULL, proposals = NULL)
 
     for (g in seq_len(generations)) {
@@ -959,7 +987,8 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
           probe_cache[[p_key]] <<- list(
             val = .probe_evaluator_family_priors(
               data = data, target_col = target_col, task = task, metric = metric,
-              evaluator = ev_j, allowed_t = at_j, threads = threads
+              evaluator = ev_j, allowed_t = at_j, threads = threads,
+              verbose = verbose
             )
           )
         }
@@ -974,6 +1003,14 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
         probe_seed = p_seed_j
       )
     })
+    if (generations > 1L || pop_size > 1L) {
+      if (isTRUE(verbose) || (is.numeric(verbose) && length(verbose) == 1L && is.finite(verbose) && verbose >= 1L)) {
+        if (!isTRUE(shared_data_profile$has_na) &&
+            any(vapply(island_bandits, function(b) any(c("is_na", "row_na_count") %in% names(b$degen_mask)), logical(1L)))) {
+          message("  [Prior Gate] Dataset has 0 NAs; gating is_na/row_na_count to 0.01x.")
+        }
+      }
+    }
     island_residual_caches <- lapply(seq_len(islands), function(x) list(key = NULL, proposals = NULL))
 
     global_best_fitness <- global_best_fitness_init

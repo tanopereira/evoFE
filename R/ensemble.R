@@ -1179,6 +1179,25 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
     selection_table <- auto_sel$table
     selection_res <- auto_sel$selection_res
     if (verbose) {
+      if (!is.null(selection_table) && nrow(selection_table) > 0L) {
+        fin_rows <- which(is.finite(selection_table$nested_cv_fitness))
+        if (length(fin_rows) > 0L) {
+          ord_r <- fin_rows[order(selection_table$nested_cv_fitness[fin_rows], decreasing = TRUE)]
+          show_r <- ord_r[seq_len(min(6L, length(ord_r)))]
+          tbl_parts <- vapply(show_r, function(ri) {
+            sprintf("%s[%s]: %.5f",
+                    selection_table$method[ri],
+                    selection_table$space_label[ri],
+                    selection_table$nested_cv_fitness[ri])
+          }, character(1L))
+          more_tag <- if (length(ord_r) > length(show_r)) sprintf(" (+%d more)", length(ord_r) - length(show_r)) else ""
+          message(sprintf("  [Auto Tournament] %s%s", paste(tbl_parts, collapse = " | "), more_tag))
+        }
+      }
+      if (length(pruned_candidates) > 0L) {
+        message(sprintf("  [Stage 5 LOMO] Pruned %d harmful/redundant candidate(s): %s",
+                        length(pruned_candidates), paste(pruned_candidates, collapse = ", ")))
+      }
       rk_tag <- if (isTRUE(rank_average)) " [rank]" else ""
       pr_tag <- if (length(pruned_candidates) > 0L) sprintf(" [pruned %d]", length(pruned_candidates)) else ""
       message(sprintf("  [Auto Select] Winner: %s (space = %s%s%s) -> Honest Nested CV: %.5f",
@@ -1340,7 +1359,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
 
   if (verbose) {
     message(sprintf("\nEnsemble Selection Complete: %d / %d island models active.", length(active_names), length(val_preds_list)))
-    if (method == "stack" && !is.null(selection_res$stack_cv_fitness)) {
+    if (!is.null(selection_res$stack_cv_fitness) && is.finite(selection_res$stack_cv_fitness)) {
       message(sprintf("  Single Best Fitness: %.4f  |  Ensemble Fitness: %.4f  |  Honest CV Fitness: %.4f",
                       single_best_fitness, selection_res$final_fitness, selection_res$stack_cv_fitness))
     } else {
@@ -1684,7 +1703,19 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       if (!is.null(calibrator$nested_score) && is.finite(calibrator$nested_score)) {
         honest_cv_fitness <- calibrator$nested_score
       }
+      if (verbose) {
+        if (!is.null(calibrator$nested_score) && is.finite(calibrator$nested_score) &&
+            !is.null(calibrator$nested_improvement) && is.finite(calibrator$nested_improvement)) {
+          message(sprintf("  [Stage 5 Calibrator] Applied %s calibration (Honest CV: %.5f -> %.5f, %+.5f).",
+                          calibrator$type, calibrator$nested_score - calibrator$nested_improvement,
+                          calibrator$nested_score, calibrator$nested_improvement))
+        } else {
+          message(sprintf("  [Stage 5 Calibrator] Applied %s post-calibration.", calibrator$type))
+        }
+      }
       calibrator$nested_oof <- NULL
+    } else if (verbose) {
+      message("  [Stage 5 Calibrator] Nested CV post-calibration did not improve metric; skipped.")
     }
   }
   if (!is.null(res_blender)) {

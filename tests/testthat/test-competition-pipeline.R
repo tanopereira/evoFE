@@ -3091,6 +3091,96 @@ test_that("Batch 6: residual cat-pair / num-cat scoring, row_zero_count / row_sk
   expect_true(all(is.finite(p_2b_fresh)))
 })
 
+test_that("verbose = TRUE logs all adaptive pipeline stages while verbose = FALSE stays silent and bit-identical", {
+  skip_if_not_installed("glmnet")
+  skip_if_not_installed("lightgbm")
+
+  set.seed(2026)
+  n_tr <- 260L
+  n_te <- 40L
+  mk_df <- function(n) {
+    x1 <- stats::rnorm(n)
+    x2 <- stats::rnorm(n)
+    x3 <- stats::rnorm(n)
+    x4 <- stats::rnorm(n)
+    g <- factor(sample(c("a", "b", "c"), n, replace = TRUE))
+    data.table::data.table(x1 = x1, x2 = x2, x3 = x3, x4 = x4, g = g)
+  }
+  tr <- mk_df(n_tr)
+  tr[, y := 1.4 * x1 - 1.1 * x2 + 2.0 * (x1 * x2) + 0.5 * (g == "a") + stats::rnorm(.N, sd = 0.3)]
+  te <- mk_df(n_te)
+
+  run_loud <- NULL
+  msgs_loud <- testthat::capture_messages({
+    run_loud <- run_competition_pipeline(
+      train = tr,
+      test = te,
+      target_col = "y",
+      task = "regression",
+      metric = "rmse",
+      preset = "fast",
+      evaluators = c("lm", "lightgbm"),
+      tune_stage4 = "none",
+      cv_folds = 3L,
+      stage3_dae = "all",
+      stage4_oof_stack_features = "all",
+      stage4_multi_view = "all",
+      stage5_residual_blender = "auto",
+      ensemble_residual_round = "all",
+      pseudo_label = "soft",
+      preset_overrides = list(s2_gen = 2L, s2_pop = 2L),
+      threads = 1L,
+      seed = 4242L,
+      verbose = TRUE
+    )
+  })
+  log_txt <- paste(msgs_loud, collapse = "\n")
+
+  expect_true(grepl("\\[Prior Micro-Probe\\]", log_txt))
+  expect_true(grepl("\\[Prior Gate\\]", log_txt))
+  expect_true(grepl("Bandit\\] Top families", log_txt))
+  expect_true(grepl("Residual Proposer\\] Refreshed", log_txt))
+  expect_true(grepl("\\[Stage 3 DAE\\] Fitting Swap-Noise DAE", log_txt))
+  expect_true(grepl("\\[Stage 3 DAE\\] Appended", log_txt))
+  expect_true(grepl("\\[Stage 3 View Tournament\\] Screening", log_txt))
+  expect_true(grepl("\\[Stage 3 LOFO\\]", log_txt))
+  expect_true(grepl("\\[Stage 3 Confirm\\]", log_txt))
+  expect_true(grepl("\\[Stage 4 Cross-Family OOF\\]", log_txt))
+  expect_true(grepl("\\[Auto Tournament\\]", log_txt))
+  expect_true(grepl("\\[Auto Select\\] Winner:", log_txt))
+  expect_true(grepl("\\[Residual Blender\\]", log_txt))
+  expect_true(grepl("\\[Stage 5 Calibrator\\]", log_txt))
+  expect_true(grepl("\\[Stage 2b Ensemble-Residual\\]", log_txt))
+  expect_true(grepl("\\[Stage 4.5 Pseudo-Label\\]", log_txt))
+
+  run_quiet <- NULL
+  msgs_quiet <- testthat::capture_messages({
+    run_quiet <- run_competition_pipeline(
+      train = tr,
+      test = te,
+      target_col = "y",
+      task = "regression",
+      metric = "rmse",
+      preset = "fast",
+      evaluators = c("lm", "lightgbm"),
+      tune_stage4 = "none",
+      cv_folds = 3L,
+      stage3_dae = "all",
+      stage4_oof_stack_features = "all",
+      stage4_multi_view = "all",
+      stage5_residual_blender = "auto",
+      ensemble_residual_round = "all",
+      pseudo_label = "soft",
+      preset_overrides = list(s2_gen = 2L, s2_pop = 2L),
+      threads = 1L,
+      seed = 4242L,
+      verbose = FALSE
+    )
+  })
+  expect_length(msgs_quiet, 0L)
+  expect_equal(run_loud$predictions, run_quiet$predictions, tolerance = 1e-12)
+})
+
 
 
 

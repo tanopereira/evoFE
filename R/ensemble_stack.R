@@ -1808,6 +1808,8 @@
   best_oof <- NULL
   best_fit <- NULL
   best_gbm <- NULL
+  sc_lm_tried <- NA_real_
+  sc_gbm_tried <- NA_real_
 
   if (!is_gbm_only && requireNamespace("glmnet", quietly = TRUE)) {
     fit <- tryCatch({
@@ -1838,6 +1840,7 @@
         fit$glmnet.fit$call <- call("glmnet", alpha = 0)
       }
       sc_lm <- eval_fn(y_true, oof_pred)
+      sc_lm_tried <- sc_lm
       if (check_passes(oof_pred, sc_lm)) {
         best_kind <- eff_mode
         best_score <- sc_lm
@@ -1860,6 +1863,9 @@
       eval_fn = eval_fn,
       threads = threads
     )
+    if (!is.null(gbm_res) && is.finite(gbm_res$score)) {
+      sc_gbm_tried <- gbm_res$score
+    }
     if (!is.null(gbm_res) && check_passes(gbm_res$oof_pred, gbm_res$score) &&
         gbm_res$score > best_score + 1e-6) {
       best_kind <- "gbm"
@@ -1870,17 +1876,23 @@
     }
   }
 
+  cand_parts <- c(
+    if (is.finite(sc_lm_tried)) sprintf("%s: %.5f", eff_mode, sc_lm_tried),
+    if (is.finite(sc_gbm_tried)) sprintf("gbm: %.5f", sc_gbm_tried)
+  )
+  cand_str <- if (length(cand_parts) > 0L) paste0(" [", paste(cand_parts, collapse = " | "), "]") else ""
+
   if (is.null(best_kind)) {
     if (verbose) {
-      message(sprintf("  Residual blender (%s) did not improve OOF (base: %.4f); keeping base ensemble.",
-                      residual_blender, base_score))
+      message(sprintf("  [Residual Blender] (%s) did not improve OOF (base: %.5f%s); keeping base ensemble.",
+                      residual_blender, base_score, cand_str))
     }
     return(NULL)
   }
 
   if (verbose) {
-    message(sprintf("  Residual blender (%s -> %s) improved OOF: %.4f -> %.4f",
-                    residual_blender, best_kind, base_score, best_score))
+    message(sprintf("  [Residual Blender] (%s -> %s) improved OOF: %.5f -> %.5f%s",
+                    residual_blender, best_kind, base_score, best_score, cand_str))
   }
 
   structure(

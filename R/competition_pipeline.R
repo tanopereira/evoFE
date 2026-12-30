@@ -1449,6 +1449,13 @@
     want_prune <- !(n_cross_avail <= 1L && length(available_cols) <= 6L) &&
       length(available_cols) > 3L
 
+    if (show_msg) {
+      message(sprintf(
+        "[Stage 3 View Tournament] Screening '%s' (%d mega cols, %d own cols, %d raw cols)...",
+        ev, length(available_cols), length(own_cols), length(raw_view_cols)
+      ))
+    }
+
     # Stage A: screen all views on Fold 1 (reusing mega importances)
     res_mega <- .eval_view_cols(
       available_cols, base_ev, ev_fast_evolve_args,
@@ -1639,6 +1646,12 @@
         )
         dropped_lofo <- character(0L)
         min_cols_floor <- max(2L, length(ev_req_cols))
+        if (show_msg && length(lofo_blocks) > 0L) {
+          message(sprintf(
+            "  [Stage 3 LOFO] '%s': probing %d engineered block(s) from '%s' (%d cols, base: %.5f)...",
+            ev, length(lofo_blocks), best_eng_start$type, best_eng_start$n_cols, best_eng_start$score
+          ))
+        }
         for (blk in lofo_blocks) {
           blk_active <- intersect(blk, cur_cols)
           if (length(blk_active) == 0L) next
@@ -1656,6 +1669,21 @@
             cur_fm <- eval_d$fold_metrics
             cur_sg <- eval_d$seed_genes
             dropped_lofo <- c(dropped_lofo, blk_active)
+          }
+        }
+        if (show_msg && length(lofo_blocks) > 0L) {
+          if (length(dropped_lofo) > 0L) {
+            drop_prev <- paste(utils::head(dropped_lofo, 4L), collapse = ", ")
+            if (length(dropped_lofo) > 4L) drop_prev <- paste0(drop_prev, ", ...")
+            message(sprintf(
+              "  [Stage 3 LOFO] '%s': dropped %d col(s) [%s] -> %d cols (%.5f, %+.5f).",
+              ev, length(dropped_lofo), drop_prev, length(cur_cols), cur_score, cur_score - best_eng_start$score
+            ))
+          } else {
+            message(sprintf(
+              "  [Stage 3 LOFO] '%s': kept all %d cols (no harmful/redundant blocks found).",
+              ev, best_eng_start$n_cols
+            ))
           }
         }
         if (length(dropped_lofo) > 0L) {
@@ -1703,6 +1731,14 @@
           extra_offsets <- 1L
           if (!is_heavy_ev && max_cf >= 3L && length(u_vfolds) >= 4L) {
             extra_offsets <- c(1L, 2L)
+          }
+
+          if (show_msg) {
+            message(sprintf(
+              "  [Stage 3 Confirm] '%s': confirming %d finalist(s) (%s) across %d folds...",
+              ev, length(finalist_idx), paste(names(candidates)[finalist_idx], collapse = ", "),
+              1L + length(extra_offsets)
+            ))
           }
 
           confirmed_pool <- vector("list", length(finalist_idx))
@@ -1951,7 +1987,12 @@
     top_k = 16L,
     min_score = 1e-4
   )
-  if (is.null(props) || length(props) == 0L) return(NULL)
+  if (is.null(props) || length(props) == 0L) {
+    if (verbose) {
+      message("[Stage 2b Ensemble-Residual] No residual interactions cleared threshold; skipped.")
+    }
+    return(NULL)
+  }
 
   # Materialize up to 6 strictly unsupervised/stateless residual-explaining genes (zero target leakage)
   safe_ops <- c(
@@ -2002,7 +2043,12 @@
     fitted_genes[[length(fitted_genes) + 1L]] <- g
   }
 
-  if (length(fitted_genes) == 0L) return(NULL)
+  if (length(fitted_genes) == 0L) {
+    if (verbose) {
+      message("[Stage 2b Ensemble-Residual] No new unsupervised residual features qualified; skipped.")
+    }
+    return(NULL)
+  }
   new_cols <- vapply(fitted_genes, function(g) g$output_col, character(1L))
   if (verbose) {
     message(sprintf("[Stage 2b Ensemble-Residual] Discovered %d targeted residual feature(s): %s",
@@ -2145,7 +2191,10 @@
   }
   p_vec <- as.numeric(test_preds)
   fin_p <- which(is.finite(p_vec))
-  if (length(fin_p) < 10L) return(list())
+  if (length(fin_p) < 10L) {
+    if (verbose) message("[Stage 4.5 Pseudo-Label] Insufficient finite test predictions; skipped.")
+    return(list())
+  }
 
   # Select confident pseudo-labeled test subset
   max_pl_rows <- min(length(fin_p), max(20L, as.integer(floor(0.5 * nrow(train_mega)))))
@@ -2153,7 +2202,10 @@
     hi_conf <- fin_p[p_vec[fin_p] <= 0.15 | p_vec[fin_p] >= 0.85]
     if (length(hi_conf) < 10L) {
       # Fallback to top/bottom 15% confidence tails if predictions are well spread
-      if ((max(p_vec[fin_p]) - min(p_vec[fin_p])) < 0.20) return(list())
+      if ((max(p_vec[fin_p]) - min(p_vec[fin_p])) < 0.20) {
+        if (verbose) message("[Stage 4.5 Pseudo-Label] Test predictions lack confidence spread; skipped.")
+        return(list())
+      }
       ord_c <- fin_p[order(abs(p_vec[fin_p] - 0.5), decreasing = TRUE)]
       hi_conf <- ord_c[seq_len(min(length(ord_c), max(10L, as.integer(ceiling(0.30 * length(fin_p))))))]
     }
@@ -2162,7 +2214,10 @@
       hi_conf <- ord_c[seq_len(max_pl_rows)]
     }
     y_pl_bin <- as.integer(p_vec[hi_conf] >= 0.5)
-    if (length(unique(y_pl_bin)) < 2L) return(list())
+    if (length(unique(y_pl_bin)) < 2L) {
+      if (verbose) message("[Stage 4.5 Pseudo-Label] High-confidence test rows collapsed to one class; skipped.")
+      return(list())
+    }
     y_tr_ref <- train_mega[[target_col]]
     y_pl <- if (is.factor(y_tr_ref)) {
       lv <- levels(y_tr_ref)
@@ -2182,7 +2237,10 @@
     y_pl <- p_vec[sel_idx]
   }
 
-  if (length(sel_idx) < 10L) return(list())
+  if (length(sel_idx) < 10L) {
+    if (verbose) message("[Stage 4.5 Pseudo-Label] Insufficient high-confidence test rows; skipped.")
+    return(list())
+  }
   pseudo_base <- shallow_copy_dt(test_mega[sel_idx, ])
   pseudo_base[[target_col]] <- y_pl
 
@@ -2190,6 +2248,13 @@
   k_folds <- length(u_folds)
   if (k_folds < 2L) return(list())
   req_wins <- max(2L, as.integer(ceiling(0.6 * k_folds)))
+
+  if (verbose) {
+    message(sprintf(
+      "[Stage 4.5 Pseudo-Label] Selected %d high-confidence test rows; fold-honest retraining %d evaluator(s) across %d folds...",
+      length(sel_idx), length(active_evaluators), k_folds
+    ))
+  }
 
   y_real_raw <- train_mega[[target_col]]
   y_real_eval <- if (identical(task, "classification")) encode_binary_target(y_real_raw) else as.numeric(y_real_raw)
@@ -3487,6 +3552,11 @@ run_competition_pipeline <- function(
   stage3_dae_spec <- NULL
   stage3_dae_sib_map <- NULL
   if (isTRUE(use_s3_dae)) {
+    tr_tag <- if (isTRUE(use_transductive)) "transductively on train + test" else "on train"
+    t_dae_start <- proc.time()[["elapsed"]]
+    if (show_msg) {
+      message(sprintf("[Stage 3 DAE] Fitting Swap-Noise DAE (%s)...", tr_tag))
+    }
     dae_res <- .fit_stage3_transductive_dae(
       train_dt = train_dt,
       test_dt = test_dt,
@@ -3505,10 +3575,14 @@ run_competition_pipeline <- function(
       stage3_dae_spec <- dae_res$spec
       stage3_dae_sib_map <- dae_res$sibling_map
       if (show_msg) {
-        tr_tag <- if (isTRUE(use_transductive)) "transductively on train + test" else "on train"
-        message(sprintf("[Stage 3 DAE] Appended %d Swap-Noise DAE features (%s).",
-                        length(dae_res$out_cols), tr_tag))
+        t_dae_sec <- proc.time()[["elapsed"]] - t_dae_start
+        fl <- dae_res$spec$model$final_loss
+        loss_str <- if (!is.null(fl) && is.finite(fl)) sprintf(", loss: %.4f", fl) else ""
+        message(sprintf("[Stage 3 DAE] Appended %d Swap-Noise DAE features (%s%s, %.2fs).",
+                        length(dae_res$out_cols), tr_tag, loss_str, t_dae_sec))
       }
+    } else if (show_msg) {
+      message("[Stage 3 DAE] Skipped (insufficient numeric columns or rows).")
     }
   }
 
@@ -3633,6 +3707,7 @@ run_competition_pipeline <- function(
     } else {
       NULL
     }
+    cf_seeds <- list()
     if (isTRUE(use_s4_oof_stack)) {
       cf_seeds <- .build_stage4_cross_family_seeds(
         train_mega_ev = train_mega_ev,
@@ -3665,6 +3740,13 @@ run_competition_pipeline <- function(
       } else {
         message(sprintf("[Stage 4] High-capacity %d-fold retraining for '%s' (%s view, %d cols%s)...",
                         cv_folds, s4_ev, stage3_view_types[[ev]], ncol(train_mega_ev) - 1L, seed_tag))
+      }
+      if (length(cf_seeds) > 0L) {
+        cf_g <- cf_seeds[[1L]]
+        message(sprintf(
+          "  [Stage 4 Cross-Family OOF] '%s': injecting fold-local '%s' (%d numeric inputs).",
+          ev, cf_g$transformer_name, length(cf_g$input_cols)
+        ))
       }
     }
     s4_common <- list(
@@ -3756,6 +3838,22 @@ run_competition_pipeline <- function(
         classes = rec_s1$classes,
         threads = threads
       )
+      if (show_msg) {
+        s1_f <- if (!is.null(rec_s1$best_individual$raw_fitness) && is.finite(rec_s1$best_individual$raw_fitness)) {
+          rec_s1$best_individual$raw_fitness
+        } else {
+          rec_s1$best_individual$fitness
+        }
+        ms_f <- if (!is.null(stage4_recipes[[ev]]$best_individual$raw_fitness) && is.finite(stage4_recipes[[ev]]$best_individual$raw_fitness)) {
+          stage4_recipes[[ev]]$best_individual$raw_fitness
+        } else {
+          stage4_recipes[[ev]]$best_individual$fitness
+        }
+        if (is.finite(s1_f) && is.finite(ms_f)) {
+          message(sprintf("  [Stage 4 Multi-Seed] '%s': bagged %d seeds -> CV: %.5f (seed 1: %.5f, %+.5f).",
+                          ev, n_seeds_ev, ms_f, s1_f, ms_f - s1_f))
+        }
+      }
     } else {
       stage4_recipes[[ev]] <- rec_s1
     }
@@ -3777,6 +3875,7 @@ run_competition_pipeline <- function(
       } else {
         NULL
       }
+      cf_alt <- list()
       if (isTRUE(use_s4_oof_stack)) {
         cf_alt <- .build_stage4_cross_family_seeds(
           train_mega_ev = train_mega_alt,
@@ -3807,6 +3906,13 @@ run_competition_pipeline <- function(
         } else {
           message(sprintf("[Stage 4 Multi-View] Training runner-up '%s' view (%d cols) for '%s'...",
                           alt_v$type, ncol(train_mega_alt) - 1L, s4_ev))
+        }
+        if (length(cf_alt) > 0L) {
+          cf_g <- cf_alt[[1L]]
+          message(sprintf(
+            "  [Stage 4 Cross-Family OOF] '%s' (%s view): injecting fold-local '%s' (%d numeric inputs).",
+            ev, alt_v$type, cf_g$transformer_name, length(cf_g$input_cols)
+          ))
         }
       }
       rec_alt <- tryCatch(do.call(evolve_features, s4_alt_common), error = function(e) NULL)
@@ -3948,6 +4054,16 @@ run_competition_pipeline <- function(
         if (!is.null(cal_s1$nested_score) && is.finite(cal_s1$nested_score)) {
           s5_nested_cv <- cal_s1$nested_score
         }
+        if (show_msg) {
+          if (!is.null(cal_s1$nested_score) && is.finite(cal_s1$nested_score) &&
+              !is.null(cal_s1$nested_improvement) && is.finite(cal_s1$nested_improvement)) {
+            message(sprintf("  [Stage 5 Calibrator] Applied %s calibration (Honest CV: %.5f -> %.5f, %+.5f).",
+                            cal_s1$type, cal_s1$nested_score - cal_s1$nested_improvement,
+                            cal_s1$nested_score, cal_s1$nested_improvement))
+          } else {
+            message(sprintf("  [Stage 5 Calibrator] Applied %s post-calibration.", cal_s1$type))
+          }
+        }
         cal_s1$nested_oof <- NULL
         final_model$calibrator <- cal_s1
       }
@@ -3959,6 +4075,9 @@ run_competition_pipeline <- function(
   use_stage2b <- identical(ensemble_residual_round, "all") ||
     (identical(ensemble_residual_round, "auto") && isTRUE(cfg$s2b_ensemble_residual) && length(active_evaluators) >= 2L)
   if (isTRUE(use_stage2b)) {
+    if (show_msg) {
+      message("[Stage 2b Ensemble-Residual] Scanning Stage 5 OOF residuals for missed feature interactions...")
+    }
     pre_2b_oof <- if (inherits(final_model, "evo_ensemble")) {
       final_model$oof_predictions
     } else if (!is.null(final_model$oof_predictions)) {
