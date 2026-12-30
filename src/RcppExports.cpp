@@ -427,6 +427,30 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// rcpp_fused_row_zero_count
+NumericVector rcpp_fused_row_zero_count(List cols, int threads);
+RcppExport SEXP _evoFE_rcpp_fused_row_zero_count(SEXP colsSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type cols(colsSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_fused_row_zero_count(cols, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_fused_row_skew
+NumericVector rcpp_fused_row_skew(List cols, int threads);
+RcppExport SEXP _evoFE_rcpp_fused_row_skew(SEXP colsSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type cols(colsSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_fused_row_skew(cols, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // rcpp_fused_geometric_mean
 NumericVector rcpp_fused_geometric_mean(List cols, double eps, int threads);
 RcppExport SEXP _evoFE_rcpp_fused_geometric_mean(SEXP colsSEXP, SEXP epsSEXP, SEXP threadsSEXP) {
@@ -626,6 +650,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_evoFE_rcpp_fused_row_min", (DL_FUNC) &_evoFE_rcpp_fused_row_min, 2},
     {"_evoFE_rcpp_fused_row_max", (DL_FUNC) &_evoFE_rcpp_fused_row_max, 2},
     {"_evoFE_rcpp_fused_row_sd", (DL_FUNC) &_evoFE_rcpp_fused_row_sd, 2},
+    {"_evoFE_rcpp_fused_row_zero_count", (DL_FUNC) &_evoFE_rcpp_fused_row_zero_count, 2},
+    {"_evoFE_rcpp_fused_row_skew", (DL_FUNC) &_evoFE_rcpp_fused_row_skew, 2},
     {"_evoFE_rcpp_fused_geometric_mean", (DL_FUNC) &_evoFE_rcpp_fused_geometric_mean, 3},
     {"_evoFE_rcpp_fused_harmonic_mean", (DL_FUNC) &_evoFE_rcpp_fused_harmonic_mean, 3},
     {"_evoFE_rcpp_fused_pythagorean_imbalance", (DL_FUNC) &_evoFE_rcpp_fused_pythagorean_imbalance, 3},

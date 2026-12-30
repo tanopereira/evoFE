@@ -2,7 +2,7 @@
   "genie", "genie_centroid_dist", "lumbermark", "lumbermark_centroid_dist",
   "mst_score", "deadwood", "umap", "pacmap", "random_projection", "truncated_svd",
   "pca", "umap_genie", "umap_lumbermark", "pacmap_genie", "pacmap_lumbermark",
-  "claris", "claris_score", "dae_embed", "mca", "famd", "between_group_pca"
+  "claris", "claris_score", "dae_embed", "mahalanobis_dist", "mca", "famd", "between_group_pca"
 )
 
 #' Check whether a transformer requires untainted (unsupervised) inputs
@@ -36,7 +36,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
         "add", "subtract", "multiply", "divide",
         "log", "signed_log", "sqrt", "reciprocal", "power", "displaced_log", "fourier_basis",
         "normalized_difference", "frequency_encode", "numeric_freq", "pair_freq_encode",
-        "row_min", "row_max", "row_sd", "row_na_count", "is_na",
+        "row_min", "row_max", "row_sd", "row_na_count", "row_zero_count", "row_skew", "is_na",
         "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance",
         "one_hot_encode", "target_encode", "pooled_target_encode", "target_sd_encode", "target_encode_multiclass",
         "numeric_target_encode", "pair_target_encode",
@@ -54,7 +54,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
         "robust_scale", "smooth_clip", "yeo_johnson", "box_cox", "fourier_basis",
         "add", "subtract", "multiply", "divide",
         "normalized_difference", "log_ratio",
-        "row_min", "row_max", "row_sd", "row_na_count", "is_na",
+        "row_min", "row_max", "row_sd", "row_na_count", "row_zero_count", "row_skew", "is_na",
         "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance",
         "target_encode", "pooled_target_encode", "target_sd_encode", "target_encode_multiclass", "woe_encode",
         "frequency_encode", "numeric_freq", "pair_freq_encode",
@@ -97,7 +97,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
       "add", "subtract", "multiply", "divide", "normalized_difference", "log_ratio"
     ),
     row_agg = c(
-      "row_min", "row_max", "row_sd", "row_na_count", "is_na",
+      "row_min", "row_max", "row_sd", "row_na_count", "row_zero_count", "row_skew", "is_na",
       "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance"
     ),
     digit_freq = c(
@@ -125,7 +125,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
       "mst_score", "genie", "umap_genie", "umap_lumbermark",
       "pacmap_genie", "pacmap_lumbermark", "claris", "claris_score",
       "lumbermark", "deadwood", "genie_centroid_dist", "lumbermark_centroid_dist",
-      "umap", "pacmap", "dae_embed"
+      "umap", "pacmap", "dae_embed", "mahalanobis_dist"
     ),
     cat_text = c(
       "one_hot_encode", "concat", "feature_hash",
@@ -572,14 +572,20 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     c1 <- raw_res$col1[i]
     c2 <- raw_res$col2[i]
     is_cat1 <- isTRUE(raw_res$col1_is_cat[i])
+    is_cat2 <- !is.null(raw_res$col2_is_cat) && isTRUE(raw_res$col2_is_cat[i])
     sc <- raw_res$score[i]
     if (!is.finite(sc) || sc <= 0.0) next
 
     cols_i <- if (is_cat1) {
       if (c1 < 1L || c1 > length(kept_cat)) next
       if (c2 > 0L) {
-        if (c2 > length(cand_num)) next
-        c(kept_cat[c1], cand_num[c2])
+        if (is_cat2) {
+          if (c2 > length(kept_cat)) next
+          c(kept_cat[c1], kept_cat[c2])
+        } else {
+          if (c2 > length(cand_num)) next
+          c(kept_cat[c1], cand_num[c2])
+        }
       } else {
         kept_cat[c1]
       }
@@ -600,6 +606,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
       op = op_i,
       input_cols = cols_i,
       col1_is_cat = is_cat1,
+      col2_is_cat = is_cat2,
       score = sc
     )
   }
@@ -634,19 +641,29 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   } else {
     c("target_encode", "frequency_encode")
   }
-  cat_allowed <- intersect(cat_pref, allowed_t)
-  best_cat_op <- NULL
-  if (length(cat_allowed) > 0L) {
-    if (!is.null(transformer_bandit) && length(cat_allowed) > 1L) {
-      op_p <- unname(transformer_bandit$op_pulls[cat_allowed]); op_p[is.na(op_p)] <- 0.0
-      op_r <- unname(transformer_bandit$op_rewards[cat_allowed]); op_r[is.na(op_r)] <- 0.0
-      pr <- unname(transformer_bandit$prior_w[cat_allowed]); pr[is.na(pr) | pr <= 0] <- 1.0
+  pick_best_allowed <- function(pref_ops) {
+    al <- intersect(pref_ops, allowed_t)
+    if (length(al) == 0L) return(NULL)
+    if (!is.null(transformer_bandit) && length(al) > 1L) {
+      op_p <- unname(transformer_bandit$op_pulls[al]); op_p[is.na(op_p)] <- 0.0
+      op_r <- unname(transformer_bandit$op_rewards[al]); op_r[is.na(op_r)] <- 0.0
+      pr <- unname(transformer_bandit$prior_w[al]); pr[is.na(pr) | pr <= 0] <- 1.0
       mu <- pr * ((op_r + 1.0) / (op_p + 2.0))
-      best_cat_op <- cat_allowed[which.max(mu)]
-    } else {
-      best_cat_op <- cat_allowed[1L]
+      return(al[which.max(mu)])
     }
+    al[1L]
   }
+  best_cat_op <- pick_best_allowed(cat_pref)
+  best_cat_pair_op <- pick_best_allowed(if (identical(task, "multiclass")) {
+    c("pair_freq_encode", "concat")
+  } else {
+    c("cat_interaction_target_encode", "pair_target_encode", "pair_freq_encode")
+  })
+  best_num_cat_op <- pick_best_allowed(if (identical(task, "multiclass")) {
+    "pair_freq_encode"
+  } else {
+    c("pair_target_encode", "pair_freq_encode")
+  })
 
   valid_cands <- list()
   for (p in residual_proposals) {
@@ -654,6 +671,10 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     params_override <- NULL
     t_name <- if (identical(op_raw, "cat_encode")) {
       best_cat_op
+    } else if (identical(op_raw, "cat_pair_encode")) {
+      best_cat_pair_op
+    } else if (identical(op_raw, "num_cat_pair_encode")) {
+      best_num_cat_op
     } else if (identical(op_raw, "square")) {
       "multiply"
     } else if (identical(op_raw, "power2")) {
@@ -668,7 +689,13 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     if (length(cols) == 0L) next
     if (isTRUE(p$col1_is_cat)) {
       if (!(cols[1L] %in% avail_cat)) next
-      if (length(cols) >= 2L && !(cols[2L] %in% avail_num)) next
+      if (length(cols) >= 2L) {
+        if (isTRUE(p$col2_is_cat)) {
+          if (!(cols[2L] %in% avail_cat)) next
+        } else {
+          if (!(cols[2L] %in% avail_num)) next
+        }
+      }
     } else {
       if (!all(cols %in% avail_num)) next
     }

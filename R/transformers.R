@@ -100,6 +100,8 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'   \item{\code{row_max}}{Row-wise maximum across 2+ numeric columns.}
 #'   \item{\code{row_sd}}{Row-wise standard deviation across 2+ numeric columns.}
 #'   \item{\code{row_na_count}}{Row-wise count of missing or non-finite values across 2+ numeric columns.}
+#'   \item{\code{row_zero_count}}{Row-wise count of exact/near-zero values across 2+ numeric columns.}
+#'   \item{\code{row_skew}}{Row-wise sample skewness across 3+ numeric columns (clamped to \code{[-10, 10]}).}
 #'   \item{\code{relative_rating}}{Difference between primary numeric column and mean of other columns (rater debiasing).}
 #'   \item{\code{geometric_mean}}{Geometric mean across 2+ numeric columns with positive clamping.}
 #'   \item{\code{harmonic_mean}}{Harmonic mean across 2+ numeric columns with positive clamping (soft bottleneck / rate mean).}
@@ -200,6 +202,8 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'   \item{\code{dae_embed}}{Native C++17 Swap-Noise Denoising Autoencoder bottleneck
 #'     embedding plus log reconstruction anomaly score (transductive on \code{train + test}
 #'     in Stage 3; zero external dependencies).}
+#'   \item{\code{mahalanobis_dist}}{Regularized shrinkage-covariance Mahalanobis anomaly
+#'     distance (\code{log1p(d^2 / D)}; transductive on \code{train + test} in Stage 3).}
 #' }
 #'
 #' \strong{Manifold / graph learning (numeric -> numeric or categorical, stateful)}
@@ -908,7 +912,7 @@ mutate_transformer_param <- function(gene, param_name) {
 transformer_max_cols <- function(transformer_name, n_avail, is_multi = TRUE, current_len = 1L, mode = c("add", "modify")) {
   mode <- match.arg(mode)
   if (!is_multi) return(current_len)
-  if (transformer_name %in% c("add", "multiply", "row_min", "row_max", "row_sd", "row_na_count", "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance", "ridge_oof_encode", "lgb_oof_encode")) {
+  if (transformer_name %in% c("add", "multiply", "row_min", "row_max", "row_sd", "row_na_count", "row_zero_count", "row_skew", "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance", "ridge_oof_encode", "lgb_oof_encode")) {
     min(5L, n_avail)
   } else if (transformer_name %in% c("concat", "knn_target_encode")) {
     min(3L, n_avail)

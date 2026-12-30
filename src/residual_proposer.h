@@ -29,7 +29,9 @@ enum ResidualOpId {
   OP_LOG_RATIO = 11,
   OP_CAT_ENCODE = 12,
   OP_GROUPBY_MEAN = 13,
-  OP_GROUPBY_DIFF = 14
+  OP_GROUPBY_DIFF = 14,
+  OP_CAT_PAIR_ENCODE = 15,
+  OP_NUM_CAT_PAIR = 16
 };
 
 inline const char* residual_op_name(int op_id) noexcept {
@@ -49,6 +51,8 @@ inline const char* residual_op_name(int op_id) noexcept {
     case OP_CAT_ENCODE: return "cat_encode";
     case OP_GROUPBY_MEAN: return "groupby_mean";
     case OP_GROUPBY_DIFF: return "groupby_diff";
+    case OP_CAT_PAIR_ENCODE: return "cat_pair_encode";
+    case OP_NUM_CAT_PAIR: return "num_cat_pair_encode";
     default: return "";
   }
 }
@@ -58,6 +62,7 @@ struct ResidualProposal {
   int col1 = -1;
   int col2 = -1;
   bool col1_is_cat = false;
+  bool col2_is_cat = false;
   double score = 0.0;
 };
 
@@ -251,7 +256,7 @@ inline void score_residual_proposals_impl(
       }
     }
     if (best_op >= 0 && best_gain >= min_score) {
-      unary_best[j] = ResidualProposal{best_op, j, -1, false, best_gain};
+      unary_best[j] = ResidualProposal{best_op, j, -1, false, false, best_gain};
     }
   }
 
@@ -344,7 +349,7 @@ inline void score_residual_proposals_impl(
       }
     }
     if (best_k >= 0 && best_gain >= min_score) {
-      pair_best[idx] = ResidualProposal{p_ops[best_k], p_c1[best_k], p_c2[best_k], false, best_gain};
+      pair_best[idx] = ResidualProposal{p_ops[best_k], p_c1[best_k], p_c2[best_k], false, false, best_gain};
     }
   }
 
@@ -395,7 +400,7 @@ inline void score_residual_proposals_impl(
       const double eta2 = std::min(1.0, eta2_num * inv_m);
       cat_eta2[c] = eta2;
       if (eta2 >= min_score) {
-        cat_best[c] = ResidualProposal{OP_CAT_ENCODE, c, -1, true, eta2};
+        cat_best[c] = ResidualProposal{OP_CAT_ENCODE, c, -1, true, false, eta2};
       }
     }
 
@@ -462,14 +467,202 @@ inline void score_residual_proposals_impl(
           const double gain_mean = acc_gmean.excess_r2(m, inv_m, r2_noise) - parent_ref;
           const double gain_diff = acc_gdiff.excess_r2(m, inv_m, r2_noise) - parent_ref;
           if (gain_diff >= gain_mean && gain_diff >= min_score) {
-            gb_best[idx] = ResidualProposal{OP_GROUPBY_DIFF, c, j, true, gain_diff};
+            gb_best[idx] = ResidualProposal{OP_GROUPBY_DIFF, c, j, true, false, gain_diff};
           } else if (gain_mean >= min_score) {
-            gb_best[idx] = ResidualProposal{OP_GROUPBY_MEAN, c, j, true, gain_mean};
+            gb_best[idx] = ResidualProposal{OP_GROUPBY_MEAN, c, j, true, false, gain_mean};
           }
         }
       }
 
       for (const auto& prop : gb_best) {
+        if (prop.op_id >= 0) out_proposals.push_back(prop);
+      }
+    }
+
+    // 6. Higher-order Cat x Cat and Discretized-Num x Cat pair residual eta^2 (generation-stamped flat hash table)
+    constexpr uint32_t HT_SIZE = 8192u;
+    constexpr uint32_t HT_MASK = HT_SIZE - 1u;
+
+    std::vector<std::pair<int, int>> cat_pairs;
+    for (int c1 = 0; c1 < p_cat_gb; ++c1) {
+      if (!cat_valid[c1]) continue;
+      for (int c2 = c1 + 1; c2 < p_cat_gb; ++c2) {
+        if (!cat_valid[c2]) continue;
+        cat_pairs.emplace_back(c1, c2);
+      }
+    }
+    const int n_cp = static_cast<int>(cat_pairs.size());
+    if (n_cp > 0) {
+      std::vector<ResidualProposal> cp_best(static_cast<size_t>(n_cp));
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1 && n_cp >= 4 && static_cast<size_t>(n_cp) * static_cast<size_t>(m) >= 65536u)
+#endif
+      {
+        std::vector<uint32_t> ht_stamp(HT_SIZE, 0u);
+        std::vector<uint32_t> ht_key(HT_SIZE, 0u);
+        std::vector<double> ht_sum(HT_SIZE, 0.0);
+        std::vector<int> ht_cnt(HT_SIZE, 0);
+        std::vector<uint32_t> used_slots;
+        used_slots.reserve(512u);
+        uint32_t cur_stamp = 0u;
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+        for (int idx = 0; idx < n_cp; ++idx) {
+          const int c1 = cat_pairs[idx].first;
+          const int c2 = cat_pairs[idx].second;
+          const int* g1_ptr = C_code.data() + static_cast<size_t>(c1) * static_cast<size_t>(m);
+          const int* g2_ptr = C_code.data() + static_cast<size_t>(c2) * static_cast<size_t>(m);
+          const double* rz_ptr = r_z.data();
+
+          ++cur_stamp;
+          if (cur_stamp == 0u) {
+            std::fill(ht_stamp.begin(), ht_stamp.end(), 0u);
+            cur_stamp = 1u;
+          }
+          used_slots.clear();
+
+          for (int t = 0; t < m; ++t) {
+            const int g1 = g1_ptr[t];
+            const int g2 = g2_ptr[t];
+            if (g1 <= 0 || g2 <= 0) continue;
+            const uint32_t key = (static_cast<uint32_t>(g1) << 16) | static_cast<uint32_t>(g2 & 0xFFFF);
+            uint32_t h = (key * 2654435761u) & HT_MASK;
+            for (uint32_t probe = 0; probe < 32u; ++probe) {
+              const uint32_t slot = (h + probe) & HT_MASK;
+              if (ht_stamp[slot] != cur_stamp) {
+                ht_stamp[slot] = cur_stamp;
+                ht_key[slot] = key;
+                ht_sum[slot] = rz_ptr[t];
+                ht_cnt[slot] = 1;
+                used_slots.push_back(slot);
+                break;
+              }
+              if (ht_key[slot] == key) {
+                ht_sum[slot] += rz_ptr[t];
+                ht_cnt[slot] += 1;
+                break;
+              }
+            }
+          }
+
+          double eta2_num = 0.0;
+          for (uint32_t slot : used_slots) {
+            const int ng = ht_cnt[slot];
+            if (ng >= 2) {
+              const double s2 = ht_sum[slot] * ht_sum[slot];
+              const double excess = s2 - static_cast<double>(ng);
+              if (excess > 0.0) eta2_num += excess / (static_cast<double>(ng) + 10.0);
+            }
+          }
+          const double eta2_pair = std::min(1.0, eta2_num * inv_m);
+          const double gain = eta2_pair - std::max(cat_eta2[c1], cat_eta2[c2]) * 1.05;
+          if (gain >= min_score) {
+            cp_best[idx] = ResidualProposal{OP_CAT_PAIR_ENCODE, c1, c2, true, true, gain};
+          }
+        }
+      }
+      for (const auto& prop : cp_best) {
+        if (prop.op_id >= 0) out_proposals.push_back(prop);
+      }
+    }
+
+    // Discretized-Num (8 octile bins) x Cat pair residual eta^2
+    if (n_gb > 0) {
+      std::vector<uint8_t> num_bins(static_cast<size_t>(p_num_gb) * static_cast<size_t>(m), 0u);
+      std::vector<double> tmp_sort(static_cast<size_t>(m));
+      for (int j = 0; j < p_num_gb; ++j) {
+        if (!num_valid[j]) continue;
+        const double* xj = X_raw.data() + static_cast<size_t>(j) * static_cast<size_t>(m);
+        std::copy(xj, xj + m, tmp_sort.begin());
+        double cuts[7];
+        for (int q = 1; q <= 7; ++q) {
+          int pos = (q * (m - 1)) / 8;
+          std::nth_element(tmp_sort.begin(), tmp_sort.begin() + pos, tmp_sort.end());
+          cuts[q - 1] = tmp_sort[pos];
+        }
+        uint8_t* b_out = num_bins.data() + static_cast<size_t>(j) * static_cast<size_t>(m);
+        for (int t = 0; t < m; ++t) {
+          const double v = xj[t];
+          uint8_t b = 1u;
+          for (int q = 0; q < 7; ++q) {
+            if (v > cuts[q]) ++b;
+          }
+          b_out[t] = b;
+        }
+      }
+
+      std::vector<ResidualProposal> nc_best(static_cast<size_t>(n_gb));
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1 && n_gb >= 8 && static_cast<size_t>(n_gb) * static_cast<size_t>(m) >= 65536u)
+#endif
+      {
+        std::vector<uint32_t> ht_stamp(HT_SIZE, 0u);
+        std::vector<uint32_t> ht_key(HT_SIZE, 0u);
+        std::vector<double> ht_sum(HT_SIZE, 0.0);
+        std::vector<int> ht_cnt(HT_SIZE, 0);
+        std::vector<uint32_t> used_slots;
+        used_slots.reserve(512u);
+        uint32_t cur_stamp = 0u;
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+        for (int idx = 0; idx < n_gb; ++idx) {
+          const int c = gb_pairs[idx].first;
+          const int j = gb_pairs[idx].second;
+          const int* gc = C_code.data() + static_cast<size_t>(c) * static_cast<size_t>(m);
+          const uint8_t* bj = num_bins.data() + static_cast<size_t>(j) * static_cast<size_t>(m);
+          const double* rz_ptr = r_z.data();
+
+          ++cur_stamp;
+          if (cur_stamp == 0u) {
+            std::fill(ht_stamp.begin(), ht_stamp.end(), 0u);
+            cur_stamp = 1u;
+          }
+          used_slots.clear();
+
+          for (int t = 0; t < m; ++t) {
+            const int g = gc[t];
+            if (g <= 0) continue;
+            const uint32_t key = (static_cast<uint32_t>(g) << 4) | static_cast<uint32_t>(bj[t]);
+            uint32_t h = (key * 2654435761u) & HT_MASK;
+            for (uint32_t probe = 0; probe < 32u; ++probe) {
+              const uint32_t slot = (h + probe) & HT_MASK;
+              if (ht_stamp[slot] != cur_stamp) {
+                ht_stamp[slot] = cur_stamp;
+                ht_key[slot] = key;
+                ht_sum[slot] = rz_ptr[t];
+                ht_cnt[slot] = 1;
+                used_slots.push_back(slot);
+                break;
+              }
+              if (ht_key[slot] == key) {
+                ht_sum[slot] += rz_ptr[t];
+                ht_cnt[slot] += 1;
+                break;
+              }
+            }
+          }
+
+          double eta2_num = 0.0;
+          for (uint32_t slot : used_slots) {
+            const int ng = ht_cnt[slot];
+            if (ng >= 2) {
+              const double s2 = ht_sum[slot] * ht_sum[slot];
+              const double excess = s2 - static_cast<double>(ng);
+              if (excess > 0.0) eta2_num += excess / (static_cast<double>(ng) + 10.0);
+            }
+          }
+          const double eta2_nc = std::min(1.0, eta2_num * inv_m);
+          const double gain = eta2_nc - std::max(cat_eta2[c], base_r2[j]) * 1.05;
+          if (gain >= min_score) {
+            nc_best[idx] = ResidualProposal{OP_NUM_CAT_PAIR, c, j, true, false, gain};
+          }
+        }
+      }
+      for (const auto& prop : nc_best) {
         if (prop.op_id >= 0) out_proposals.push_back(prop);
       }
     }

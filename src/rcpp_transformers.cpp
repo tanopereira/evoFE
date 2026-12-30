@@ -77,6 +77,28 @@ NumericVector rcpp_fused_row_sd(List cols, int threads = 1) {
   return out;
 }
 
+//' Fast C++ Row-wise Zero Count
+//' @keywords internal
+// [[Rcpp::export]]
+NumericVector rcpp_fused_row_zero_count(List cols, int threads = 1) {
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_row_zero_count_impl(view.ptrs, view.k, view.n, out.begin(), threads);
+  return out;
+}
+
+//' Fast C++ Row-wise Skewness
+//' @keywords internal
+// [[Rcpp::export]]
+NumericVector rcpp_fused_row_skew(List cols, int threads = 1) {
+  ColumnView view = extract_pointers(cols);
+  if (view.n == 0 || view.k == 0) return NumericVector(0);
+  NumericVector out(no_init(view.n));
+  evofe::fused_row_skew_impl(view.ptrs, view.k, view.n, out.begin(), threads);
+  return out;
+}
+
 //' Fast C++ Geometric Mean
 //' @keywords internal
 // [[Rcpp::export]]
@@ -925,6 +947,7 @@ List rcpp_score_residual_proposals(
   IntegerVector col1_out(k_out);
   IntegerVector col2_out(k_out);
   LogicalVector col1_cat_out(k_out);
+  LogicalVector col2_cat_out(k_out);
   NumericVector score_out(k_out);
 
   for (int i = 0; i < k_out; ++i) {
@@ -932,6 +955,7 @@ List rcpp_score_residual_proposals(
     col1_out[i] = proposals[i].col1 + 1;
     col2_out[i] = (proposals[i].col2 >= 0) ? (proposals[i].col2 + 1) : 0;
     col1_cat_out[i] = proposals[i].col1_is_cat;
+    col2_cat_out[i] = proposals[i].col2_is_cat;
     score_out[i] = proposals[i].score;
   }
 
@@ -940,6 +964,7 @@ List rcpp_score_residual_proposals(
       Named("col1") = col1_out,
       Named("col2") = col2_out,
       Named("col1_is_cat") = col1_cat_out,
+      Named("col2_is_cat") = col2_cat_out,
       Named("score") = score_out,
       Named("n_valid") = n_valid);
 }

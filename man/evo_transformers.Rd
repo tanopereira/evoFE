@@ -35,6 +35,8 @@ for the evolutionary feature-engineering search.  Every entry is an
   \item{\code{row_max}}{Row-wise maximum across 2+ numeric columns.}
   \item{\code{row_sd}}{Row-wise standard deviation across 2+ numeric columns.}
   \item{\code{row_na_count}}{Row-wise count of missing or non-finite values across 2+ numeric columns.}
+  \item{\code{row_zero_count}}{Row-wise count of exact/near-zero values across 2+ numeric columns.}
+  \item{\code{row_skew}}{Row-wise sample skewness across 3+ numeric columns (clamped to \code{[-10, 10]}).}
   \item{\code{relative_rating}}{Difference between primary numeric column and mean of other columns (rater debiasing).}
   \item{\code{geometric_mean}}{Geometric mean across 2+ numeric columns with positive clamping.}
   \item{\code{harmonic_mean}}{Harmonic mean across 2+ numeric columns with positive clamping (soft bottleneck / rate mean).}
@@ -134,6 +136,8 @@ for the evolutionary feature-engineering search.  Every entry is an
   \item{\code{dae_embed}}{Native C++17 Swap-Noise Denoising Autoencoder bottleneck
     embedding plus log reconstruction anomaly score (transductive on \code{train + test}
     in Stage 3; zero external dependencies).}
+  \item{\code{mahalanobis_dist}}{Regularized shrinkage-covariance Mahalanobis anomaly
+    distance (\code{log1p(d^2 / D)}; transductive on \code{train + test} in Stage 3).}
 }
 
 \strong{Manifold / graph learning (numeric -> numeric or categorical, stateful)}

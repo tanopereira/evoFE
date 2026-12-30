@@ -2944,6 +2944,94 @@ test_that("Batch 5: C++ Swap-Noise DAE transformer, transductive Stage 3 DAE, an
   expect_true(all(is.finite(p_fresh)))
 })
 
+test_that("Batch 6: residual cat-pair / num-cat scoring, row_zero_count / row_skew / mahalanobis_dist, and Stage 2b ensemble-residual discovery work cleanly", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+  withr::local_seed(1801)
+
+  # 1. Higher-order Cat x Cat XOR residual and Discretized-Num x Cat residual detected by C++ proposer
+  n <- 400L
+  c1 <- factor(sample(c("A", "B", "C", "D"), n, replace = TRUE))
+  c2 <- factor(sample(c("X", "Y", "Z", "W"), n, replace = TRUE))
+  c3 <- factor(sample(c("P", "Q"), n, replace = TRUE))
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  # Pure pairwise XOR interaction between c1 and c2 (zero main effects!)
+  r_xor <- ifelse(((as.integer(c1) + as.integer(c2)) %% 2L) == 0L, 1.0, -1.0) + stats::rnorm(n, sd = 0.15)
+  res_cp <- evoFE:::rcpp_score_residual_proposals(
+    resid = r_xor,
+    num_cols = list(x1, x2),
+    cat_cols = list(as.integer(c1), as.integer(c2), as.integer(c3)),
+    cat_cardinalities = c(4L, 4L, 2L),
+    top_k = 8L, min_score = 1e-3, threads = 1L
+  )
+  expect_equal(res_cp$op[1L], "cat_pair_encode")
+  expect_true(isTRUE(res_cp$col1_is_cat[1L]) && isTRUE(res_cp$col2_is_cat[1L]))
+  expect_setequal(c(res_cp$col1[1L], res_cp$col2[1L]), c(1L, 2L))
+  expect_gt(res_cp$score[1L], 0.5)
+
+  # Pure Discretized-Num x Cat sign-flip residual (zero linear x1 effect, zero c3 main effect)
+  r_nc <- ifelse(c3 == "P", ifelse(x1 > 0, 1.0, -1.0), ifelse(x1 > 0, -1.0, 1.0)) + stats::rnorm(n, sd = 0.15)
+  res_nc <- evoFE:::rcpp_score_residual_proposals(
+    resid = r_nc,
+    num_cols = list(x1, x2),
+    cat_cols = list(as.integer(c3)),
+    cat_cardinalities = 2L,
+    top_k = 8L, min_score = 1e-3, threads = 1L
+  )
+  expect_true(any(res_nc$op == "num_cat_pair_encode" & res_nc$col1 == 1L & res_nc$col2 == 1L))
+
+  # 2. C++ row_zero_count, row_skew, and shrinkage mahalanobis_dist transformers
+  df_t <- data.table::data.table(
+    a = c(0, 1, 0, 10, stats::rnorm(46)),
+    b = c(0, 2, 0, 0.1, stats::rnorm(46)),
+    c = c(5, 3, 0, 0.1, stats::rnorm(46)),
+    d = c(0, 4, 0, 0.1, stats::rnorm(46))
+  )
+  g_rz <- create_gene("row_zero_count", c("a", "b", "c", "d"))
+  v_rz <- evo_transformers$row_zero_count$apply_func(df_t, g_rz, NULL)
+  expect_equal(v_rz[1:3], c(3, 0, 4))
+
+  g_sk <- create_gene("row_skew", c("a", "b", "c", "d"))
+  v_sk <- evo_transformers$row_skew$apply_func(df_t, g_sk, NULL)
+  expect_length(v_sk, nrow(df_t))
+  expect_gt(v_sk[4L], 0.5) # strong positive right skew at (10, 0.1, 0.1, 0.1)
+  expect_true(all(is.finite(v_sk) & v_sk >= -10 & v_sk <= 10))
+
+  g_mh <- create_gene("mahalanobis_dist", c("a", "b", "c", "d"))
+  st_mh <- evo_transformers$mahalanobis_dist$fit_func(df_t[5:50, ], g_mh, NULL)
+  expect_true(isTRUE(st_mh$valid))
+  v_mh_norm <- evo_transformers$mahalanobis_dist$apply_func(df_t[5:20, ], g_mh, st_mh)
+  v_mh_out <- evo_transformers$mahalanobis_dist$apply_func(data.table::data.table(a = 15, b = -15, c = 15, d = -15), g_mh, st_mh)
+  expect_gt(v_mh_out[1L], max(v_mh_norm))
+
+  # 3. End-to-end Stage 2b ensemble-residual discovery + fresh predict_model()
+  tr_2b <- data.table::data.table(x1 = x1[1:220], x2 = x2[1:220], x3 = stats::rnorm(220))
+  tr_2b[, y := 1.5 * x1 - 1.2 * x2 + 2.5 * (x1 * x2) + stats::rnorm(.N, sd = 0.25)]
+  te_2b <- data.table::data.table(x1 = x1[221:270], x2 = x2[221:270], x3 = stats::rnorm(50))
+  run_2b <- run_competition_pipeline(
+    train = tr_2b,
+    test = te_2b,
+    target_col = "y",
+    task = "regression",
+    metric = "rmse",
+    preset = "fast",
+    evaluators = c("lm", "lightgbm"),
+    cv_folds = 3L,
+    ensemble_residual_round = "all",
+    threads = 1L,
+    seed = 1801L,
+    verbose = FALSE
+  )
+  expect_s3_class(run_2b, "evo_competition_run")
+  expect_true(is.list(run_2b$stage2b_genes))
+  expect_length(run_2b$predictions, nrow(te_2b))
+  expect_true(all(is.finite(run_2b$predictions)))
+  p_2b_fresh <- predict_model(run_2b, te_2b[1:10, ], threads = 1L)
+  expect_length(p_2b_fresh, 10L)
+  expect_true(all(is.finite(p_2b_fresh)))
+})
+
 
 
 

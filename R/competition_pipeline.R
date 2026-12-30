@@ -52,7 +52,8 @@
       s4_oof_stack_features = FALSE,
       s4_multi_view = FALSE,
       s3_dae = FALSE,
-      s4_pseudo_label = FALSE
+      s4_pseudo_label = FALSE,
+      s2b_ensemble_residual = FALSE
     ),
     standard = list(
       islands = 4L,
@@ -94,7 +95,8 @@
       s4_oof_stack_features = TRUE,
       s4_multi_view = FALSE,
       s3_dae = FALSE,
-      s4_pseudo_label = FALSE
+      s4_pseudo_label = FALSE,
+      s2b_ensemble_residual = FALSE
     ),
     max = list(
       islands = 6L,
@@ -136,7 +138,8 @@
       s4_oof_stack_features = TRUE,
       s4_multi_view = TRUE,
       s3_dae = TRUE,
-      s4_pseudo_label = TRUE
+      s4_pseudo_label = TRUE,
+      s2b_ensemble_residual = TRUE
     )
   )
 
@@ -1894,6 +1897,166 @@
   new_dt
 }
 
+#' Stage 2b: Ensemble-Residual Feature Discovery & Targeted Remediation Model
+#'
+#' Uses the combined Stage 5 ensemble's OOF residual error to discover top
+#' unsupervised/stateless interaction genes missed by all Stage 4 models, fits a
+#' fast targeted remediation model on canonical folds, and accepts it only if
+#' re-stacking improves honest Stage 5 nested CV.
+#' @keywords internal
+#' @noRd
+.run_stage2b_ensemble_residual <- function(train_mega, test_mega, ens_oof,
+                                           canonical_fold_ids, target_col, task,
+                                           metric, cfg, evaluator_args, group_col,
+                                           time_col, target_transform, bag_folds,
+                                           threads, seed, verbose) {
+  if (!(task %in% c("classification", "regression"))) return(NULL)
+  if (is.null(ens_oof) || length(ens_oof) != nrow(train_mega) || nrow(train_mega) < 40L) {
+    return(NULL)
+  }
+
+  feat_cols <- setdiff(names(train_mega), c(target_col, group_col, time_col))
+  num_cols <- feat_cols[vapply(feat_cols, function(cn) {
+    v <- train_mega[[cn]]
+    is.numeric(v) && !.is_datetime_col(v)
+  }, logical(1L))]
+  cat_cols <- feat_cols[vapply(feat_cols, function(cn) {
+    v <- train_mega[[cn]]
+    !is.numeric(v) && !.is_datetime_col(v)
+  }, logical(1L))]
+  if (length(num_cols) < 2L) return(NULL)
+
+  ens_ind <- create_individual(
+    genes = list(),
+    numeric_cols = num_cols,
+    categorical_cols = cat_cols,
+    all_numeric_cols = num_cols,
+    all_categorical_cols = cat_cols
+  )
+  ens_ind$val_preds <- as.numeric(ens_oof)
+  ens_ind$y_val <- if (identical(task, "classification")) {
+    encode_binary_target(train_mega[[target_col]])
+  } else {
+    as.numeric(train_mega[[target_col]])
+  }
+
+  props <- .build_residual_proposals(
+    best_ind = ens_ind,
+    ref_dt = train_mega,
+    target_col = target_col,
+    task = task,
+    threads = threads,
+    max_num = 24L,
+    max_cat = 10L,
+    top_k = 16L,
+    min_score = 1e-4
+  )
+  if (is.null(props) || length(props) == 0L) return(NULL)
+
+  # Materialize up to 6 strictly unsupervised/stateless residual-explaining genes (zero target leakage)
+  safe_ops <- c(
+    "multiply", "subtract", "add", "divide", "normalized_difference", "log_ratio",
+    "log", "signed_log", "sqrt", "reciprocal", "square", "power2",
+    "groupby_diff", "groupby_mean"
+  )
+  existing_cols <- names(train_mega)
+  fitted_genes <- list()
+  tr_work <- shallow_copy_dt(train_mega)
+  te_work <- shallow_copy_dt(test_mega)
+
+  for (p in props) {
+    if (length(fitted_genes) >= 6L) break
+    if (!(p$op %in% safe_ops)) next
+    t_name <- if (identical(p$op, "square")) {
+      "multiply"
+    } else if (identical(p$op, "power2")) {
+      "power"
+    } else {
+      p$op
+    }
+    if (is.null(evo_transformers[[t_name]]) || is_supervised_transformer(t_name)) next
+    if (!all(p$input_cols %in% names(tr_work))) next
+
+    g <- create_gene(t_name, p$input_cols)
+    if (identical(p$op, "power2")) {
+      g$params$p <- 2
+      g$output_col <- evo_transformers$power$name_generator(g)
+    }
+    if (g$output_col %in% existing_cols) next
+    t_def <- evo_transformers[[t_name]]
+    st <- if (!is.null(t_def$fit_func)) {
+      tryCatch(t_def$fit_func(tr_work, g, target_col = NULL), error = function(e) NULL)
+    } else {
+      NULL
+    }
+    v_tr <- tryCatch(t_def$apply_func(tr_work, g, st), error = function(e) NULL)
+    v_te <- tryCatch(t_def$apply_func(te_work, g, st), error = function(e) NULL)
+    if (is.null(v_tr) || is.null(v_te) || length(v_tr) != nrow(tr_work) || length(v_te) != nrow(te_work)) next
+    fin_tr <- v_tr[is.finite(v_tr)]
+    if (length(fin_tr) < 10L || stats::sd(fin_tr) <= 1e-10) next
+
+    g$state <- st
+    data.table::set(tr_work, j = g$output_col, value = v_tr)
+    data.table::set(te_work, j = g$output_col, value = v_te)
+    existing_cols <- c(existing_cols, g$output_col)
+    fitted_genes[[length(fitted_genes) + 1L]] <- g
+  }
+
+  if (length(fitted_genes) == 0L) return(NULL)
+  new_cols <- vapply(fitted_genes, function(g) g$output_col, character(1L))
+  if (verbose) {
+    message(sprintf("[Stage 2b Ensemble-Residual] Discovered %d targeted residual feature(s): %s",
+                    length(new_cols), paste(utils::head(new_cols, 4L), collapse = ", ")))
+  }
+
+  # Train one fast Stage 4 remediation model on the enriched feature matrix across canonical folds
+  rem_ev <- if (has_evaluator("lightgbm") && requireNamespace("lightgbm", quietly = TRUE)) {
+    "lightgbm"
+  } else if (has_evaluator("lm") && requireNamespace("glmnet", quietly = TRUE)) {
+    "lm"
+  } else {
+    "realmlp"
+  }
+  ev_args <- .evaluator_stage_args(rem_ev, stage = 4L, cfg = cfg, n_rows = nrow(tr_work), custom_evaluator_args = evaluator_args)
+  ev_mapped <- .map_evaluator_args_for_evolve(ev_args)
+  call_args <- c(
+    list(
+      data = tr_work,
+      target_col = target_col,
+      task = task,
+      evaluator = rem_ev,
+      metric = metric,
+      generations = 1L,
+      pop_size = 1L,
+      evaluation_strategy = "cv",
+      cv_folds = length(unique(canonical_fold_ids)),
+      fold_ids = canonical_fold_ids,
+      split_ratio = NULL,
+      split_ids = NULL,
+      sd_penalty = 0,
+      bag_folds = isTRUE(bag_folds),
+      fit_full_model = !isTRUE(bag_folds),
+      target_transform = target_transform,
+      compute_importances = FALSE,
+      threads = threads,
+      seed = seed,
+      verbose = FALSE
+    ),
+    ev_mapped
+  )
+  rem_rec <- tryCatch(do.call(evolve_features, call_args), error = function(e) NULL)
+  if (is.null(rem_rec) || is.null(rem_rec$best_individual$val_preds)) return(NULL)
+
+  list(
+    train_mega = tr_work,
+    test_mega = te_work,
+    genes = fitted_genes,
+    new_cols = new_cols,
+    recipe = rem_rec,
+    recipe_name = paste0("stage2b_resid_", rem_ev)
+  )
+}
+
 #' Fit transductive Stage 3 Swap-Noise DAE features on unlabeled train + test numeric columns
 #' @keywords internal
 #' @noRd
@@ -2522,6 +2685,11 @@
 #'   into training folds (never validation folds) and accepted only if outer CV improves:
 #'   \code{"none"} (default), \code{"auto"} (active in \code{"max"} preset), or
 #'   \code{"soft"} (force attempt on all presets).
+#' @param ensemble_residual_round Character string. Optional Stage 2b targeted
+#'   feature discovery against the combined Stage 5 ensemble's OOF residuals using
+#'   \code{rcpp_score_residual_proposals()}, accepted only if re-stacking strictly
+#'   improves honest nested CV: \code{"none"} (default), \code{"auto"} (active in
+#'   \code{"max"} preset), or \code{"all"}.
 #' @param transductive Character or logical. Unsupervised Stage 3 transductive feature
 #'   fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states
 #'   on unlabeled \code{train + test} rows when \code{cv_strategy != "time"}),
@@ -2586,6 +2754,7 @@ run_competition_pipeline <- function(
   stage4_multi_view = c("auto", "none", "all"),
   stage3_dae = c("auto", "none", "all"),
   pseudo_label = c("none", "auto", "soft"),
+  ensemble_residual_round = c("none", "auto", "all"),
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
   fold_ids = NULL,
@@ -2636,6 +2805,7 @@ run_competition_pipeline <- function(
   stage4_multi_view <- match.arg(stage4_multi_view)
   stage3_dae <- match.arg(stage3_dae)
   pseudo_label <- match.arg(pseudo_label)
+  ensemble_residual_round <- match.arg(ensemble_residual_round)
   if (!is.null(stage4_portfolio_k)) {
     if (!is.numeric(stage4_portfolio_k) || length(stage4_portfolio_k) != 1L ||
         is.na(stage4_portfolio_k) || !is.finite(stage4_portfolio_k) || stage4_portfolio_k < 1) {
@@ -3788,6 +3958,99 @@ run_competition_pipeline <- function(
     }
   }
 
+  # Optional Stage 2b: Ensemble-Residual Feature Discovery & Targeted Remediation
+  stage2b_genes <- list()
+  use_stage2b <- identical(ensemble_residual_round, "all") ||
+    (identical(ensemble_residual_round, "auto") && isTRUE(cfg$s2b_ensemble_residual) && length(active_evaluators) >= 2L)
+  if (isTRUE(use_stage2b)) {
+    pre_2b_oof <- if (inherits(final_model, "evo_ensemble")) {
+      final_model$oof_predictions
+    } else if (!is.null(final_model$oof_predictions)) {
+      final_model$oof_predictions
+    } else {
+      final_model$best_individual$val_preds
+    }
+    pre_2b_cv <- if (inherits(final_model, "evo_ensemble")) {
+      if (!is.null(final_model$stack_cv_fitness) && is.finite(final_model$stack_cv_fitness)) {
+        final_model$stack_cv_fitness
+      } else {
+        final_model$ensemble_val_fitness
+      }
+    } else if (!is.null(s5_nested_cv) && is.finite(s5_nested_cv)) {
+      s5_nested_cv
+    } else {
+      unname(stage4_fitness[1L])
+    }
+    s2b_res <- .run_stage2b_ensemble_residual(
+      train_mega = train_mega,
+      test_mega = test_mega,
+      ens_oof = pre_2b_oof,
+      canonical_fold_ids = canonical_fold_ids,
+      target_col = target_col,
+      task = resolved_task,
+      metric = resolved_metric,
+      cfg = cfg,
+      evaluator_args = evaluator_args,
+      group_col = group_col,
+      time_col = time_col,
+      target_transform = resolved_tt,
+      bag_folds = isTRUE(bag_folds),
+      threads = threads,
+      seed = s4_seed + 8500L,
+      verbose = show_msg
+    )
+    if (!is.null(s2b_res)) {
+      stage5_2b_recipes <- c(stage5_recipes, stats::setNames(list(s2b_res$recipe), s2b_res$recipe_name))
+      ens_2b <- tryCatch(
+        ensemble_islands(
+          recipe = stage5_2b_recipes,
+          data = s2b_res$train_mega,
+          target_col = target_col,
+          method = stage5_method,
+          metric = resolved_ens_metric,
+          stack_folds = cv_folds,
+          stack_alpha = 0.5,
+          rank_average = if (identical(rank_average, "auto")) "auto" else resolved_rank_avg,
+          stack_space = stage5_stack_space,
+          residual_blender = stage5_residual_blender,
+          bag_folds = isTRUE(bag_folds),
+          threads = threads,
+          seed = s4_seed,
+          verbose = FALSE
+        ),
+        error = function(e) NULL
+      )
+      ens_2b_cv <- if (!is.null(ens_2b)) {
+        if (!is.null(ens_2b$stack_cv_fitness) && is.finite(ens_2b$stack_cv_fitness)) {
+          ens_2b$stack_cv_fitness
+        } else {
+          ens_2b$ensemble_val_fitness
+        }
+      } else {
+        -Inf
+      }
+      if (!is.null(ens_2b) && is.finite(ens_2b_cv) && is.finite(pre_2b_cv) && ens_2b_cv > pre_2b_cv + 1e-6) {
+        if (show_msg) {
+          message(sprintf("[Stage 2b Ensemble-Residual] Upgraded Stage 5 honest CV: %.5f -> %.5f (+%d residual features).",
+                          pre_2b_cv, ens_2b_cv, length(s2b_res$new_cols)))
+        }
+        train_mega <- s2b_res$train_mega
+        test_mega <- s2b_res$test_mega
+        stage2b_genes <- s2b_res$genes
+        final_model <- ens_2b
+        stage5_recipes <- stage5_2b_recipes
+        eff_s5_method <- final_model$method
+        eff_s5_space <- final_model$stack_space
+        resolved_rank_avg <- isTRUE(final_model$rank_average)
+        s5_sel_table <- final_model$selection_table
+        s5_nested_cv <- final_model$stack_cv_fitness
+      } else if (show_msg) {
+        message(sprintf("[Stage 2b Ensemble-Residual] Remediation model did not improve Stage 5 CV (%.5f vs %.5f); skipped.",
+                        ens_2b_cv, pre_2b_cv))
+      }
+    }
+  }
+
   stage4_pseudo_recipes <- list()
   use_pseudo_label <- identical(pseudo_label, "soft") ||
     (identical(pseudo_label, "auto") && isTRUE(cfg$s4_pseudo_label))
@@ -3918,6 +4181,7 @@ run_competition_pipeline <- function(
     aux_cols = unique(c(group_col, time_col)),
     stage3_transformer = if (!is.null(scout_ens)) scout_ens else stage2_recipes[[1L]],
     stage3_dae_spec = stage3_dae_spec,
+    stage2b_genes = stage2b_genes,
     has_external_oof = length(ext_recipes) > 0L
   )
 
@@ -3998,6 +4262,7 @@ run_competition_pipeline <- function(
       stage4_recipes = stage4_recipes,
       stage4_alt_recipes = stage4_alt_recipes,
       stage4_pseudo_recipes = stage4_pseudo_recipes,
+      stage2b_genes = stage2b_genes,
       scout_ensemble = scout_ens,
       train_mega = train_mega,
       test_mega = test_mega,

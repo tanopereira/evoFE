@@ -451,6 +451,18 @@ predict_model.evo_competition_run <- function(object, newdata, bag_folds = NULL,
     }
   }
 
+  if (!is.null(spec$stage2b_genes) && length(spec$stage2b_genes) > 0L) {
+    for (g2b in spec$stage2b_genes) {
+      t_def <- evo_transformers[[g2b$transformer_name]]
+      if (!is.null(t_def) && all(g2b$input_cols %in% names(new_mega))) {
+        v2b <- tryCatch(t_def$apply_func(new_mega, g2b, g2b$state), error = function(e) NULL)
+        if (!is.null(v2b) && length(v2b) == nrow(new_mega)) {
+          data.table::set(new_mega, j = g2b$output_col, value = v2b)
+        }
+      }
+    }
+  }
+
   for (aux_col in spec$aux_cols) {
     if (!is.null(aux_col) && nzchar(aux_col) && aux_col %in% names(new_dt) && !aux_col %in% names(new_mega)) {
       new_mega[[aux_col]] <- new_dt[[aux_col]]

@@ -130,6 +130,91 @@ inline void fused_row_sd_impl(
   }
 }
 
+// Row-wise exact/near-zero count across k columns of length n
+inline void fused_row_zero_count_impl(
+    const std::vector<const double*>& ptrs,
+    int k,
+    int n,
+    double* out_ptr,
+    int threads = 1) {
+
+  if (n <= 0) return;
+  int n_threads = clamp_omp_threads(threads);
+  const double* const* col_ptrs = ptrs.data();
+
+#if defined(_OPENMP)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
+#endif
+  for (int i = 0; i < n; ++i) {
+    int cnt = 0;
+    for (int j = 0; j < k; ++j) {
+      double val = col_ptrs[j][i];
+      if (std::isfinite(val) && std::fabs(val) <= 1e-12) {
+        ++cnt;
+      }
+    }
+    out_ptr[i] = static_cast<double>(cnt);
+  }
+}
+
+// Row-wise sample skewness across k >= 3 columns of length n (clamped to [-10, 10])
+inline void fused_row_skew_impl(
+    const std::vector<const double*>& ptrs,
+    int k,
+    int n,
+    double* out_ptr,
+    int threads = 1) {
+
+  if (n <= 0) return;
+  if (k < 3) {
+    std::fill(out_ptr, out_ptr + n, 0.0);
+    return;
+  }
+
+  int n_threads = clamp_omp_threads(threads);
+  const double* const* col_ptrs = ptrs.data();
+
+#if defined(_OPENMP)
+#pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1 && static_cast<size_t>(n) * static_cast<size_t>(k) >= 32768u)
+#endif
+  for (int i = 0; i < n; ++i) {
+    double sum = 0.0;
+    int m = 0;
+    for (int j = 0; j < k; ++j) {
+      double v = col_ptrs[j][i];
+      if (std::isfinite(v)) {
+        sum += v;
+        ++m;
+      }
+    }
+    if (m < 3) {
+      out_ptr[i] = 0.0;
+      continue;
+    }
+    const double inv_m = 1.0 / static_cast<double>(m);
+    const double mu = sum * inv_m;
+    double m2 = 0.0;
+    double m3 = 0.0;
+    for (int j = 0; j < k; ++j) {
+      double v = col_ptrs[j][i];
+      if (std::isfinite(v)) {
+        double d = v - mu;
+        double d2 = d * d;
+        m2 += d2;
+        m3 += d2 * d;
+      }
+    }
+    m2 *= inv_m;
+    m3 *= inv_m;
+    if (m2 > 1e-12 && std::isfinite(m2) && std::isfinite(m3)) {
+      double sk = m3 / (m2 * std::sqrt(m2));
+      out_ptr[i] = std::isfinite(sk) ? std::clamp(sk, -10.0, 10.0) : 0.0;
+    } else {
+      out_ptr[i] = 0.0;
+    }
+  }
+}
+
 // Geometric mean across k columns of length n: exp( (1/k) * sum(log(max(val, eps))) )
 inline void fused_geometric_mean_impl(
     const std::vector<const double*>& ptrs,

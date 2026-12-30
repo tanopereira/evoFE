@@ -1484,3 +1484,54 @@ evo_transformers$dae_embed <- create_transformer(
   },
   name_generator = function(gene) .gene_col_name(gene, "dae")
 )
+
+# Regularized Shrinkage Mahalanobis Anomaly Distance (Transductive Unsupervised)
+evo_transformers$mahalanobis_dist <- create_transformer(
+  name = "mahalanobis_dist",
+  type = "multivariate",
+  input_type = "numeric",
+  fit_func = function(data, gene, target_col = NULL) {
+    input_cols <- gene$input_cols
+    n_rows <- nrow(data)
+    if (n_rows < 8L || length(input_cols) < 2L) {
+      return(list(valid = FALSE))
+    }
+    sc <- .fast_extract_and_scale(data, input_cols)
+    Z <- sc$X
+    D <- ncol(Z)
+    if (D < 2L || nrow(Z) < 8L) return(list(valid = FALSE))
+    # Cap fit subsample deterministically for covariance estimate on huge tables
+    Z_fit <- if (nrow(Z) > 50000L) {
+      Z[as.integer(round(seq.int(1L, nrow(Z), length.out = 50000L))), , drop = FALSE]
+    } else {
+      Z
+    }
+    cov_m <- crossprod(Z_fit) / max(1.0, as.numeric(nrow(Z_fit) - 1L))
+    cov_m[!is.finite(cov_m)] <- 0.0
+    # Ledoit-Wolf style ridge shrinkage toward identity guarantees strict positive-definiteness
+    S <- 0.95 * cov_m + 0.05 * diag(D)
+    R_chol <- tryCatch(chol(S), error = function(e) diag(D))
+    L_inv <- tryCatch(backsolve(R_chol, diag(D)), error = function(e) diag(D))
+    list(
+      valid = TRUE,
+      mu = sc$mu,
+      sigma = sc$sigma,
+      L_inv = L_inv,
+      in_dim = D
+    )
+  },
+  apply_func = function(data, gene, state = NULL) {
+    n_rows <- nrow(data)
+    if (n_rows == 0L) return(numeric(0))
+    if (is.null(state) || !isTRUE(state$valid) || is.null(state$L_inv)) {
+      return(rep(0.0, n_rows))
+    }
+    Z <- .fast_extract_and_scale(data, gene$input_cols, stats = state)$X
+    W <- Z %*% state$L_inv
+    d2 <- rowSums(W * W) / max(1.0, as.numeric(state$in_dim))
+    out <- log1p(pmax(0.0, d2))
+    out[!is.finite(out)] <- 0.0
+    as.numeric(out)
+  },
+  name_generator = function(gene) .gene_col_name(gene, "maha")
+)

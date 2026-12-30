@@ -42,6 +42,7 @@ run_competition_pipeline(
   stage4_multi_view = c("auto", "none", "all"),
   stage3_dae = c("auto", "none", "all"),
   pseudo_label = c("none", "auto", "soft"),
+  ensemble_residual_round = c("none", "auto", "all"),
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
   fold_ids = NULL,
@@ -205,6 +206,12 @@ pseudo-labeling using high-confidence Stage 5 test predictions injected strictly
 into training folds (never validation folds) and accepted only if outer CV improves:
 \code{"none"} (default), \code{"auto"} (active in \code{"max"} preset), or
 \code{"soft"} (force attempt on all presets).}
+
+\item{ensemble_residual_round}{Character string. Optional Stage 2b targeted
+feature discovery against the combined Stage 5 ensemble's OOF residuals using
+\code{rcpp_score_residual_proposals()}, accepted only if re-stacking strictly
+improves honest nested CV: \code{"none"} (default), \code{"auto"} (active in
+\code{"max"} preset), or \code{"all"}.}
 
 \item{transductive}{Character or logical. Unsupervised Stage 3 transductive feature
 fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states

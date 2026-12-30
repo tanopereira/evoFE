@@ -341,6 +341,30 @@ evo_transformers$row_max <- create_transformer(
   allow_replace = FALSE
 )
 
+evo_transformers$row_zero_count <- create_transformer(
+  name = "row_zero_count",
+  type = "multivariate",
+  input_type = "numeric",
+  apply_func = function(data, gene, state = NULL) {
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_row_zero_count(cols_list, threads = default_threads())
+  },
+  name_generator = function(gene) .gene_col_name(gene, "rzero"),
+  allow_replace = FALSE
+)
+
+evo_transformers$row_skew <- create_transformer(
+  name = "row_skew",
+  type = "multivariate",
+  input_type = "numeric",
+  apply_func = function(data, gene, state = NULL) {
+    cols_list <- lapply(gene$input_cols, function(c) .as_double_col(data[[c]]))
+    rcpp_fused_row_skew(cols_list, threads = default_threads())
+  },
+  name_generator = function(gene) .gene_col_name(gene, "rskew"),
+  allow_replace = FALSE
+)
+
 evo_transformers$relative_rating <- create_transformer(
   name = "relative_rating",
   type = "multivariate",
