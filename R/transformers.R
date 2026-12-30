@@ -69,7 +69,7 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
   t_name %in% c(
     "target_encode", "pooled_target_encode", "target_encode_multiclass",
     "woe_encode", "target_quantile_encode", "cat_interaction_target_encode",
-    "target_sd_encode", "knn_target_encode", "ridge_oof_encode",
+    "target_sd_encode", "knn_target_encode", "ridge_oof_encode", "lgb_oof_encode",
     "numeric_target_encode", "pair_target_encode",
     "supervised_bgpca", "supervised_mca", "supervised_famd"
   )
@@ -149,6 +149,7 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'   \item{\code{target_sd_encode}}{Smoothed within-category target standard deviation encoding with Leave-One-Out training jackknife.}
 #'   \item{\code{knn_target_encode}}{Out-of-fold k-nearest-neighbors target encoding across 1--3 standardized numeric features (\code{k} sampled from \{3, 5, 10, 25\}).}
 #'   \item{\code{ridge_oof_encode}}{Exact closed-form hat-matrix leave-one-out Ridge target encoding across 2--5 standardized numeric features (\code{lambda} sampled from \{0.1, 1, 10, 100\}, polynomial \code{degree} sampled from \{1, 2\}).}
+#'   \item{\code{lgb_oof_encode}}{Shallow fold-local inner-K-fold out-of-fold LightGBM target encoding across numeric features (zero outer-fold leakage; cross-family tree meta-feature for neural/linear learners).}
 #'   \item{\code{cat_interaction_target_encode}}{Smoothed mean-target encoding for joint
 #'     Cartesian interaction of two categorical columns.}
 #'   \item{\code{numeric_target_encode}}{Hierarchical exact-value + quantile-bin empirical-Bayes
@@ -840,6 +841,9 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
   } else if (transformer_name == "ridge_oof_encode") {
     params$lambda <- .sample_one(.transformer_discrete_param_space(transformer_name, "lambda"))
     params$degree <- .sample_one(.transformer_discrete_param_space(transformer_name, "degree"))
+  } else if (transformer_name == "lgb_oof_encode") {
+    params$max_depth <- 3L
+    params$nrounds <- 40L
   } else if (transformer_name %in% c(
     "target_encode",
     "cat_interaction_target_encode",
@@ -896,7 +900,7 @@ mutate_transformer_param <- function(gene, param_name) {
 transformer_max_cols <- function(transformer_name, n_avail, is_multi = TRUE, current_len = 1L, mode = c("add", "modify")) {
   mode <- match.arg(mode)
   if (!is_multi) return(current_len)
-  if (transformer_name %in% c("add", "multiply", "row_min", "row_max", "row_sd", "row_na_count", "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance", "ridge_oof_encode")) {
+  if (transformer_name %in% c("add", "multiply", "row_min", "row_max", "row_sd", "row_na_count", "relative_rating", "geometric_mean", "harmonic_mean", "pythagorean_imbalance", "ridge_oof_encode", "lgb_oof_encode")) {
     min(5L, n_avail)
   } else if (transformer_name %in% c("concat", "knn_target_encode")) {
     min(3L, n_avail)
@@ -919,7 +923,7 @@ filter_transformers_for_task <- function(allowed_t, task = "classification") {
       c(
         "target_encode", "pooled_target_encode", "target_quantile_encode",
         "cat_interaction_target_encode", "numeric_target_encode", "pair_target_encode",
-        "target_sd_encode", "knn_target_encode", "ridge_oof_encode", "woe_encode"
+        "target_sd_encode", "knn_target_encode", "ridge_oof_encode", "lgb_oof_encode", "woe_encode"
       )
     )
   } else if (task == "regression") {

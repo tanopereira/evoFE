@@ -1118,6 +1118,108 @@ test_that("auto ensemble selection supports Hybrid D1+LAPS nested blend and form
   expect_output(print(summary(fake_ens)), "Hybrid D1\\+LAPS")
 })
 
+test_that("Batch 4: Stage 5 auto rank-space competition, LOMO copy-control pruning, and GBM residual blender work cleanly", {
+  skip_if_not_installed("lightgbm")
+  withr::local_seed(1601)
+
+  n <- 240L
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  eta <- 1.4 * x1 - 1.1 * x2 + 0.9 * (x1 * x2)
+  y <- as.integer(stats::rbinom(n, 1L, stats::plogis(eta)))
+  folds <- rep(1:4, length.out = n)
+
+  p1 <- stats::plogis(1.3 * x1 - 0.9 * x2 + stats::rnorm(n, sd = 0.25))
+  p2 <- stats::plogis(1.1 * x1 - 1.2 * x2 + 0.7 * (x1 * x2) + stats::rnorm(n, sd = 0.25))
+  p3 <- stats::plogis(0.9 * x1 - 0.8 * x2 + 0.5 * (x1 * x2) + stats::rnorm(n, sd = 0.35))
+  # Deliberately poisoned model whose extreme tail probabilities hurt simplex stack unless pruned
+  p_bad <- stats::plogis(-1.2 * x1 + 1.1 * x2 + stats::rnorm(n, sd = 0.3))
+  vp_list <- list(m1 = p1, m2 = p2, m3 = p3, m_bad = p_bad)
+
+  # 1. allow_rank_auto competes both unranked (logit/prob) and ranked (rank/rank_logit + ridge_stack on ranks)
+  sel_auto <- evoFE:::.select_nested_stage5_method(
+    y_true = y,
+    val_preds_list = vp_list,
+    task = "classification",
+    metric = "auc",
+    fold_partition = folds,
+    rank_average = TRUE,
+    stack_space_opt = "auto",
+    seed = 1601L,
+    threads = 1L,
+    allow_rank_auto = TRUE
+  )
+  expect_true(is.data.frame(sel_auto$table))
+  expect_true(all(c("logit", "prob", "rank", "rank_logit") %in% sel_auto$table$space_label))
+  expect_true(any(sel_auto$table$method == "ridge_stack" & sel_auto$table$rank_average))
+  expect_true(is.logical(sel_auto$rank_average))
+  expect_true(is.finite(sel_auto$nested_cv_fitness))
+
+  # 2. LOMO copy-control pruning drops harmful/noisy member only when nested CV + folds + bootstrap confirm gain
+  eval_m <- function(yt, pr) compute_metric(yt, pr, task = "classification", metric = "logloss")
+  vp_lomo <- list(m1 = p1, m2 = p2, m3 = p3, m_bad = p_bad)
+  base_st <- evoFE:::.stack_select(
+    y_true = y, val_preds_list = vp_lomo, task = "classification", metric = "logloss",
+    stack_folds = 4L, fold_partition = folds, alpha = 0.5, seed = 1601L,
+    rank_average = FALSE, stack_space = "prob", verbose = FALSE
+  )
+  lomo <- evoFE:::.prune_stage5_candidates_lomo(
+    y_true = y,
+    val_preds_list = vp_lomo,
+    task = "classification",
+    metric = "logloss",
+    folds = folds,
+    stack_alpha = 0.5,
+    seed = 1601L,
+    rank_average = FALSE,
+    stack_space = "prob",
+    eval_metric = eval_m,
+    base_st = base_st
+  )
+  expect_true(!is.null(lomo))
+  expect_gte(length(lomo$dropped_names), 1L)
+  expect_gt(lomo$st_pruned$stack_cv_fitness, base_st$stack_cv_fitness)
+  expect_true(all(lomo$st_pruned$weights[lomo$dropped_names] == 0.0))
+
+  # 3. Shallow depth-2 GBM residual blender catches a nonlinear regime shift missed by linear stack
+  dt_reg <- data.table::data.table(x1 = x1, x2 = x2, y = 2.0 * x1 - 1.5 * x2 + 3.0 * ifelse(x1 > 0 & x2 > 0, 1.0, -0.3) + stats::rnorm(n, sd = 0.2))
+  base_p1 <- 2.0 * x1 - 1.5 * x2 + stats::rnorm(n, sd = 0.15)
+  base_p2 <- 1.9 * x1 - 1.6 * x2 + stats::rnorm(n, sd = 0.15)
+  ind_dummy <- create_individual(
+    genes = list(),
+    numeric_cols = c("x1", "x2"),
+    all_numeric_cols = c("x1", "x2")
+  )
+  rb_gbm <- evoFE:::.fit_residual_blender(
+    y_true = dt_reg$y,
+    val_preds_list = list(m1 = base_p1, m2 = base_p2),
+    weights = c(m1 = 0.5, m2 = 0.5),
+    active_recipes = list(m1 = ind_dummy, m2 = ind_dummy),
+    data = dt_reg,
+    target_col = "y",
+    task = "regression",
+    metric = "rmse",
+    stack_space = "prob",
+    residual_blender = "gbm",
+    fold_partition = folds,
+    seed = 1601L,
+    threads = 1L,
+    verbose = FALSE
+  )
+  expect_s3_class(rb_gbm, "evo_residual_blender")
+  expect_equal(rb_gbm$mode, "gbm")
+  expect_gt(rb_gbm$blender_score, rb_gbm$base_score)
+
+  p_new <- evoFE:::.predict_residual_blender(
+    rb_gbm,
+    base_preds = 0.5 * base_p1[1:20] + 0.5 * base_p2[1:20],
+    newdata = dt_reg[1:20, ],
+    preds_list = list(m1 = base_p1[1:20], m2 = base_p2[1:20])
+  )
+  expect_length(p_new, 20L)
+  expect_true(all(is.finite(p_new)))
+})
+
 
 
 

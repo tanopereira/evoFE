@@ -83,6 +83,7 @@ for the evolutionary feature-engineering search.  Every entry is an
   \item{\code{target_sd_encode}}{Smoothed within-category target standard deviation encoding with Leave-One-Out training jackknife.}
   \item{\code{knn_target_encode}}{Out-of-fold k-nearest-neighbors target encoding across 1--3 standardized numeric features (\code{k} sampled from \{3, 5, 10, 25\}).}
   \item{\code{ridge_oof_encode}}{Exact closed-form hat-matrix leave-one-out Ridge target encoding across 2--5 standardized numeric features (\code{lambda} sampled from \{0.1, 1, 10, 100\}, polynomial \code{degree} sampled from \{1, 2\}).}
+  \item{\code{lgb_oof_encode}}{Shallow fold-local inner-K-fold out-of-fold LightGBM target encoding across numeric features (zero outer-fold leakage; cross-family tree meta-feature for neural/linear learners).}
   \item{\code{cat_interaction_target_encode}}{Smoothed mean-target encoding for joint
     Cartesian interaction of two categorical columns.}
   \item{\code{numeric_target_encode}}{Hierarchical exact-value + quantile-bin empirical-Bayes

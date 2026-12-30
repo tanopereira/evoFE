@@ -33,11 +33,13 @@ run_competition_pipeline(
   supervised_stage4 = FALSE,
   bag_folds = TRUE,
   rank_average = NULL,
-  stage5_stack_space = c("auto", "prob", "logit"),
-  stage5_residual_blender = c("none", "auto", "lm", "spline_lm"),
+  stage5_stack_space = c("auto", "prob", "logit", "rank"),
+  stage5_residual_blender = c("none", "auto", "lm", "spline_lm", "gbm"),
   stage5_method = c("auto", "stack", "ridge_stack", "caruana", "laps", "equal"),
   stage4_portfolio_k = NULL,
   stage4_seeds = NULL,
+  stage4_oof_stack_features = c("auto", "none", "all"),
+  stage4_multi_view = c("auto", "none", "all"),
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
   fold_ids = NULL,
@@ -145,26 +147,27 @@ zero target leakage, and passes those \strong{unfitted} symbolic gene formulas v
 \item{bag_folds}{Logical (default \code{TRUE}). Retains and averages all \code{cv_folds}
 fold models during test prediction.}
 
-\item{rank_average}{Logical or NULL. If \code{TRUE}, ranks predictions to uniform
-percentiles prior to stacking and inference. If \code{NULL} (default), automatically
-defaults to \code{TRUE} if \code{metric} is rank-invariant (e.g. \code{"auc"},
-\code{"aucpr"}), and \code{FALSE} otherwise. Set to \code{TRUE} when optimizing
-calibration metrics like \code{"ts_refinement"} during feature evolution while
-submitting to a rank-based competition evaluation metric like AUC.}
+\item{rank_average}{Logical, \code{"auto"}, or NULL. If \code{TRUE}, ranks predictions
+to uniform percentiles prior to stacking and inference. If \code{"auto"}, competes
+unranked and rank-transformed stacking spaces via nested CV when the ensemble metric
+is rank-invariant. If \code{NULL} (default), automatically defaults to \code{TRUE}
+if \code{metric} is rank-invariant (e.g. \code{"auc"}, \code{"aucpr"}), and
+\code{FALSE} otherwise.}
 
 \item{stage5_stack_space}{Character string. Blending space for Stage 5 stacking:
-\code{"auto"} (default, uses \code{"logit"} for classification/multiclass when
-\code{rank_average = FALSE}, else \code{"prob"}), \code{"prob"}, or \code{"logit"}.}
+\code{"auto"} (default, competes spaces via nested CV), \code{"prob"},
+\code{"logit"}, or \code{"rank"}.}
 
 \item{stage5_residual_blender}{Character string. Optional second-stage residual model
 fit on top of Stage 5 ensemble margins: \code{"none"} (default), \code{"auto"}
-(nested-CV gated ridge residual with base-model disagreement meta-features),
-\code{"lm"}, or \code{"spline_lm"}.}
+(nested-CV gated competition between ridge and shallow depth-2 LightGBM residual
+models with base-model disagreement meta-features), \code{"lm"},
+\code{"spline_lm"}, or \code{"gbm"}.}
 
 \item{stage5_method}{Character string. Stage 5 ensembling strategy: \code{"auto"}
 (default, nested-CV tournament across \code{"stack"}, \code{"ridge_stack"},
-\code{"laps"}, and \code{"equal"}), \code{"stack"}, \code{"ridge_stack"},
-\code{"caruana"}, \code{"laps"}, or \code{"equal"}.}
+\code{"laps"}, \code{"stack_laps"}, and \code{"equal"}), \code{"stack"},
+\code{"ridge_stack"}, \code{"caruana"}, \code{"laps"}, or \code{"equal"}.}
 
 \item{stage4_portfolio_k}{Optional positive integer specifying how many diverse
 top-K BHBO configurations to retain per tuned Stage 4 evaluator for Stage 5
@@ -176,6 +179,18 @@ the canonical CV folds (default \code{NULL}: \code{2L} for neural models
 \code{realmlp}/\code{tabm} under \code{preset = "max"}, \code{1L} otherwise).
 Tuned evaluators tune once on seed 1 and bag additional seeds using the winning
 hyperparameters.}
+
+\item{stage4_oof_stack_features}{Character string. Controls fold-honest Level-1.5
+cross-family OOF meta-feature injection in Stage 4 (\code{ridge_oof_encode} for
+tree models; \code{lgb_oof_encode} for neural/linear models, fit strictly inside
+each outer training fold): \code{"auto"} (default, follows preset: \code{FALSE}
+in \code{"fast"}, \code{TRUE} in \code{"standard"}/\code{"max"}), \code{"all"},
+or \code{"none"}.}
+
+\item{stage4_multi_view}{Character string. Controls Stage 4 multi-view diversity
+training on each evaluator's distinct Stage 3 runner-up feature view:
+\code{"auto"} (default, active in \code{"max"} preset), \code{"all"}, or
+\code{"none"}.}
 
 \item{transductive}{Character or logical. Unsupervised Stage 3 transductive feature
 fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states

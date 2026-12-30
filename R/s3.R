@@ -388,6 +388,9 @@ print.evo_ensemble <- function(x, ...) {
 
   active_names <- names(x$weights[abs(x$weights) > 1e-12])
   cat(sprintf("  Active Islands:       %d / %d\n", length(active_names), length(x$weights)))
+  if (!is.null(x$pruned_candidates) && length(x$pruned_candidates) > 0L) {
+    cat(sprintf("  LOMO Pruned:          %d (%s)\n", length(x$pruned_candidates), paste(x$pruned_candidates, collapse = ", ")))
+  }
 
   if (!is.null(x$baseline_fitness) && is.finite(x$baseline_fitness)) {
     cat(sprintf("  Baseline Score:       %.4f\n", x$baseline_fitness))

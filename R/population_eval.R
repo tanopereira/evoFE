@@ -36,6 +36,8 @@
       TRUE
     } else if (t_nm == "ridge_oof_encode" && all(p_nms %in% c("degree", "lambda"))) {
       TRUE
+    } else if (t_nm == "lgb_oof_encode" && all(p_nms %in% c("max_depth", "nrounds"))) {
+      TRUE
     } else if (t_nm == "umap_genie" && all(p_nms %in% c("k", "gini_threshold", "n_neighbors", "dens_scale"))) {
       TRUE
     } else if (t_nm == "umap_lumbermark" && all(p_nms %in% c("k", "n_neighbors", "dens_scale"))) {

@@ -36,17 +36,20 @@
 
 #' Resolve Ensemble Blending Space
 #'
-#' Resolves \code{"prob"}, \code{"logit"}, or \code{"auto"} into a concrete
-#' blending space (\code{"prob"} or \code{"logit"}).
+#' Resolves \code{"prob"}, \code{"logit"}, \code{"rank"}, or \code{"auto"} into
+#' a concrete blending space (\code{"prob"} or \code{"logit"}).
 #'
 #' @keywords internal
 #' @noRd
-.resolve_stack_space <- function(stack_space = c("prob", "logit", "auto"),
+.resolve_stack_space <- function(stack_space = c("prob", "logit", "rank", "auto"),
                                  task = "classification",
                                  metric = NULL,
                                  rank_average = FALSE) {
   if (is.null(stack_space)) stack_space <- "prob"
-  stack_space <- match.arg(stack_space, c("prob", "logit", "auto"))
+  stack_space <- match.arg(stack_space, c("prob", "logit", "rank", "auto"))
+  if (identical(stack_space, "rank")) {
+    return("prob")
+  }
   if (!identical(stack_space, "auto")) {
     return(stack_space)
   }
@@ -1552,6 +1555,116 @@
 #' verifies via honest out-of-fold predictions that it improves over the base
 #' ensemble. Returns \code{NULL} if no improvement is observed.
 #'
+#' Fit a tightly regularized shallow LightGBM residual booster on top of base_margin
+#'
+#' Strictly outer-fold out-of-fold evaluated on \code{foldid} with \code{init_score = base_margin}.
+#' @keywords internal
+#' @noRd
+.fit_gbm_residual_candidate <- function(x_fit, y_true, base_margin, task, metric,
+                                        foldid, eval_fn, threads = 1L) {
+  if (!requireNamespace("lightgbm", quietly = TRUE)) return(NULL)
+  if (!(task %in% c("regression", "classification"))) return(NULL)
+  n_obs <- nrow(x_fit)
+  if (is.null(n_obs) || n_obs < 60L) return(NULL)
+
+  x_mat <- if (inherits(x_fit, "Matrix")) as.matrix(x_fit) else as.matrix(x_fit)
+  storage.mode(x_mat) <- "double"
+  if (ncol(x_mat) == 0L) return(NULL)
+  keep_cols <- seq_len(ncol(x_mat))
+  if (ncol(x_mat) > 64L) {
+    # Prioritize disagreement meta-features (tail columns) plus highest-variance design cols
+    v_sc <- apply(x_mat, 2L, function(v) {
+      s <- stats::sd(v, na.rm = TRUE)
+      if (is.finite(s)) s else 0.0
+    })
+    keep_cols <- sort(order(-v_sc)[seq_len(64L)])
+    x_mat <- x_mat[, keep_cols, drop = FALSE]
+  }
+  x_mat[!is.finite(x_mat)] <- 0.0
+
+  y_num <- if (identical(task, "classification")) as.numeric(encode_binary_target(y_true)) else as.numeric(y_true)
+  u_f <- sort(unique(foldid))
+  if (length(u_f) < 2L) return(NULL)
+
+  n_th <- max(1L, as.integer(if (!is.null(threads)) threads else getOption("evoFE.threads", 1L)))
+  lgb_params <- list(
+    objective = if (identical(task, "classification")) "binary" else "regression",
+    boosting_type = "gbdt",
+    learning_rate = 0.03,
+    max_depth = 2L,
+    num_leaves = 4L,
+    min_data_in_leaf = max(16L, min(128L, as.integer(n_obs %/% 40L))),
+    lambda_l2 = 15.0,
+    feature_fraction = 0.8,
+    bagging_fraction = 0.8,
+    bagging_freq = 1L,
+    num_threads = n_th,
+    verbose = -1L,
+    deterministic = TRUE,
+    seed = 42L,
+    feature_fraction_seed = 42L,
+    bagging_seed = 42L
+  )
+
+  oof_margin <- rep(NA_real_, n_obs)
+  fold_boosters <- vector("list", length(u_f))
+  fold_strs <- vector("list", length(u_f))
+  for (fi in seq_along(u_f)) {
+    fk <- u_f[fi]
+    tr <- which(foldid != fk)
+    va <- which(foldid == fk)
+    if (length(tr) < 20L || length(va) < 1L) return(NULL)
+    dtr <- lightgbm::lgb.Dataset(
+      data = x_mat[tr, , drop = FALSE],
+      label = y_num[tr],
+      init_score = base_margin[tr],
+      free_raw_data = TRUE
+    )
+    dva <- lightgbm::lgb.Dataset(
+      data = x_mat[va, , drop = FALSE],
+      label = y_num[va],
+      init_score = base_margin[va],
+      reference = dtr,
+      free_raw_data = TRUE
+    )
+    mod_k <- tryCatch(
+      lightgbm::lgb.train(
+        params = lgb_params,
+        data = dtr,
+        nrounds = 80L,
+        valids = list(val = dva),
+        early_stopping_rounds = 12L,
+        verbose = -1L
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(mod_k)) return(NULL)
+    bi <- tryCatch(as.integer(mod_k$best_iter), error = function(e) 0L)
+    if (is.na(bi) || bi <= 0L) return(NULL)
+    raw_delta <- tryCatch(
+      as.numeric(stats::predict(mod_k, x_mat[va, , drop = FALSE], type = "raw", params = list(num_threads = n_th))),
+      error = function(e) NULL
+    )
+    if (is.null(raw_delta) || length(raw_delta) != length(va) || any(!is.finite(raw_delta))) return(NULL)
+    oof_margin[va] <- base_margin[va] + raw_delta
+    fold_boosters[[fi]] <- mod_k
+    fold_strs[[fi]] <- tryCatch(mod_k$save_model_to_string(), error = function(e) NULL)
+  }
+
+  if (any(!is.finite(oof_margin))) return(NULL)
+  oof_pred <- if (identical(task, "classification")) stats::plogis(oof_margin) else oof_margin
+  sc <- eval_fn(y_true, oof_pred)
+  if (!is.finite(sc)) return(NULL)
+
+  list(
+    fold_boosters = fold_boosters,
+    fold_strs = fold_strs,
+    keep_cols = keep_cols,
+    oof_pred = oof_pred,
+    score = sc
+  )
+}
+
 #' @keywords internal
 #' @noRd
 .fit_residual_blender <- function(y_true, val_preds_list, weights,
@@ -1559,7 +1672,7 @@
                                   task, metric, num_class = NULL, classes = NULL,
                                   stack_space = "prob",
                                   intercept = NULL,
-                                  residual_blender = c("none", "auto", "lm", "spline_lm"),
+                                  residual_blender = c("none", "auto", "lm", "spline_lm", "gbm"),
                                   fold_partition = NULL,
                                   active_cat_schemas = NULL,
                                   base_oof = NULL,
@@ -1568,13 +1681,21 @@
   residual_blender <- match.arg(residual_blender)
   if (identical(residual_blender, "none")) return(NULL)
   if (isTRUE(rank_average)) return(NULL)
-  if (!requireNamespace("glmnet", quietly = TRUE)) {
-    warning("Package 'glmnet' is required for residual_blender; skipping.")
+
+  is_auto_rb <- identical(residual_blender, "auto")
+  is_gbm_only <- identical(residual_blender, "gbm")
+  if (!is_gbm_only && !requireNamespace("glmnet", quietly = TRUE)) {
+    if (!is_auto_rb || !requireNamespace("lightgbm", quietly = TRUE)) {
+      warning("Package 'glmnet' is required for residual_blender; skipping.")
+      return(NULL)
+    }
+  }
+  if (is_gbm_only && !requireNamespace("lightgbm", quietly = TRUE)) {
+    warning("Package 'lightgbm' is required for residual_blender = 'gbm'; skipping.")
     return(NULL)
   }
 
-  is_auto_rb <- identical(residual_blender, "auto")
-  eff_mode <- if (is_auto_rb) "lm" else residual_blender
+  eff_mode <- if (is_auto_rb || is_gbm_only) "lm" else residual_blender
 
   n_y <- length(y_true)
   use_provided_oof <- !is.null(base_oof) &&
@@ -1623,8 +1744,8 @@
     return(NULL)
   }
 
-  # Augment with base-model disagreement meta-features in "auto" mode
-  use_disagreement <- is_auto_rb && length(val_preds_list) >= 2L
+  # Augment with base-model disagreement meta-features in "auto" and "gbm" modes
+  use_disagreement <- (is_auto_rb || is_gbm_only) && length(val_preds_list) >= 2L
   x_fit <- design$x
   if (isTRUE(use_disagreement)) {
     dis_mat <- .build_disagreement_meta_features(val_preds_list, task = task, stack_space = stack_space)
@@ -1649,20 +1770,6 @@
     })
   }
 
-  fit <- tryCatch({
-    glmnet::cv.glmnet(
-      x = x_fit,
-      y = y_fit,
-      family = fam,
-      alpha = 0,
-      offset = base_margin,
-      foldid = foldid,
-      keep = TRUE,
-      standardize = TRUE
-    )
-  }, error = function(e) NULL)
-  if (is.null(fit) || is.null(fit$fit.preval)) return(NULL)
-
   eval_fn <- function(y, p) {
     if (is.null(p) || length(p) == 0L) return(-Inf)
     mask <- if (is.matrix(p)) !is.na(p[, 1L]) & !is.na(y) else !is.na(p) & !is.na(y)
@@ -1675,54 +1782,115 @@
     if (is.na(res) || is.nan(res)) -Inf else res
   }
 
-  idx_min <- which.min(abs(fit$lambda - fit$lambda.min))
-  oof_pred <- if (fam == "gaussian") {
-    as.numeric(fit$fit.preval[, idx_min])
-  } else if (fam == "binomial") {
-    stats::plogis(as.numeric(fit$fit.preval[, idx_min]))
-  } else {
-    .logit_to_prob(fit$fit.preval[, , idx_min])
-  }
-  # Free N x nlambda prevalidation array & recorded call payloads (~400 MB on 500k rows)
-  fit$fit.preval <- NULL
-  fit$foldid <- NULL
-  fit$call <- call("cv.glmnet", alpha = 0)
-  if (!is.null(fit$glmnet.fit)) {
-    fit$glmnet.fit$call <- call("glmnet", alpha = 0)
+  base_score <- eval_fn(y_true, base_oof)
+  min_gain <- if (is_auto_rb) 1e-5 else 1e-6
+
+  check_passes <- function(oof_cand, cand_sc) {
+    if (!is.finite(cand_sc) || cand_sc <= base_score + min_gain) return(FALSE)
+    if (is_auto_rb || is_gbm_only) {
+      u_f <- sort(unique(foldid))
+      if (length(u_f) >= 3L) {
+        f_wins <- sum(vapply(u_f, function(fk) {
+          idx_k <- which(foldid == fk)
+          pb <- if (is.matrix(base_oof)) base_oof[idx_k, , drop = FALSE] else base_oof[idx_k]
+          pr <- if (is.matrix(oof_cand)) oof_cand[idx_k, , drop = FALSE] else oof_cand[idx_k]
+          eval_fn(y_true[idx_k], pr) > eval_fn(y_true[idx_k], pb)
+        }, logical(1L)))
+        if (f_wins <= (length(u_f) / 2.0)) return(FALSE)
+      }
+    }
+    TRUE
   }
 
-  base_score <- eval_fn(y_true, base_oof)
-  blend_score <- eval_fn(y_true, oof_pred)
-  min_gain <- if (is_auto_rb) 1e-5 else 1e-6
-  passes_fold_majority <- TRUE
-  if (is_auto_rb) {
-    u_f <- sort(unique(foldid))
-    if (length(u_f) >= 3L) {
-      f_wins <- sum(vapply(u_f, function(fk) {
-        idx_k <- which(foldid == fk)
-        pb <- if (is.matrix(base_oof)) base_oof[idx_k, , drop = FALSE] else base_oof[idx_k]
-        pr <- if (is.matrix(oof_pred)) oof_pred[idx_k, , drop = FALSE] else oof_pred[idx_k]
-        eval_fn(y_true[idx_k], pr) > eval_fn(y_true[idx_k], pb)
-      }, logical(1L)))
-      passes_fold_majority <- f_wins > (length(u_f) / 2.0)
+  # 1. Ridge / spline-ridge candidate
+  best_kind <- NULL
+  best_score <- -Inf
+  best_oof <- NULL
+  best_fit <- NULL
+  best_gbm <- NULL
+
+  if (!is_gbm_only && requireNamespace("glmnet", quietly = TRUE)) {
+    fit <- tryCatch({
+      glmnet::cv.glmnet(
+        x = x_fit,
+        y = y_fit,
+        family = fam,
+        alpha = 0,
+        offset = base_margin,
+        foldid = foldid,
+        keep = TRUE,
+        standardize = TRUE
+      )
+    }, error = function(e) NULL)
+    if (!is.null(fit) && !is.null(fit$fit.preval)) {
+      idx_min <- which.min(abs(fit$lambda - fit$lambda.min))
+      oof_pred <- if (fam == "gaussian") {
+        as.numeric(fit$fit.preval[, idx_min])
+      } else if (fam == "binomial") {
+        stats::plogis(as.numeric(fit$fit.preval[, idx_min]))
+      } else {
+        .logit_to_prob(fit$fit.preval[, , idx_min])
+      }
+      fit$fit.preval <- NULL
+      fit$foldid <- NULL
+      fit$call <- call("cv.glmnet", alpha = 0)
+      if (!is.null(fit$glmnet.fit)) {
+        fit$glmnet.fit$call <- call("glmnet", alpha = 0)
+      }
+      sc_lm <- eval_fn(y_true, oof_pred)
+      if (check_passes(oof_pred, sc_lm)) {
+        best_kind <- eff_mode
+        best_score <- sc_lm
+        best_oof <- oof_pred
+        best_fit <- fit
+      }
     }
   }
-  if (!is.finite(blend_score) || blend_score <= base_score + min_gain || !passes_fold_majority) {
+
+  # 2. Shallow depth-2 LightGBM regime-aware residual candidate (for "gbm" or "auto")
+  if ((is_gbm_only || is_auto_rb) && task %in% c("regression", "classification") &&
+      n_obs >= 80L && requireNamespace("lightgbm", quietly = TRUE)) {
+    gbm_res <- .fit_gbm_residual_candidate(
+      x_fit = x_fit,
+      y_true = y_true,
+      base_margin = base_margin,
+      task = task,
+      metric = metric,
+      foldid = foldid,
+      eval_fn = eval_fn,
+      threads = threads
+    )
+    if (!is.null(gbm_res) && check_passes(gbm_res$oof_pred, gbm_res$score) &&
+        gbm_res$score > best_score + 1e-6) {
+      best_kind <- "gbm"
+      best_score <- gbm_res$score
+      best_oof <- gbm_res$oof_pred
+      best_fit <- NULL
+      best_gbm <- gbm_res
+    }
+  }
+
+  if (is.null(best_kind)) {
     if (verbose) {
-      message(sprintf("  Residual blender (%s) did not improve OOF (%.4f <= %.4f); keeping base ensemble.",
-                      residual_blender, blend_score, base_score))
+      message(sprintf("  Residual blender (%s) did not improve OOF (base: %.4f); keeping base ensemble.",
+                      residual_blender, base_score))
     }
     return(NULL)
   }
 
   if (verbose) {
-    message(sprintf("  Residual blender (%s) improved OOF: %.4f -> %.4f",
-                    residual_blender, base_score, blend_score))
+    message(sprintf("  Residual blender (%s -> %s) improved OOF: %.4f -> %.4f",
+                    residual_blender, best_kind, base_score, best_score))
   }
 
   structure(
     list(
-      fit = fit,
+      fit = best_fit,
+      gbm_fit = if (!is.null(best_gbm)) list(
+        fold_boosters = best_gbm$fold_boosters,
+        fold_strs = best_gbm$fold_strs,
+        keep_cols = best_gbm$keep_cols
+      ) else NULL,
       spec = design$spec,
       active_recipes = clean_recipes,
       active_cat_schemas = active_cat_schemas,
@@ -1730,11 +1898,12 @@
       task = task,
       classes = if (task == "multiclass") levels(y_fit) else classes,
       stack_space = stack_space,
-      mode = eff_mode,
+      design_mode = eff_mode,
+      mode = best_kind,
       use_disagreement = isTRUE(use_disagreement),
       base_score = base_score,
-      blender_score = blend_score,
-      oof_preds = oof_pred
+      blender_score = best_score,
+      oof_preds = best_oof
     ),
     class = "evo_residual_blender"
   )
@@ -1745,14 +1914,16 @@
 #' @keywords internal
 #' @noRd
 .predict_residual_blender <- function(blender, base_preds, newdata, preds_list = NULL) {
-  if (is.null(blender) || is.null(blender$fit)) return(base_preds)
+  if (is.null(blender) || (is.null(blender$fit) && is.null(blender$gbm_fit))) return(base_preds)
 
+  d_mode <- if (!is.null(blender$design_mode)) blender$design_mode else blender$mode
+  if (identical(d_mode, "gbm")) d_mode <- "lm"
   design <- .build_residual_design(
     active_recipes = blender$active_recipes,
     data = newdata,
     target_col = blender$target_col,
     active_cat_schemas = blender$active_cat_schemas,
-    mode = blender$mode,
+    mode = d_mode,
     fit_spec = blender$spec
   )
   if (is.null(design)) return(base_preds)
@@ -1780,6 +1951,43 @@
     m <- .prob_to_logit(base_preds)
     if (!is.null(blender$classes)) colnames(m) <- blender$classes
     m
+  }
+
+  if (identical(blender$mode, "gbm") && !is.null(blender$gbm_fit)) {
+    if (!requireNamespace("lightgbm", quietly = TRUE)) return(base_preds)
+    x_mat <- as.matrix(x_new)
+    storage.mode(x_mat) <- "double"
+    kc <- blender$gbm_fit$keep_cols
+    if (!is.null(kc) && max(kc) <= ncol(x_mat)) {
+      x_mat <- x_mat[, kc, drop = FALSE]
+    }
+    x_mat[!is.finite(x_mat)] <- 0.0
+    n_th <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+    boosters <- blender$gbm_fit$fold_boosters
+    strs <- blender$gbm_fit$fold_strs
+    delta_sum <- rep(0.0, nrow(x_mat))
+    n_ok <- 0L
+    for (bi in seq_along(boosters)) {
+      p_k <- tryCatch(
+        as.numeric(stats::predict(boosters[[bi]], x_mat, type = "raw", params = list(num_threads = n_th))),
+        error = function(e) {
+          if (!is.null(strs[[bi]]) && nzchar(strs[[bi]])) {
+            m_r <- tryCatch(lightgbm::lgb.load(model_str = strs[[bi]]), error = function(e2) NULL)
+            if (!is.null(m_r)) {
+              return(as.numeric(stats::predict(m_r, x_mat, type = "raw", params = list(num_threads = n_th))))
+            }
+          }
+          NULL
+        }
+      )
+      if (!is.null(p_k) && length(p_k) == nrow(x_mat) && all(is.finite(p_k))) {
+        delta_sum <- delta_sum + p_k
+        n_ok <- n_ok + 1L
+      }
+    }
+    if (n_ok == 0L) return(base_preds)
+    comb_margin <- newoffset + (delta_sum / n_ok)
+    return(if (identical(blender$task, "classification")) stats::plogis(comb_margin) else as.numeric(comb_margin))
   }
 
   pred <- tryCatch({

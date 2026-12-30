@@ -1784,3 +1784,150 @@ evo_transformers$ridge_oof_encode <- create_transformer(
   },
   name_generator = function(gene) .gene_col_name(gene, "rdgte")
 )
+
+evo_transformers$lgb_oof_encode <- create_transformer(
+  name = "lgb_oof_encode",
+  type = "supervised_multivariate",
+  input_type = "numeric",
+  output_type = "numeric",
+  fit_func = function(data, gene, target_col) {
+    input_cols <- gene$input_cols
+    y <- .normalize_target_for_encoding(data[[target_col]])
+    if (is.null(y)) {
+      return(list(valid = FALSE, global_mean = 0.0, loo_train = NULL))
+    }
+    valid_y <- !is.na(y) & is.finite(y)
+    if (sum(valid_y) < 20L || !requireNamespace("lightgbm", quietly = TRUE)) {
+      gm <- if (any(valid_y)) mean(y[valid_y]) else 0.0
+      return(list(valid = FALSE, global_mean = if (is.finite(gm)) gm else 0.0, loo_train = NULL))
+    }
+    y_fit <- y[valid_y]
+    global_mean <- mean(y_fit)
+    if (!is.finite(global_mean)) global_mean <- 0.0
+    if (.safe_sd(y_fit) < 1e-12) {
+      return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
+    }
+
+    X_all <- .extract_numeric_matrix(data, input_cols)
+    X_fit <- X_all[valid_y, , drop = FALSE]
+    sigma <- vapply(seq_len(ncol(X_fit)), function(j) .safe_sd(X_fit[, j]), numeric(1L))
+    keep_cols <- which(!is.na(sigma) & is.finite(sigma) & sigma >= 1e-8)
+    if (length(keep_cols) == 0L) {
+      return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
+    }
+    X_all_k <- X_all[, keep_cols, drop = FALSE]
+    X_fit_k <- X_fit[, keep_cols, drop = FALSE]
+    n_fit <- nrow(X_fit_k)
+
+    max_d <- if (!is.null(gene$params$max_depth)) as.integer(gene$params$max_depth) else 3L
+    nrounds <- if (!is.null(gene$params$nrounds)) as.integer(gene$params$nrounds) else 40L
+    is_bin <- all(y_fit == 0.0 | y_fit == 1.0)
+    n_th <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+    lgb_params <- list(
+      objective = if (is_bin) "binary" else "regression",
+      boosting_type = "gbdt",
+      learning_rate = 0.05,
+      max_depth = max(2L, min(4L, max_d)),
+      num_leaves = min(15L, as.integer(2L^max(2L, min(4L, max_d)))),
+      min_data_in_leaf = max(8L, min(64L, as.integer(n_fit %/% 25L))),
+      lambda_l2 = 5.0,
+      feature_fraction = 0.8,
+      bagging_fraction = 0.8,
+      bagging_freq = 1L,
+      num_threads = n_th,
+      verbose = -1L,
+      deterministic = TRUE,
+      seed = 42L,
+      feature_fraction_seed = 42L,
+      bagging_seed = 42L
+    )
+
+    fit_one_lgb <- function(xm, ym) {
+      dtr <- lightgbm::lgb.Dataset(data = xm, label = ym, free_raw_data = TRUE)
+      tryCatch(
+        lightgbm::lgb.train(
+          params = lgb_params,
+          data = dtr,
+          nrounds = max(10L, min(80L, nrounds)),
+          verbose = -1L
+        ),
+        error = function(e) NULL
+      )
+    }
+
+    full_mod <- fit_one_lgb(X_fit_k, y_fit)
+    if (is.null(full_mod)) {
+      return(list(valid = FALSE, global_mean = global_mean, loo_train = NULL))
+    }
+
+    all_folds <- .make_oof_folds(y, data = data)
+    u_f <- sort(unique(all_folds[valid_y]))
+    loo_vals <- rep.int(global_mean, nrow(X_all_k))
+    if (length(u_f) >= 2L) {
+      folds_fit <- all_folds[valid_y]
+      for (fk in u_f) {
+        in_fit_k <- which(folds_fit == fk)
+        in_all_k <- which(all_folds == fk)
+        if (length(in_fit_k) >= n_fit - 10L) next
+        mod_k <- fit_one_lgb(X_fit_k[-in_fit_k, , drop = FALSE], y_fit[-in_fit_k])
+        if (!is.null(mod_k)) {
+          pk <- tryCatch(
+            as.numeric(stats::predict(mod_k, X_all_k[in_all_k, , drop = FALSE], params = list(num_threads = n_th))),
+            error = function(e) rep.int(global_mean, length(in_all_k))
+          )
+          loo_vals[in_all_k] <- pk
+        }
+      }
+    }
+
+    clip_bounds <- if (is_bin) {
+      c(0.0, 1.0)
+    } else {
+      s_y <- .safe_sd(y_fit)
+      c(min(y_fit) - s_y, max(y_fit) + s_y)
+    }
+    loo_vals <- pmin(pmax(loo_vals, clip_bounds[1L]), clip_bounds[2L])
+    loo_vals[!is.finite(loo_vals)] <- global_mean
+    mod_str <- tryCatch(full_mod$save_model_to_string(), error = function(e) NULL)
+
+    list(
+      valid = TRUE,
+      keep_cols = keep_cols,
+      model = full_mod,
+      model_str = mod_str,
+      clip_bounds = clip_bounds,
+      global_mean = global_mean,
+      loo_train = loo_vals
+    )
+  },
+  apply_func = function(data, gene, state) {
+    n_out <- nrow(data)
+    if (n_out == 0L) return(numeric(0))
+    g_mean <- if (!is.null(state) && !is.null(state$global_mean) && is.finite(state$global_mean)) state$global_mean else 0.0
+    if (is.null(state) || isTRUE(state$valid == FALSE) || is.null(state$keep_cols) ||
+        !requireNamespace("lightgbm", quietly = TRUE)) {
+      return(rep(g_mean, n_out))
+    }
+    X_new <- .extract_numeric_matrix(data, gene$input_cols[state$keep_cols])
+    n_th <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+    mod <- state$model
+    preds <- tryCatch(
+      as.numeric(stats::predict(mod, X_new, params = list(num_threads = n_th))),
+      error = function(e) {
+        if (!is.null(state$model_str) && nzchar(state$model_str)) {
+          mod_r <- tryCatch(lightgbm::lgb.load(model_str = state$model_str), error = function(e2) NULL)
+          if (!is.null(mod_r)) {
+            return(as.numeric(stats::predict(mod_r, X_new, params = list(num_threads = n_th))))
+          }
+        }
+        rep.int(g_mean, n_out)
+      }
+    )
+    if (!is.null(state$clip_bounds) && length(state$clip_bounds) == 2L) {
+      preds <- pmin(pmax(preds, state$clip_bounds[1L]), state$clip_bounds[2L])
+    }
+    preds[!is.finite(preds)] <- g_mean
+    preds
+  },
+  name_generator = function(gene) .gene_col_name(gene, "lgbte")
+)

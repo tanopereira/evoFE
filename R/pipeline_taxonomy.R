@@ -115,7 +115,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
       "target_encode", "pooled_target_encode", "target_encode_multiclass",
       "target_quantile_encode", "cat_interaction_target_encode",
       "numeric_target_encode", "pair_target_encode", "target_sd_encode",
-      "knn_target_encode", "ridge_oof_encode", "woe_encode"
+      "knn_target_encode", "ridge_oof_encode", "lgb_oof_encode", "woe_encode"
     ),
     linear_proj = c(
       "pca", "truncated_svd", "random_projection", "mca", "famd",

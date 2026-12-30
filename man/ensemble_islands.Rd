@@ -16,8 +16,8 @@ ensemble_islands(
   stack_alpha = 0.5,
   metric = NULL,
   rank_average = NULL,
-  stack_space = c("prob", "logit", "auto"),
-  residual_blender = c("none", "auto", "lm", "spline_lm"),
+  stack_space = c("prob", "logit", "rank", "auto"),
+  residual_blender = c("none", "auto", "lm", "spline_lm", "gbm"),
   bag_folds = NULL,
   seed = NULL,
   threads = NULL,
@@ -65,22 +65,26 @@ stacking meta-learner (\code{1} = lasso, \code{0} = ridge). Default: \code{0.5}.
 inherited from the recipes (e.g. \code{"auc"} when ensembling models trained on
 calibration metrics like \code{"ts_refinement"}).}
 
-\item{rank_average}{Logical or NULL. If \code{TRUE}, ranks predictions to uniform
-quantiles in [0, 1] before computing ensemble weights and predictions.
-Recommended for ranking-based metrics like AUC. If \code{NULL} (default),
-automatically defaults to \code{TRUE} when \code{metric = "auc"}.}
+\item{rank_average}{Logical, \code{"auto"}, or \code{NULL}. If \code{TRUE},
+ranks predictions to uniform quantiles in [0, 1] before computing ensemble
+weights and predictions. If \code{"auto"} alongside \code{method = "auto"},
+competes unranked and rank-transformed stacking spaces honestly via nested CV
+for rank-invariant metrics. If \code{NULL} (default), automatically defaults
+to \code{TRUE} for rank-invariant metrics such as \code{"auc"}.}
 
 \item{stack_space}{Character string. Blending space for ensemble weights and
 predictions: \code{"prob"} (default, linear probability averaging),
-\code{"logit"} (linear log-odds averaging for classification/multiclass), or
-\code{"auto"} (uses \code{"logit"} for classification/multiclass when
-\code{rank_average = FALSE}, else \code{"prob"}).}
+\code{"logit"} (linear log-odds averaging for classification/multiclass),
+\code{"rank"} (uniform rank-quantile averaging), or \code{"auto"} (competes
+blending spaces via nested CV in \code{method = "auto"}).}
 
 \item{residual_blender}{Character string. Optional second-stage residual model
 fit on top of base ensemble out-of-fold margins: \code{"none"} (default),
-\code{"auto"} (nested-CV gated ridge residual with base-model disagreement
-meta-features), \code{"lm"} (ridge-regularized linear residual), or
-\code{"spline_lm"} (ridge-regularized B-spline residual).}
+\code{"auto"} (nested-CV gated competition between ridge and shallow depth-2
+LightGBM residual models with base-model disagreement meta-features),
+\code{"lm"} (ridge-regularized linear residual), \code{"spline_lm"}
+(ridge-regularized B-spline residual), or \code{"gbm"} (shallow depth-2
+regularized LightGBM residual booster).}
 
 \item{bag_folds}{Logical or \code{NULL}. Whether to train and retain per-fold
 models (\code{fold_models}) during out-of-fold evaluation for bagged prediction.

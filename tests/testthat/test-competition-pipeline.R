@@ -2805,6 +2805,76 @@ test_that("Batch 3: Stage 3 adaptive block-LOFO groups sibling genes, prioritize
   expect_true(is.finite(v_lm$scores$mega_lofo) || identical(v_lm$selected, "own"))
 })
 
+test_that("Batch 4: fold-local lgb_oof_encode, cross-family Stage 4 OOF seeds, and multi-view Stage 4 pool work end-to-end", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+  withr::local_seed(1602)
+
+  n_tr <- 120L
+  n_te <- 30L
+  tr_dt <- data.table::data.table(
+    x1 = stats::rnorm(n_tr),
+    x2 = stats::rnorm(n_tr),
+    x3 = stats::rnorm(n_tr)
+  )
+  tr_dt[, y := as.integer(stats::rbinom(.N, 1L, stats::plogis(1.2 * x1 - 1.0 * x2 + 1.1 * (x1 * x2))))]
+  te_dt <- data.table::data.table(
+    x1 = stats::rnorm(n_te),
+    x2 = stats::rnorm(n_te),
+    x3 = stats::rnorm(n_te)
+  )
+
+  # 1. lgb_oof_encode transformer computes leak-free inner-K OOF on train and predicts on test (incl. model_str fallback)
+  g_lgb <- create_gene("lgb_oof_encode", c("x1", "x2", "x3"))
+  st_lgb <- evo_transformers$lgb_oof_encode$fit_func(tr_dt, g_lgb, "y")
+  expect_true(isTRUE(st_lgb$valid))
+  expect_length(st_lgb$loo_train, n_tr)
+  expect_true(all(is.finite(st_lgb$loo_train) & st_lgb$loo_train >= 0 & st_lgb$loo_train <= 1))
+  p_te_live <- evo_transformers$lgb_oof_encode$apply_func(te_dt, g_lgb, st_lgb)
+  st_ser <- st_lgb
+  st_ser$model <- NULL
+  p_te_ser <- evo_transformers$lgb_oof_encode$apply_func(te_dt, g_lgb, st_ser)
+  expect_equal(p_te_live, p_te_ser, tolerance = 1e-10)
+
+  # 2. Cross-family OOF seed generator routes ridge_oof_encode -> trees (not glm_lgb) and lgb_oof_encode -> smooth/neural
+  s_lgb <- evoFE:::.build_stage4_cross_family_seeds(tr_dt, "lightgbm", "y", "classification")
+  s_glm_lgb <- evoFE:::.build_stage4_cross_family_seeds(tr_dt, "glm_lgb", "y", "classification")
+  s_lm <- evoFE:::.build_stage4_cross_family_seeds(tr_dt, "lm", "y", "classification")
+  expect_equal(s_lgb[[1L]]$transformer_name, "ridge_oof_encode")
+  expect_length(s_glm_lgb, 0L)
+  expect_equal(s_lm[[1L]]$transformer_name, "lgb_oof_encode")
+
+  # 3. End-to-end run_competition_pipeline with Stage 4 cross-family OOF seeds, multi-view pool, and auto rank_average
+  run_b4 <- run_competition_pipeline(
+    train = tr_dt,
+    test = te_dt,
+    target_col = "y",
+    task = "classification",
+    metric = "auc",
+    preset = "fast",
+    evaluators = c("lightgbm", "lm"),
+    cv_folds = 3L,
+    rank_average = "auto",
+    stage5_stack_space = "auto",
+    stage4_oof_stack_features = "all",
+    stage4_multi_view = "all",
+    threads = 1L,
+    seed = 1602L,
+    verbose = FALSE
+  )
+  expect_s3_class(run_b4, "evo_competition_run")
+  expect_true(is.list(run_b4$stage4_alt_recipes))
+  expect_true(any(vapply(run_b4$stage4_recipes$lightgbm$best_individual$genes, function(g) g$transformer_name == "ridge_oof_encode", logical(1L))))
+  expect_true(any(vapply(run_b4$stage4_recipes$lm$best_individual$genes, function(g) g$transformer_name == "lgb_oof_encode", logical(1L))))
+  expect_length(run_b4$predictions, n_te)
+  expect_true(all(is.finite(run_b4$predictions)))
+
+  # predict_model on fresh newdata executes seamlessly with cross-family seeds + alt views
+  p_fresh <- predict_model(run_b4, te_dt[1:10, ], threads = 1L)
+  expect_length(p_fresh, 10L)
+  expect_true(all(is.finite(p_fresh)))
+})
+
 
 
 

@@ -48,7 +48,9 @@
       s2_tabweave_preset = "balanced",
       s4_tabweave_preset = "balanced",
       s3_lofo_budget = 6L,
-      s3_confirm_folds = 2L
+      s3_confirm_folds = 2L,
+      s4_oof_stack_features = FALSE,
+      s4_multi_view = FALSE
     ),
     standard = list(
       islands = 4L,
@@ -86,7 +88,9 @@
       s2_tabweave_preset = "balanced",
       s4_tabweave_preset = "balanced",
       s3_lofo_budget = 14L,
-      s3_confirm_folds = 2L
+      s3_confirm_folds = 2L,
+      s4_oof_stack_features = TRUE,
+      s4_multi_view = FALSE
     ),
     max = list(
       islands = 6L,
@@ -124,7 +128,9 @@
       s2_tabweave_preset = "balanced",
       s4_tabweave_preset = "best",
       s3_lofo_budget = 28L,
-      s3_confirm_folds = 3L
+      s3_confirm_folds = 3L,
+      s4_oof_stack_features = TRUE,
+      s4_multi_view = TRUE
     )
   )
 
@@ -1723,6 +1729,25 @@
     sel_detail <- if (identical(best_cand$subtype, "lofo")) "mega_lofo" else best_cand$type
     lofo_dropped_out <- if (!is.null(best_cand$lofo_dropped)) best_cand$lofo_dropped else character(0L)
 
+    # Identify best genuinely distinct runner-up view for Stage 4 multi-view diversity
+    alt_pool <- c(final_pool, candidates)
+    alt_view <- NULL
+    best_alt_sc <- -Inf
+    for (ac in alt_pool) {
+      if (is.null(ac) || is.null(ac$cols) || length(ac$cols) < 2L || !is.finite(ac$score)) next
+      sym_diff <- length(setdiff(union(ac$cols, best_cand$cols), intersect(ac$cols, best_cand$cols)))
+      if (sym_diff < 2L) next
+      if (ac$score > best_alt_sc) {
+        best_alt_sc <- ac$score
+        alt_view <- list(
+          type = if (identical(ac$subtype, "lofo")) "mega_lofo" else ac$type,
+          cols = ac$cols,
+          seed_genes = ac$seed_genes,
+          score = ac$score
+        )
+      }
+    }
+
     views_list[[ev]] <- list(
       evaluator = ev,
       base_evaluator = base_ev,
@@ -1730,6 +1755,7 @@
       selected_detail = sel_detail,
       cols = best_cand$cols,
       seed_genes = best_cand$seed_genes,
+      alt_view = alt_view,
       n_confirm_folds = n_confirm_folds,
       fold_scores = best_cand$fold_scores,
       lofo_dropped = lofo_dropped_out,
@@ -1855,6 +1881,60 @@
     }
   }
   new_dt
+}
+
+#' Build fold-honest cross-family OOF meta-feature seed genes for Stage 4
+#'
+#' Injects a leak-free fold-local \code{ridge_oof_encode} gene for tree learners
+#' (excluding \code{glm_lgb}, which already uses a GLM offset) or a fold-local
+#' \code{lgb_oof_encode} gene for smooth/neural/linear learners. Fits strictly
+#' inside each outer training fold via \code{.make_oof_folds()} with zero leakage.
+#' @keywords internal
+#' @noRd
+.build_stage4_cross_family_seeds <- function(train_mega_ev, base_ev, target_col, task,
+                                             max_cols = 16L) {
+  if (identical(task, "multiclass") || is.null(train_mega_ev) || nrow(train_mega_ev) < 40L) {
+    return(list())
+  }
+  feat_cols <- setdiff(names(train_mega_ev), target_col)
+  num_cols <- feat_cols[vapply(feat_cols, function(cn) {
+    v <- train_mega_ev[[cn]]
+    if (!is.numeric(v) || .is_datetime_col(v)) return(FALSE)
+    fin <- v[is.finite(v)]
+    length(fin) >= 10L && stats::sd(fin) > 1e-8
+  }, logical(1L))]
+  if (length(num_cols) < 2L) return(list())
+
+  if (length(num_cols) > max_cols) {
+    sds <- vapply(num_cols, function(cn) {
+      v <- train_mega_ev[[cn]]
+      stats::sd(v[is.finite(v)])
+    }, numeric(1L))
+    num_cols <- num_cols[order(-sds, seq_along(num_cols))][seq_len(max_cols)]
+  }
+
+  is_tree <- is_tree_evaluator(base_ev)
+  if (is_tree && !identical(base_ev, "glm_lgb")) {
+    g <- list(
+      transformer_name = "ridge_oof_encode",
+      input_cols = num_cols,
+      params = list(lambda = 10.0, degree = 1L),
+      state = NULL
+    )
+    g$output_col <- evo_transformers$ridge_oof_encode$name_generator(g)
+    return(list(g))
+  }
+  if (!is_tree && requireNamespace("lightgbm", quietly = TRUE)) {
+    g <- list(
+      transformer_name = "lgb_oof_encode",
+      input_cols = num_cols,
+      params = list(max_depth = 3L, nrounds = 40L),
+      state = NULL
+    )
+    g$output_col <- evo_transformers$lgb_oof_encode$name_generator(g)
+    return(list(g))
+  }
+  list()
 }
 
 #' Precompute pairwise Stage 4/5 OOF correlation matrix and per-model diversity
@@ -2100,23 +2180,24 @@
 #'   \code{generations = 1, pop_size = 1} deep fold-bagged refit.
 #' @param bag_folds Logical (default \code{TRUE}). Retains and averages all \code{cv_folds}
 #'   fold models during test prediction.
-#' @param rank_average Logical or NULL. If \code{TRUE}, ranks predictions to uniform
-#'   percentiles prior to stacking and inference. If \code{NULL} (default), automatically
-#'   defaults to \code{TRUE} if \code{metric} is rank-invariant (e.g. \code{"auc"},
-#'   \code{"aucpr"}), and \code{FALSE} otherwise. Set to \code{TRUE} when optimizing
-#'   calibration metrics like \code{"ts_refinement"} during feature evolution while
-#'   submitting to a rank-based competition evaluation metric like AUC.
+#' @param rank_average Logical, \code{"auto"}, or NULL. If \code{TRUE}, ranks predictions
+#'   to uniform percentiles prior to stacking and inference. If \code{"auto"}, competes
+#'   unranked and rank-transformed stacking spaces via nested CV when the ensemble metric
+#'   is rank-invariant. If \code{NULL} (default), automatically defaults to \code{TRUE}
+#'   if \code{metric} is rank-invariant (e.g. \code{"auc"}, \code{"aucpr"}), and
+#'   \code{FALSE} otherwise.
 #' @param stage5_stack_space Character string. Blending space for Stage 5 stacking:
-#'   \code{"auto"} (default, uses \code{"logit"} for classification/multiclass when
-#'   \code{rank_average = FALSE}, else \code{"prob"}), \code{"prob"}, or \code{"logit"}.
+#'   \code{"auto"} (default, competes spaces via nested CV), \code{"prob"},
+#'   \code{"logit"}, or \code{"rank"}.
 #' @param stage5_residual_blender Character string. Optional second-stage residual model
 #'   fit on top of Stage 5 ensemble margins: \code{"none"} (default), \code{"auto"}
-#'   (nested-CV gated ridge residual with base-model disagreement meta-features),
-#'   \code{"lm"}, or \code{"spline_lm"}.
+#'   (nested-CV gated competition between ridge and shallow depth-2 LightGBM residual
+#'   models with base-model disagreement meta-features), \code{"lm"},
+#'   \code{"spline_lm"}, or \code{"gbm"}.
 #' @param stage5_method Character string. Stage 5 ensembling strategy: \code{"auto"}
 #'   (default, nested-CV tournament across \code{"stack"}, \code{"ridge_stack"},
-#'   \code{"laps"}, and \code{"equal"}), \code{"stack"}, \code{"ridge_stack"},
-#'   \code{"caruana"}, \code{"laps"}, or \code{"equal"}.
+#'   \code{"laps"}, \code{"stack_laps"}, and \code{"equal"}), \code{"stack"},
+#'   \code{"ridge_stack"}, \code{"caruana"}, \code{"laps"}, or \code{"equal"}.
 #' @param stage4_portfolio_k Optional positive integer specifying how many diverse
 #'   top-K BHBO configurations to retain per tuned Stage 4 evaluator for Stage 5
 #'   ensembling (default \code{NULL}, using \code{3L} for tuned non-TabWeave/GLT models).
@@ -2126,6 +2207,16 @@
 #'   \code{realmlp}/\code{tabm} under \code{preset = "max"}, \code{1L} otherwise).
 #'   Tuned evaluators tune once on seed 1 and bag additional seeds using the winning
 #'   hyperparameters.
+#' @param stage4_oof_stack_features Character string. Controls fold-honest Level-1.5
+#'   cross-family OOF meta-feature injection in Stage 4 (\code{ridge_oof_encode} for
+#'   tree models; \code{lgb_oof_encode} for neural/linear models, fit strictly inside
+#'   each outer training fold): \code{"auto"} (default, follows preset: \code{FALSE}
+#'   in \code{"fast"}, \code{TRUE} in \code{"standard"}/\code{"max"}), \code{"all"},
+#'   or \code{"none"}.
+#' @param stage4_multi_view Character string. Controls Stage 4 multi-view diversity
+#'   training on each evaluator's distinct Stage 3 runner-up feature view:
+#'   \code{"auto"} (default, active in \code{"max"} preset), \code{"all"}, or
+#'   \code{"none"}.
 #' @param transductive Character or logical. Unsupervised Stage 3 transductive feature
 #'   fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states
 #'   on unlabeled \code{train + test} rows when \code{cv_strategy != "time"}),
@@ -2181,11 +2272,13 @@ run_competition_pipeline <- function(
   supervised_stage4 = FALSE,
   bag_folds = TRUE,
   rank_average = NULL,
-  stage5_stack_space = c("auto", "prob", "logit"),
-  stage5_residual_blender = c("none", "auto", "lm", "spline_lm"),
+  stage5_stack_space = c("auto", "prob", "logit", "rank"),
+  stage5_residual_blender = c("none", "auto", "lm", "spline_lm", "gbm"),
   stage5_method = c("auto", "stack", "ridge_stack", "caruana", "laps", "equal"),
   stage4_portfolio_k = NULL,
   stage4_seeds = NULL,
+  stage4_oof_stack_features = c("auto", "none", "all"),
+  stage4_multi_view = c("auto", "none", "all"),
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
   fold_ids = NULL,
@@ -2232,6 +2325,8 @@ run_competition_pipeline <- function(
   stage5_stack_space <- match.arg(stage5_stack_space)
   stage5_residual_blender <- match.arg(stage5_residual_blender)
   stage5_method <- match.arg(stage5_method)
+  stage4_oof_stack_features <- match.arg(stage4_oof_stack_features)
+  stage4_multi_view <- match.arg(stage4_multi_view)
   if (!is.null(stage4_portfolio_k)) {
     if (!is.numeric(stage4_portfolio_k) || length(stage4_portfolio_k) != 1L ||
         is.na(stage4_portfolio_k) || !is.finite(stage4_portfolio_k) || stage4_portfolio_k < 1) {
@@ -2313,11 +2408,16 @@ run_competition_pipeline <- function(
     resolved_metric
   }
 
-  resolved_rank_avg <- if (!is.null(rank_average)) {
-    if (!is.logical(rank_average) || length(rank_average) != 1L) {
-      stop("'rank_average' must be a logical scalar (TRUE or FALSE) or NULL.")
+  resolved_rank_avg <- if (identical(stage5_stack_space, "rank")) {
+    TRUE
+  } else if (!is.null(rank_average)) {
+    if (is.character(rank_average) && length(rank_average) == 1L && identical(rank_average, "auto")) {
+      "auto"
+    } else if (is.logical(rank_average) && length(rank_average) == 1L) {
+      rank_average
+    } else {
+      stop("'rank_average' must be a logical scalar (TRUE or FALSE), 'auto', or NULL.")
     }
-    rank_average
   } else {
     metric_is_rank_invariant(resolved_ens_metric, resolved_task)
   }
@@ -2998,6 +3098,12 @@ run_competition_pipeline <- function(
     ))
   }
 
+  use_s4_oof_stack <- identical(stage4_oof_stack_features, "all") ||
+    (identical(stage4_oof_stack_features, "auto") && isTRUE(cfg$s4_oof_stack_features))
+  use_s4_multi_view <- identical(stage4_multi_view, "all") ||
+    (identical(stage4_multi_view, "auto") && isTRUE(cfg$s4_multi_view))
+  stage4_alt_recipes <- list()
+
   for (idx in seq_along(active_evaluators)) {
     ev <- active_evaluators[idx]
     s4_ev <- .resolve_stage4_evaluator(ev, tune_stage4)
@@ -3015,6 +3121,17 @@ run_competition_pipeline <- function(
       sup_seed_genes[[ev]]
     } else {
       NULL
+    }
+    if (isTRUE(use_s4_oof_stack)) {
+      cf_seeds <- .build_stage4_cross_family_seeds(
+        train_mega_ev = train_mega_ev,
+        base_ev = base_ev,
+        target_col = target_col,
+        task = resolved_task
+      )
+      if (length(cf_seeds) > 0L) {
+        s4_raw_seeds <- c(if (!is.null(s4_raw_seeds)) s4_raw_seeds else list(), cf_seeds)
+      }
     }
     s4_seed_genes <- if (!is.null(s4_raw_seeds) && length(s4_raw_seeds) > 0L) {
       normalize_seed_genes(s4_raw_seeds, setdiff(names(train_mega_ev), target_col))
@@ -3131,6 +3248,65 @@ run_competition_pipeline <- function(
     } else {
       stage4_recipes[[ev]] <- rec_s1
     }
+
+    # Optional Stage 4 multi-view diversity member on distinct Stage 3 runner-up view
+    is_heavy_s4 <- .is_tabweave_evaluator(base_ev) || .is_glt_evaluator(base_ev)
+    alt_v <- stage3_views[[ev]]$alt_view
+    if (isTRUE(use_s4_multi_view) && !is.null(alt_v) && length(alt_v$cols) >= 2L &&
+        (!is_heavy_s4 || identical(stage4_multi_view, "all"))) {
+      alt_cols_ev <- unique(c(
+        alt_v$cols,
+        intersect(sup_input_cols[[ev]], names(train_mega)),
+        intersect(c(group_col, time_col), names(train_mega)),
+        target_col
+      ))
+      train_mega_alt <- shallow_copy_dt(.shallow_select_dt(train_mega, alt_cols_ev))
+      alt_raw_seeds <- if (!is.null(alt_v$seed_genes) && length(alt_v$seed_genes) > 0L) {
+        alt_v$seed_genes
+      } else {
+        NULL
+      }
+      if (isTRUE(use_s4_oof_stack)) {
+        cf_alt <- .build_stage4_cross_family_seeds(
+          train_mega_ev = train_mega_alt,
+          base_ev = base_ev,
+          target_col = target_col,
+          task = resolved_task
+        )
+        if (length(cf_alt) > 0L) {
+          alt_raw_seeds <- c(if (!is.null(alt_raw_seeds)) alt_raw_seeds else list(), cf_alt)
+        }
+      }
+      alt_seed_genes <- if (!is.null(alt_raw_seeds) && length(alt_raw_seeds) > 0L) {
+        normalize_seed_genes(alt_raw_seeds, setdiff(names(train_mega_alt), target_col))
+      } else {
+        NULL
+      }
+      s4_alt_common <- s4_common
+      s4_alt_common$data <- train_mega_alt
+      s4_alt_common$seed_genes <- if (length(alt_seed_genes) > 0L) alt_seed_genes else NULL
+      s4_alt_common$seed <- s4_seed + 5000L + idx
+      s4_alt_common$verbose <- FALSE
+      if (is_tuned_evaluator(s4_ev)) {
+        res_u_alt <- resolve_tuned_evaluator(s4_ev, rec_s1$best_individual$best_params, ev_evolve_args, always_unwrap = TRUE)
+        s4_alt_common$evaluator <- res_u_alt$evaluator
+        u_alt_map <- .map_evaluator_args_for_evolve(res_u_alt$extra_args)
+        for (uk in names(u_alt_map)) s4_alt_common[[uk]] <- u_alt_map[[uk]]
+        bp_alt_keys <- names(.map_evaluator_args_for_evolve(as.list(rec_s1$best_individual$best_params)))
+        s4_alt_common <- .strip_shadowed_evaluator_aliases(s4_alt_common, bp_alt_keys)
+        s4_alt_common$bhbo_keep_top_k <- NULL
+        s4_alt_common$mbo_iters <- NULL
+        s4_alt_common$mbo_init_design <- NULL
+      }
+      if (show_msg) {
+        message(sprintf("[Stage 4 Multi-View] Training runner-up '%s' view (%d cols) for '%s'...",
+                        alt_v$type, ncol(train_mega_alt) - 1L, ev))
+      }
+      rec_alt <- tryCatch(do.call(evolve_features, s4_alt_common), error = function(e) NULL)
+      if (!is.null(rec_alt) && !is.null(rec_alt$best_individual$val_preds)) {
+        stage4_alt_recipes[[paste0(ev, "__altview")]] <- rec_alt
+      }
+    }
   }
 
   stage4_fitness <- vapply(stage4_recipes, function(r) {
@@ -3195,7 +3371,7 @@ run_competition_pipeline <- function(
       }
     }
   }
-  stage5_recipes <- c(stage4_recipes, ext_recipes)
+  stage5_recipes <- c(stage4_recipes, stage4_alt_recipes, ext_recipes)
 
   # Stage 5: Stacked Ensembling & Test Inference
   t_s4_sec <- proc.time()[["elapsed"]] - t_s4_start
@@ -3237,9 +3413,11 @@ run_competition_pipeline <- function(
     )
     eff_s5_method <- final_model$method
     eff_s5_space <- final_model$stack_space
+    resolved_rank_avg <- isTRUE(final_model$rank_average)
     s5_sel_table <- final_model$selection_table
     s5_nested_cv <- final_model$stack_cv_fitness
   } else {
+    resolved_rank_avg <- isTRUE(resolved_rank_avg)
     final_model <- stage5_recipes[[1L]]
     if (!isTRUE(resolved_rank_avg) && !is.null(final_model$best_individual$val_preds) &&
         !is.null(canonical_fold_ids) && length(canonical_fold_ids) == nrow(train_dt)) {
@@ -3382,6 +3560,7 @@ run_competition_pipeline <- function(
       stage3_view_types = stage3_view_types,
       stage3_supervised_recipes = stage3_sup_recipes,
       stage4_recipes = stage4_recipes,
+      stage4_alt_recipes = stage4_alt_recipes,
       scout_ensemble = scout_ens,
       train_mega = train_mega,
       test_mega = test_mega,

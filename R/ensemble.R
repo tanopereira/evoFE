@@ -68,6 +68,140 @@
   }
 }
 
+#' Nested-CV Leave-One-Model-Out Copy-Control Pruning for Stage 5 Stacking
+#'
+#' Tests whether dropping any individual model from the candidate pool strictly
+#' improves nested-CV D1 stacking fitness across both fold consensus (>= 60% folds)
+#' and paired bootstrap confirmation (>= 90% of deterministic resamples).
+#'
+#' @keywords internal
+#' @noRd
+.prune_stage5_candidates_lomo <- function(y_true, val_preds_list, task, metric,
+                                          num_class = NULL, classes = NULL,
+                                          folds, stack_alpha = 0.5, seed = NULL,
+                                          rank_average = FALSE, stack_space = "prob",
+                                          eval_metric, base_st = NULL) {
+  all_names <- names(val_preds_list)
+  n_cands <- length(all_names)
+  n_obs <- if (is.matrix(val_preds_list[[1L]])) nrow(val_preds_list[[1L]]) else length(val_preds_list[[1L]])
+  if (n_cands < 4L || n_obs < 40L) return(NULL)
+
+  u_folds <- sort(unique(folds))
+  req_wins <- max(2L, as.integer(ceiling(0.6 * length(u_folds))))
+  is_mat <- is.matrix(val_preds_list[[1L]])
+
+  # Pre-generate deterministic bootstrap indices once (zero global RNG mutation)
+  n_boot <- if (n_obs > 10000L) 40L else 80L
+  boot_seed <- if (!is.null(seed)) as.integer(seed) + 31337L else 31337L
+  boot_idx_list <- with_seed(boot_seed, function() {
+    lapply(seq_len(n_boot), function(b) sample.int(n_obs, n_obs, replace = TRUE))
+  })
+
+  cur_names <- all_names
+  cur_st <- if (!is.null(base_st)) {
+    base_st
+  } else {
+    .stack_select(
+      y_true = y_true, val_preds_list = val_preds_list[cur_names],
+      task = task, metric = metric, num_class = num_class, classes = classes,
+      stack_folds = length(u_folds), fold_partition = folds, alpha = stack_alpha,
+      seed = seed, rank_average = rank_average, stack_space = stack_space, verbose = FALSE
+    )
+  }
+  if (is.null(cur_st) || !is.finite(cur_st$stack_cv_fitness) || is.null(cur_st$pooled_preds)) {
+    return(NULL)
+  }
+
+  dropped <- character(0L)
+  max_drops <- min(3L, n_cands - 2L)
+
+  for (step_i in seq_len(max_drops)) {
+    if (length(cur_names) <= 2L) break
+    base_sc <- cur_st$stack_cv_fitness
+    base_oof <- cur_st$pooled_preds
+    base_f_sc <- vapply(u_folds, function(f) {
+      te <- which(folds == f)
+      p_te <- if (is_mat) base_oof[te, , drop = FALSE] else base_oof[te]
+      y_te <- if (is.matrix(y_true)) y_true[te, , drop = FALSE] else y_true[te]
+      eval_metric(y_te, p_te)
+    }, numeric(1L))
+
+    # Screen at most 12 candidates (prioritizing lowest-weight members when M > 12)
+    check_order <- if (length(cur_names) > 12L && !is.null(cur_st$weights)) {
+      w_c <- cur_st$weights[cur_names]
+      w_c[is.na(w_c)] <- 0.0
+      cur_names[order(w_c)][seq_len(12L)]
+    } else {
+      cur_names
+    }
+
+    best_drop_nm <- NULL
+    best_drop_gain <- 1e-6
+    best_drop_st <- NULL
+
+    for (cand_nm in check_order) {
+      sub_nms <- setdiff(cur_names, cand_nm)
+      st_m <- tryCatch(
+        .stack_select(
+          y_true = y_true, val_preds_list = val_preds_list[sub_nms],
+          task = task, metric = metric, num_class = num_class, classes = classes,
+          stack_folds = length(u_folds), fold_partition = folds, alpha = stack_alpha,
+          seed = seed, rank_average = rank_average, stack_space = stack_space, verbose = FALSE
+        ),
+        error = function(e) NULL
+      )
+      if (is.null(st_m) || !is.finite(st_m$stack_cv_fitness) || is.null(st_m$pooled_preds)) next
+      gain <- st_m$stack_cv_fitness - base_sc
+      if (gain <= best_drop_gain) next
+
+      drop_oof <- st_m$pooled_preds
+      f_wins <- sum(vapply(seq_along(u_folds), function(fi) {
+        te <- which(folds == u_folds[fi])
+        p_te <- if (is_mat) drop_oof[te, , drop = FALSE] else drop_oof[te]
+        y_te <- if (is.matrix(y_true)) y_true[te, , drop = FALSE] else y_true[te]
+        eval_metric(y_te, p_te) > base_f_sc[fi] + 1e-12
+      }, logical(1L)))
+      if (f_wins < req_wins) next
+
+      # Paired bootstrap confirmation (>= 90% positive resamples)
+      b_wins <- 0L
+      for (b in seq_len(n_boot)) {
+        bi <- boot_idx_list[[b]]
+        yb <- if (is.matrix(y_true)) y_true[bi, , drop = FALSE] else y_true[bi]
+        pb_base <- if (is_mat) base_oof[bi, , drop = FALSE] else base_oof[bi]
+        pb_drop <- if (is_mat) drop_oof[bi, , drop = FALSE] else drop_oof[bi]
+        if (eval_metric(yb, pb_drop) > eval_metric(yb, pb_base)) {
+          b_wins <- b_wins + 1L
+        }
+      }
+      if ((b_wins / n_boot) < 0.90) next
+
+      best_drop_gain <- gain
+      best_drop_nm <- cand_nm
+      best_drop_st <- st_m
+    }
+
+    if (is.null(best_drop_nm)) break
+    dropped <- c(dropped, best_drop_nm)
+    cur_names <- setdiff(cur_names, best_drop_nm)
+    cur_st <- best_drop_st
+  }
+
+  if (length(dropped) == 0L) return(NULL)
+
+  # Expand pruned weights back to the full candidate vector (0.0 for pruned members)
+  full_w <- stats::setNames(rep(0.0, n_cands), all_names)
+  full_w[names(cur_st$weights)] <- cur_st$weights
+  cur_st$weights <- full_w
+  cur_st$pruned_candidates <- dropped
+
+  list(
+    keep_names = cur_names,
+    dropped_names = dropped,
+    st_pruned = cur_st
+  )
+}
+
 .select_nested_stage5_method <- function(y_true, val_preds_list, task, metric,
                                         num_class = NULL, classes = NULL,
                                         fold_partition = NULL,
@@ -75,20 +209,13 @@
                                         stack_space_opt = "auto",
                                         stack_alpha = 0.5,
                                         seed = NULL,
-                                        threads = NULL) {
+                                        threads = NULL,
+                                        allow_rank_auto = FALSE) {
   n_obs <- if (is.matrix(val_preds_list[[1L]])) nrow(val_preds_list[[1L]]) else length(val_preds_list[[1L]])
   n_cands <- length(val_preds_list)
 
-  default_space <- .resolve_stack_space(stack_space_opt, task, metric, rank_average)
-  cand_spaces <- if (identical(stack_space_opt, "auto") &&
-                     task %in% c("classification", "multiclass") &&
-                     !isTRUE(rank_average)) {
-    c("logit", "prob")
-  } else {
-    default_space
-  }
-
-  if (isTRUE(rank_average) && !metric_is_rank_invariant(metric, task) &&
+  if (isTRUE(rank_average) && !isTRUE(allow_rank_auto) &&
+      !metric_is_rank_invariant(metric, task) &&
       task %in% c("classification", "multiclass")) {
     metric <- "auc"
   }
@@ -127,189 +254,270 @@
     if (length(res) != 1L || !is.finite(res)) -Inf else res
   }
 
-  preds_rank <- if (isTRUE(rank_average)) {
-    lapply(val_preds_list, rank_transform_predictions)
+  default_rank <- isTRUE(rank_average)
+  default_space <- .resolve_stack_space(stack_space_opt, task, metric, default_rank)
+  rank_modes <- if (isTRUE(allow_rank_auto) && metric_is_rank_invariant(metric, task)) {
+    c(FALSE, TRUE)
   } else {
-    val_preds_list
+    default_rank
   }
 
   rows_tbl <- list()
   cand_res_list <- list()
-  for (sp in cand_spaces) {
-    st_res <- .stack_select(
-      y_true = y_true,
-      val_preds_list = val_preds_list,
-      task = task,
-      metric = metric,
-      num_class = num_class,
-      classes = classes,
-      stack_folds = length(u_folds),
-      fold_partition = folds,
-      alpha = stack_alpha,
-      seed = seed,
-      rank_average = rank_average,
-      stack_space = sp,
-      verbose = FALSE
-    )
-    rows_tbl[[length(rows_tbl) + 1L]] <- list(
-      method = "stack",
-      stack_space = sp,
-      nested_cv_fitness = st_res$stack_cv_fitness
-    )
-    cand_res_list[[length(cand_res_list) + 1L]] <- st_res
 
-    is_mat <- is.matrix(preds_rank[[1L]])
-    laps_oof <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = ncol(preds_rank[[1L]])) else rep(NA_real_, n_obs)
-    laps_rounds <- 16L
-    laps_bags <- if (n_obs > 5000L) 3L else 6L
-    laps_pair <- (n_cands <= 8L && n_obs <= 5000L)
-    for (f in u_folds) {
-      tr <- which(folds != f)
-      te <- which(folds == f)
-      c_res <- tryCatch(
-        caruana_select(
-          y_true = if (is.matrix(y_true)) y_true[tr, , drop = FALSE] else y_true[tr],
-          val_preds_list = lapply(preds_rank, function(p) if (is.matrix(p)) p[tr, , drop = FALSE] else p[tr]),
-          task = task,
-          metric = metric,
-          rounds = laps_rounds,
-          patience = 6L,
-          bag_samples = TRUE,
-          bag_bags = laps_bags,
-          pair_lookahead = laps_pair,
-          seed = seed,
-          num_class = num_class,
-          rank_average = FALSE,
-          stack_space = sp,
-          verbose = FALSE
-        ),
-        error = function(e) NULL
-      )
-      wf <- if (!is.null(c_res)) c_res$weights else stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_rank))
-      te_preds <- .blend_ensemble_preds(
-        lapply(preds_rank, function(p) if (is.matrix(p)) p[te, , drop = FALSE] else p[te]),
-        wf,
-        stack_space = sp
-      )
-      if (is_mat) laps_oof[te, ] <- te_preds else laps_oof[te] <- te_preds
+  for (rm_flag in rank_modes) {
+    cand_spaces <- if (identical(stack_space_opt, "auto") && task %in% c("classification", "multiclass")) {
+      if (isTRUE(rm_flag)) c("prob", "logit") else c("logit", "prob")
+    } else {
+      .resolve_stack_space(stack_space_opt, task, metric, rm_flag)
     }
-    laps_cv_sc <- eval_metric(y_true, laps_oof)
-    rows_tbl[[length(rows_tbl) + 1L]] <- list(
-      method = "laps",
-      stack_space = sp,
-      nested_cv_fitness = laps_cv_sc
-    )
-    cand_res_list[[length(cand_res_list) + 1L]] <- list(
-      method_deferred = "laps",
-      stack_space = sp,
-      stack_cv_fitness = laps_cv_sc,
-      pooled_preds = laps_oof
-    )
 
-    # Hybrid D1 + LAPS nested convex blend (S6E11 architecture; zero extra base fits)
-    if (n_cands >= 3L && !is.null(st_res$pooled_preds) &&
-        is.finite(st_res$stack_cv_fitness) && is.finite(laps_cv_sc)) {
-      lam_grid <- c(0.35, 0.50, 0.65, 0.80)
-      hyb_oof <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = ncol(preds_rank[[1L]])) else rep(NA_real_, n_obs)
-      st_oof_all <- st_res$pooled_preds
+    preds_work <- if (isTRUE(rm_flag)) {
+      lapply(val_preds_list, rank_transform_predictions)
+    } else {
+      val_preds_list
+    }
+    is_mat <- is.matrix(preds_work[[1L]])
+
+    primary_st_for_lomo <- NULL
+    primary_sp_for_lomo <- cand_spaces[1L]
+
+    for (sp in cand_spaces) {
+      sp_label <- if (isTRUE(rm_flag)) {
+        if (identical(sp, "logit")) "rank_logit" else "rank"
+      } else {
+        sp
+      }
+
+      st_res <- .stack_select(
+        y_true = y_true,
+        val_preds_list = val_preds_list,
+        task = task,
+        metric = metric,
+        num_class = num_class,
+        classes = classes,
+        stack_folds = length(u_folds),
+        fold_partition = folds,
+        alpha = stack_alpha,
+        seed = seed,
+        rank_average = rm_flag,
+        stack_space = sp,
+        verbose = FALSE
+      )
+      if (identical(sp, primary_sp_for_lomo)) {
+        primary_st_for_lomo <- st_res
+      }
+      rows_tbl[[length(rows_tbl) + 1L]] <- list(
+        method = "stack",
+        stack_space = sp,
+        space_label = sp_label,
+        rank_average = rm_flag,
+        nested_cv_fitness = st_res$stack_cv_fitness
+      )
+      cand_res_list[[length(cand_res_list) + 1L]] <- st_res
+
+      laps_oof <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = ncol(preds_work[[1L]])) else rep(NA_real_, n_obs)
+      laps_rounds <- 16L
+      laps_bags <- if (n_obs > 5000L) 3L else 6L
+      laps_pair <- (n_cands <= 8L && n_obs <= 5000L)
       for (f in u_folds) {
         tr <- which(folds != f)
         te <- which(folds == f)
-        st_tr <- if (is_mat) st_oof_all[tr, , drop = FALSE] else st_oof_all[tr]
-        lp_tr <- if (is_mat) laps_oof[tr, , drop = FALSE] else laps_oof[tr]
-        y_tr <- if (is.matrix(y_true)) y_true[tr, , drop = FALSE] else y_true[tr]
-        best_lam <- 0.65
-        best_tr_sc <- -Inf
-        for (lam in lam_grid) {
-          bl_tr <- .blend_ensemble_preds(list(st_tr, lp_tr), c(lam, 1.0 - lam), stack_space = sp)
-          sc_tr <- eval_metric(y_tr, bl_tr)
-          if (is.finite(sc_tr) && sc_tr > best_tr_sc) {
-            best_tr_sc <- sc_tr
-            best_lam <- lam
+        c_res <- tryCatch(
+          caruana_select(
+            y_true = if (is.matrix(y_true)) y_true[tr, , drop = FALSE] else y_true[tr],
+            val_preds_list = lapply(preds_work, function(p) if (is.matrix(p)) p[tr, , drop = FALSE] else p[tr]),
+            task = task,
+            metric = metric,
+            rounds = laps_rounds,
+            patience = 6L,
+            bag_samples = TRUE,
+            bag_bags = laps_bags,
+            pair_lookahead = laps_pair,
+            seed = seed,
+            num_class = num_class,
+            rank_average = FALSE,
+            stack_space = sp,
+            verbose = FALSE
+          ),
+          error = function(e) NULL
+        )
+        wf <- if (!is.null(c_res)) c_res$weights else stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_work))
+        te_preds <- .blend_ensemble_preds(
+          lapply(preds_work, function(p) if (is.matrix(p)) p[te, , drop = FALSE] else p[te]),
+          wf,
+          stack_space = sp
+        )
+        if (is_mat) laps_oof[te, ] <- te_preds else laps_oof[te] <- te_preds
+      }
+      laps_cv_sc <- eval_metric(y_true, laps_oof)
+      rows_tbl[[length(rows_tbl) + 1L]] <- list(
+        method = "laps",
+        stack_space = sp,
+        space_label = sp_label,
+        rank_average = rm_flag,
+        nested_cv_fitness = laps_cv_sc
+      )
+      cand_res_list[[length(cand_res_list) + 1L]] <- list(
+        method_deferred = "laps",
+        stack_space = sp,
+        rank_average = rm_flag,
+        stack_cv_fitness = laps_cv_sc,
+        pooled_preds = laps_oof
+      )
+
+      # Hybrid D1 + LAPS nested convex blend (S6E11 architecture; zero extra base fits)
+      if (n_cands >= 3L && !is.null(st_res$pooled_preds) &&
+          is.finite(st_res$stack_cv_fitness) && is.finite(laps_cv_sc)) {
+        lam_grid <- c(0.35, 0.50, 0.65, 0.80)
+        hyb_oof <- if (is_mat) matrix(NA_real_, nrow = n_obs, ncol = ncol(preds_work[[1L]])) else rep(NA_real_, n_obs)
+        st_oof_all <- st_res$pooled_preds
+        for (f in u_folds) {
+          tr <- which(folds != f)
+          te <- which(folds == f)
+          st_tr <- if (is_mat) st_oof_all[tr, , drop = FALSE] else st_oof_all[tr]
+          lp_tr <- if (is_mat) laps_oof[tr, , drop = FALSE] else laps_oof[tr]
+          y_tr <- if (is.matrix(y_true)) y_true[tr, , drop = FALSE] else y_true[tr]
+          best_lam <- 0.65
+          best_tr_sc <- -Inf
+          for (lam in lam_grid) {
+            bl_tr <- .blend_ensemble_preds(list(st_tr, lp_tr), c(lam, 1.0 - lam), stack_space = sp)
+            sc_tr <- eval_metric(y_tr, bl_tr)
+            if (is.finite(sc_tr) && sc_tr > best_tr_sc) {
+              best_tr_sc <- sc_tr
+              best_lam <- lam
+            }
+          }
+          st_te <- if (is_mat) st_oof_all[te, , drop = FALSE] else st_oof_all[te]
+          lp_te <- if (is_mat) laps_oof[te, , drop = FALSE] else laps_oof[te]
+          bl_te <- .blend_ensemble_preds(list(st_te, lp_te), c(best_lam, 1.0 - best_lam), stack_space = sp)
+          if (is_mat) hyb_oof[te, ] <- bl_te else hyb_oof[te] <- bl_te
+        }
+        hyb_cv_sc <- eval_metric(y_true, hyb_oof)
+        best_single_oof <- if (st_res$stack_cv_fitness >= laps_cv_sc) st_oof_all else laps_oof
+        best_single_sc <- max(st_res$stack_cv_fitness, laps_cv_sc)
+        fold_wins_hyb <- 0L
+        for (f in u_folds) {
+          te <- which(folds == f)
+          p_h_te <- if (is_mat) hyb_oof[te, , drop = FALSE] else hyb_oof[te]
+          p_s_te <- if (is_mat) best_single_oof[te, , drop = FALSE] else best_single_oof[te]
+          y_te <- if (is.matrix(y_true)) y_true[te, , drop = FALSE] else y_true[te]
+          if (eval_metric(y_te, p_h_te) > eval_metric(y_te, p_s_te) + 1e-12) {
+            fold_wins_hyb <- fold_wins_hyb + 1L
           }
         }
-        st_te <- if (is_mat) st_oof_all[te, , drop = FALSE] else st_oof_all[te]
-        lp_te <- if (is_mat) laps_oof[te, , drop = FALSE] else laps_oof[te]
-        bl_te <- .blend_ensemble_preds(list(st_te, lp_te), c(best_lam, 1.0 - best_lam), stack_space = sp)
-        if (is_mat) hyb_oof[te, ] <- bl_te else hyb_oof[te] <- bl_te
-      }
-      hyb_cv_sc <- eval_metric(y_true, hyb_oof)
-      best_single_oof <- if (st_res$stack_cv_fitness >= laps_cv_sc) st_oof_all else laps_oof
-      best_single_sc <- max(st_res$stack_cv_fitness, laps_cv_sc)
-      fold_wins_hyb <- 0L
-      for (f in u_folds) {
-        te <- which(folds == f)
-        p_h_te <- if (is_mat) hyb_oof[te, , drop = FALSE] else hyb_oof[te]
-        p_s_te <- if (is_mat) best_single_oof[te, , drop = FALSE] else best_single_oof[te]
-        y_te <- if (is.matrix(y_true)) y_true[te, , drop = FALSE] else y_true[te]
-        if (eval_metric(y_te, p_h_te) > eval_metric(y_te, p_s_te) + 1e-12) {
-          fold_wins_hyb <- fold_wins_hyb + 1L
+        req_hyb_wins <- max(1L, as.integer(ceiling(0.6 * length(u_folds))))
+        if (is.finite(hyb_cv_sc) && hyb_cv_sc > best_single_sc + 1e-7 && fold_wins_hyb >= req_hyb_wins) {
+          rows_tbl[[length(rows_tbl) + 1L]] <- list(
+            method = "stack_laps",
+            stack_space = sp,
+            space_label = sp_label,
+            rank_average = rm_flag,
+            nested_cv_fitness = hyb_cv_sc
+          )
+          cand_res_list[[length(cand_res_list) + 1L]] <- list(
+            method_deferred = "stack_laps",
+            stack_space = sp,
+            rank_average = rm_flag,
+            stack_cv_fitness = hyb_cv_sc,
+            pooled_preds = hyb_oof,
+            st_res = st_res,
+            laps_oof = laps_oof
+          )
         }
       }
-      req_hyb_wins <- max(1L, as.integer(ceiling(0.6 * length(u_folds))))
-      if (is.finite(hyb_cv_sc) && hyb_cv_sc > best_single_sc + 1e-7 && fold_wins_hyb >= req_hyb_wins) {
+
+      w_eq <- stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_work))
+      eq_oof <- .blend_ensemble_preds(preds_work, w_eq, stack_space = sp)
+      eq_sc <- eval_metric(y_true, eq_oof)
+      rows_tbl[[length(rows_tbl) + 1L]] <- list(
+        method = "equal",
+        stack_space = sp,
+        space_label = sp_label,
+        rank_average = rm_flag,
+        nested_cv_fitness = eq_sc
+      )
+      cand_res_list[[length(cand_res_list) + 1L]] <- list(
+        weights = w_eq,
+        intercept = NULL,
+        history = NULL,
+        final_fitness = eq_sc,
+        stack_cv_fitness = eq_sc,
+        pooled_preds = eq_oof
+      )
+    }
+
+    # Nested-CV copy-control LOMO candidate pruning (when M >= 4)
+    if (n_cands >= 4L && !is.null(primary_st_for_lomo)) {
+      lomo_res <- .prune_stage5_candidates_lomo(
+        y_true = y_true,
+        val_preds_list = val_preds_list,
+        task = task,
+        metric = metric,
+        num_class = num_class,
+        classes = classes,
+        folds = folds,
+        stack_alpha = stack_alpha,
+        seed = seed,
+        rank_average = rm_flag,
+        stack_space = primary_sp_for_lomo,
+        eval_metric = eval_metric,
+        base_st = primary_st_for_lomo
+      )
+      if (!is.null(lomo_res) && !is.null(lomo_res$st_pruned) && is.finite(lomo_res$st_pruned$stack_cv_fitness)) {
+        sp_lomo_lbl <- if (isTRUE(rm_flag)) {
+          if (identical(primary_sp_for_lomo, "logit")) "rank_logit" else "rank"
+        } else {
+          primary_sp_for_lomo
+        }
         rows_tbl[[length(rows_tbl) + 1L]] <- list(
-          method = "stack_laps",
-          stack_space = sp,
-          nested_cv_fitness = hyb_cv_sc
+          method = "stack",
+          stack_space = primary_sp_for_lomo,
+          space_label = paste0(sp_lomo_lbl, "_pruned"),
+          rank_average = rm_flag,
+          nested_cv_fitness = lomo_res$st_pruned$stack_cv_fitness
         )
-        cand_res_list[[length(cand_res_list) + 1L]] <- list(
-          method_deferred = "stack_laps",
-          stack_space = sp,
-          stack_cv_fitness = hyb_cv_sc,
-          pooled_preds = hyb_oof,
-          st_res = st_res,
-          laps_oof = laps_oof
-        )
+        cand_res_list[[length(cand_res_list) + 1L]] <- lomo_res$st_pruned
       }
     }
 
-    w_eq <- stats::setNames(rep(1.0 / n_cands, n_cands), names(preds_rank))
-    eq_oof <- .blend_ensemble_preds(preds_rank, w_eq, stack_space = sp)
-    eq_sc <- eval_metric(y_true, eq_oof)
-    rows_tbl[[length(rows_tbl) + 1L]] <- list(
-      method = "equal",
-      stack_space = sp,
-      nested_cv_fitness = eq_sc
-    )
-    cand_res_list[[length(cand_res_list) + 1L]] <- list(
-      weights = w_eq,
-      intercept = NULL,
-      history = NULL,
-      final_fitness = eq_sc,
-      stack_cv_fitness = eq_sc,
-      pooled_preds = eq_oof
-    )
-  }
-
-  # Regularized signed-weight + intercept ridge meta-stacker (logit space for cls/mc, raw for reg)
-  if (!isTRUE(rank_average) && n_cands >= 2L) {
-    ridge_sp <- if (task %in% c("classification", "multiclass")) "logit" else "prob"
-    if (identical(stack_space_opt, "auto") || identical(stack_space_opt, ridge_sp)) {
-      rs_res <- tryCatch(
-        .ridge_stack_select(
-          y_true = y_true,
-          val_preds_list = val_preds_list,
-          task = task,
-          metric = metric,
-          num_class = num_class,
-          classes = classes,
-          stack_folds = length(u_folds),
-          fold_partition = folds,
-          seed = seed,
-          rank_average = FALSE,
-          stack_space = ridge_sp,
-          verbose = FALSE
-        ),
-        error = function(e) NULL
-      )
-      if (!is.null(rs_res) && is.finite(rs_res$stack_cv_fitness)) {
-        rows_tbl[[length(rows_tbl) + 1L]] <- list(
-          method = "ridge_stack",
-          stack_space = rs_res$stack_space,
-          nested_cv_fitness = rs_res$stack_cv_fitness
+    # Regularized signed-weight + intercept ridge meta-stacker (also runs on ranks -> S6E11 Stacker 1)
+    if (n_cands >= 2L) {
+      ridge_sp <- if (task %in% c("classification", "multiclass")) "logit" else "prob"
+      if (identical(stack_space_opt, "auto") || identical(stack_space_opt, ridge_sp) ||
+          (isTRUE(rm_flag) && identical(stack_space_opt, "rank"))) {
+        rs_res <- tryCatch(
+          .ridge_stack_select(
+            y_true = y_true,
+            val_preds_list = val_preds_list,
+            task = task,
+            metric = metric,
+            num_class = num_class,
+            classes = classes,
+            stack_folds = length(u_folds),
+            fold_partition = folds,
+            seed = seed,
+            rank_average = rm_flag,
+            stack_space = ridge_sp,
+            verbose = FALSE
+          ),
+          error = function(e) NULL
         )
-        cand_res_list[[length(cand_res_list) + 1L]] <- rs_res
+        if (!is.null(rs_res) && is.finite(rs_res$stack_cv_fitness)) {
+          rs_lbl <- if (isTRUE(rm_flag)) {
+            if (identical(rs_res$stack_space, "logit")) "rank_logit" else "rank"
+          } else {
+            rs_res$stack_space
+          }
+          rows_tbl[[length(rows_tbl) + 1L]] <- list(
+            method = "ridge_stack",
+            stack_space = rs_res$stack_space,
+            space_label = rs_lbl,
+            rank_average = rm_flag,
+            nested_cv_fitness = rs_res$stack_cv_fitness
+          )
+          cand_res_list[[length(cand_res_list) + 1L]] <- rs_res
+        }
       }
     }
   }
@@ -317,21 +525,24 @@
   tbl <- data.frame(
     method = vapply(rows_tbl, function(r) r$method, character(1L)),
     stack_space = vapply(rows_tbl, function(r) r$stack_space, character(1L)),
+    space_label = vapply(rows_tbl, function(r) r$space_label, character(1L)),
+    rank_average = vapply(rows_tbl, function(r) isTRUE(r$rank_average), logical(1L)),
     nested_cv_fitness = vapply(rows_tbl, function(r) r$nested_cv_fitness, numeric(1L)),
     stringsAsFactors = FALSE
   )
 
-  # Tie-break within 1e-6 by simplicity: equal > stack > ridge_stack > stack_laps > laps, and default_space first
+  # Tie-break within 1e-6 by simplicity: equal > stack > ridge_stack > stack_laps > laps, default_space & default_rank first
   parsimony_rank <- c(equal = 5L, stack = 4L, ridge_stack = 3L, stack_laps = 2L, laps = 1L)
   fin_idx <- which(is.finite(tbl$nested_cv_fitness))
   if (length(fin_idx) == 0L) {
-    return(list(method = "stack", stack_space = default_space, nested_cv_fitness = NA_real_, table = tbl, selection_res = NULL))
+    return(list(method = "stack", stack_space = default_space, rank_average = default_rank,
+                pruned_candidates = character(0L), nested_cv_fitness = NA_real_, table = tbl, selection_res = NULL))
   }
   max_sc <- max(tbl$nested_cv_fitness[fin_idx])
   near_best <- fin_idx[tbl$nested_cv_fitness[fin_idx] >= max_sc - 1e-6]
   if (length(near_best) > 1L) {
     pr <- parsimony_rank[tbl$method[near_best]]
-    sp_pref <- as.integer(tbl$stack_space[near_best] == default_space)
+    sp_pref <- as.integer(tbl$stack_space[near_best] == default_space & tbl$rank_average[near_best] == default_rank)
     ord_t <- order(pr, sp_pref, tbl$nested_cv_fitness[near_best], decreasing = TRUE)
     pick <- near_best[ord_t[1L]]
   } else {
@@ -339,11 +550,14 @@
   }
 
   picked_res <- cand_res_list[[pick]]
-  # Finalize full-data LAPS weights only if LAPS won (matching the nested LAPS config)
+  win_rank <- isTRUE(tbl$rank_average[pick])
+  win_preds_work <- if (win_rank) lapply(val_preds_list, rank_transform_predictions) else val_preds_list
+
+  # Finalize full-data LAPS weights only if LAPS or stack_laps won
   if (!is.null(picked_res) && identical(picked_res$method_deferred, "laps")) {
     laps_full <- caruana_select(
       y_true = y_true,
-      val_preds_list = preds_rank,
+      val_preds_list = win_preds_work,
       task = task,
       metric = metric,
       rounds = 16L,
@@ -368,7 +582,7 @@
   } else if (!is.null(picked_res) && identical(picked_res$method_deferred, "stack_laps")) {
     laps_full <- caruana_select(
       y_true = y_true,
-      val_preds_list = preds_rank,
+      val_preds_list = win_preds_work,
       task = task,
       metric = metric,
       rounds = 16L,
@@ -404,7 +618,7 @@
     w_hyb <- w_hyb / sum(w_hyb)
     final_fit_hyb <- eval_metric(
       y_true,
-      .blend_ensemble_preds(preds_rank, w_hyb, stack_space = picked_res$stack_space)
+      .blend_ensemble_preds(win_preds_work, w_hyb, stack_space = picked_res$stack_space)
     )
     picked_res <- list(
       weights = w_hyb,
@@ -417,9 +631,13 @@
     )
   }
 
+  pruned_out <- if (!is.null(picked_res$pruned_candidates)) picked_res$pruned_candidates else character(0L)
+
   list(
     method = tbl$method[pick],
     stack_space = tbl$stack_space[pick],
+    rank_average = win_rank,
+    pruned_candidates = pruned_out,
     nested_cv_fitness = tbl$nested_cv_fitness[pick],
     table = tbl,
     selection_res = picked_res
@@ -462,20 +680,24 @@
 #' @param metric Optional evaluation metric name or function to override the metric
 #'   inherited from the recipes (e.g. \code{"auc"} when ensembling models trained on
 #'   calibration metrics like \code{"ts_refinement"}).
-#' @param rank_average Logical or NULL. If \code{TRUE}, ranks predictions to uniform
-#'   quantiles in [0, 1] before computing ensemble weights and predictions.
-#'   Recommended for ranking-based metrics like AUC. If \code{NULL} (default),
-#'   automatically defaults to \code{TRUE} when \code{metric = "auc"}.
+#' @param rank_average Logical, \code{"auto"}, or \code{NULL}. If \code{TRUE},
+#'   ranks predictions to uniform quantiles in [0, 1] before computing ensemble
+#'   weights and predictions. If \code{"auto"} alongside \code{method = "auto"},
+#'   competes unranked and rank-transformed stacking spaces honestly via nested CV
+#'   for rank-invariant metrics. If \code{NULL} (default), automatically defaults
+#'   to \code{TRUE} for rank-invariant metrics such as \code{"auc"}.
 #' @param stack_space Character string. Blending space for ensemble weights and
 #'   predictions: \code{"prob"} (default, linear probability averaging),
-#'   \code{"logit"} (linear log-odds averaging for classification/multiclass), or
-#'   \code{"auto"} (uses \code{"logit"} for classification/multiclass when
-#'   \code{rank_average = FALSE}, else \code{"prob"}).
+#'   \code{"logit"} (linear log-odds averaging for classification/multiclass),
+#'   \code{"rank"} (uniform rank-quantile averaging), or \code{"auto"} (competes
+#'   blending spaces via nested CV in \code{method = "auto"}).
 #' @param residual_blender Character string. Optional second-stage residual model
 #'   fit on top of base ensemble out-of-fold margins: \code{"none"} (default),
-#'   \code{"auto"} (nested-CV gated ridge residual with base-model disagreement
-#'   meta-features), \code{"lm"} (ridge-regularized linear residual), or
-#'   \code{"spline_lm"} (ridge-regularized B-spline residual).
+#'   \code{"auto"} (nested-CV gated competition between ridge and shallow depth-2
+#'   LightGBM residual models with base-model disagreement meta-features),
+#'   \code{"lm"} (ridge-regularized linear residual), \code{"spline_lm"}
+#'   (ridge-regularized B-spline residual), or \code{"gbm"} (shallow depth-2
+#'   regularized LightGBM residual booster).
 #' @param bag_folds Logical or \code{NULL}. Whether to train and retain per-fold
 #'   models (\code{fold_models}) during out-of-fold evaluation for bagged prediction.
 #'   If \code{NULL} (default), inferred from candidate recipes.
@@ -539,8 +761,8 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
                              stack_alpha = 0.5,
                              metric = NULL,
                              rank_average = NULL,
-                             stack_space = c("prob", "logit", "auto"),
-                             residual_blender = c("none", "auto", "lm", "spline_lm"),
+                             stack_space = c("prob", "logit", "rank", "auto"),
+                             residual_blender = c("none", "auto", "lm", "spline_lm", "gbm"),
                              bag_folds = NULL,
                              seed = NULL,
                              threads = NULL,
@@ -646,10 +868,16 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
   num_class <- if (!is.null(classes)) length(classes) else NULL
 
   # Determine rank_average: default to TRUE if metric is rank-invariant, otherwise FALSE
-  if (is.null(rank_average)) {
+  allow_rank_auto <- FALSE
+  if (identical(stack_space_requested, "rank")) {
+    rank_average <- TRUE
+  } else if (is.null(rank_average)) {
     rank_average <- metric_is_rank_invariant(metric, task)
+  } else if (is.character(rank_average) && length(rank_average) == 1L && identical(rank_average, "auto")) {
+    allow_rank_auto <- metric_is_rank_invariant(metric, task)
+    rank_average <- allow_rank_auto
   } else if (!is.logical(rank_average) || length(rank_average) != 1L) {
-    stop("'rank_average' must be a logical scalar (TRUE or FALSE) or NULL.")
+    stop("'rank_average' must be a logical scalar (TRUE or FALSE), 'auto', or NULL.")
   }
 
   # If rank averaging is active with a probability metric (e.g. ts_refinement or logloss),
@@ -923,6 +1151,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
 
   selection_res <- NULL
   selection_table <- NULL
+  pruned_candidates <- character(0L)
   if (method == "auto") {
     fold_partition_auto <- if (!is.null(stored_folds) && is.atomic(stored_folds) &&
                                length(stored_folds) == n_obs && !all(is.na(stored_folds))) {
@@ -940,15 +1169,20 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       stack_space_opt = stack_space_requested,
       stack_alpha = stack_alpha,
       seed = seed,
-      threads = threads
+      threads = threads,
+      allow_rank_auto = allow_rank_auto
     )
     method <- auto_sel$method
     eff_space <- auto_sel$stack_space
+    rank_average <- isTRUE(auto_sel$rank_average)
+    pruned_candidates <- if (!is.null(auto_sel$pruned_candidates)) auto_sel$pruned_candidates else character(0L)
     selection_table <- auto_sel$table
     selection_res <- auto_sel$selection_res
     if (verbose) {
-      message(sprintf("  [Auto Select] Winner: %s (space = %s) -> Honest Nested CV: %.5f",
-                      method, eff_space, auto_sel$nested_cv_fitness))
+      rk_tag <- if (isTRUE(rank_average)) " [rank]" else ""
+      pr_tag <- if (length(pruned_candidates) > 0L) sprintf(" [pruned %d]", length(pruned_candidates)) else ""
+      message(sprintf("  [Auto Select] Winner: %s (space = %s%s%s) -> Honest Nested CV: %.5f",
+                      method, eff_space, rk_tag, pr_tag, auto_sel$nested_cv_fitness))
     }
   }
   if (is.null(selection_res) && method == "caruana") {
@@ -1470,6 +1704,7 @@ ensemble_islands <- function(recipe, data, target_col = NULL,
       intercept = ens_intercept,
       caruana_history = selection_res$history,
       selection_table = selection_table,
+      pruned_candidates = pruned_candidates,
       single_best_fitness = single_best_fitness,
       ensemble_val_fitness = selection_res$final_fitness,
       baseline_fitness = base_fit,
