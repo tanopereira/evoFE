@@ -40,6 +40,8 @@ run_competition_pipeline(
   stage4_seeds = NULL,
   stage4_oof_stack_features = c("auto", "none", "all"),
   stage4_multi_view = c("auto", "none", "all"),
+  stage3_dae = c("auto", "none", "all"),
+  pseudo_label = c("none", "auto", "soft"),
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
   fold_ids = NULL,
@@ -191,6 +193,18 @@ or \code{"none"}.}
 training on each evaluator's distinct Stage 3 runner-up feature view:
 \code{"auto"} (default, active in \code{"max"} preset), \code{"all"}, or
 \code{"none"}.}
+
+\item{stage3_dae}{Character string. Controls transductive Stage 3 Swap-Noise
+Denoising Autoencoder feature synthesis (\code{dae_tr_1..C} + \code{dae_tr_recon})
+fitted on unlabeled \code{train + test} and vetted per evaluator by Stage 3
+Block-LOFO: \code{"auto"} (default, active in \code{"max"} preset), \code{"all"},
+or \code{"none"}.}
+
+\item{pseudo_label}{Character string. Optional Stage 4.5 fold-honest soft
+pseudo-labeling using high-confidence Stage 5 test predictions injected strictly
+into training folds (never validation folds) and accepted only if outer CV improves:
+\code{"none"} (default), \code{"auto"} (active in \code{"max"} preset), or
+\code{"soft"} (force attempt on all presets).}
 
 \item{transductive}{Character or logical. Unsupervised Stage 3 transductive feature
 fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states

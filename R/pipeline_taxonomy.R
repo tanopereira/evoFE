@@ -2,7 +2,7 @@
   "genie", "genie_centroid_dist", "lumbermark", "lumbermark_centroid_dist",
   "mst_score", "deadwood", "umap", "pacmap", "random_projection", "truncated_svd",
   "pca", "umap_genie", "umap_lumbermark", "pacmap_genie", "pacmap_lumbermark",
-  "claris", "claris_score", "mca", "famd", "between_group_pca"
+  "claris", "claris_score", "dae_embed", "mca", "famd", "between_group_pca"
 )
 
 #' Check whether a transformer requires untainted (unsupervised) inputs
@@ -125,7 +125,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
       "mst_score", "genie", "umap_genie", "umap_lumbermark",
       "pacmap_genie", "pacmap_lumbermark", "claris", "claris_score",
       "lumbermark", "deadwood", "genie_centroid_dist", "lumbermark_centroid_dist",
-      "umap", "pacmap"
+      "umap", "pacmap", "dae_embed"
     ),
     cat_text = c(
       "one_hot_encode", "concat", "feature_hash",

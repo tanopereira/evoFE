@@ -197,6 +197,9 @@ is_supervised_transformer <- function(gene, t_def = NULL) {
 #'   \item{\code{umap}}{UMAP projection component (requires \pkg{uwot}).}
 #'   \item{\code{pacmap}}{PaCMAP projection component using native C++17 pair selection,
 #'     3-phase Adam optimization, and fixed-basis inductive transform.}
+#'   \item{\code{dae_embed}}{Native C++17 Swap-Noise Denoising Autoencoder bottleneck
+#'     embedding plus log reconstruction anomaly score (transductive on \code{train + test}
+#'     in Stage 3; zero external dependencies).}
 #' }
 #'
 #' \strong{Manifold / graph learning (numeric -> numeric or categorical, stateful)}
@@ -726,6 +729,7 @@ is_verbose <- function() {
     fp_ratio = c(1.0, 2.0, 4.0),
     embedder = c("pacmap", "umap", "hybrid"),
     estimate_k = c(FALSE, TRUE),
+    swap_prob = c(0.10, 0.15, 0.25),
     NULL
   )
 }
@@ -746,6 +750,10 @@ sample_transformer_params <- function(transformer_name, input_cols = character(0
       params$mn_ratio <- .sample_one(.transformer_discrete_param_space("pacmap", "mn_ratio"))
       params$fp_ratio <- .sample_one(.transformer_discrete_param_space("pacmap", "fp_ratio"))
     }
+  } else if (transformer_name == "dae_embed") {
+    C <- max(2L, min(6L, as.integer(round(log2(max(2L, length(input_cols))))) + 1L)) + 1L
+    params$comp_idx <- .sample_one(seq_len(C))
+    params$swap_prob <- .sample_one(.transformer_discrete_param_space("dae_embed", "swap_prob"))
   } else if (transformer_name == "supervised_bgpca") {
     C <- max(1L, min(4L, as.integer(round(log2(max(2L, length(input_cols)))))))
     if (!is.null(num_class) && is.numeric(num_class) && num_class >= 2L) {

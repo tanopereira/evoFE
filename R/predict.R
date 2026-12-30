@@ -438,6 +438,19 @@ predict_model.evo_competition_run <- function(object, newdata, bag_folds = NULL,
     shallow_copy_dt(new_dt)
   }
 
+  if (!is.null(spec$stage3_dae_spec) && isTRUE(spec$stage3_dae_spec$model$valid)) {
+    dspec <- spec$stage3_dae_spec
+    if (all(dspec$input_cols %in% names(new_dt))) {
+      x_dae_new <- .extract_numeric_matrix(new_dt, dspec$input_cols)
+      z_dae_new <- rcpp_dae_transform(dspec$model, x_dae_new, include_recon_error = TRUE, threads = th)
+      if (is.matrix(z_dae_new) && ncol(z_dae_new) == length(dspec$out_cols)) {
+        for (dj in seq_along(dspec$out_cols)) {
+          data.table::set(new_mega, j = dspec$out_cols[dj], value = as.numeric(z_dae_new[, dj]))
+        }
+      }
+    }
+  }
+
   for (aux_col in spec$aux_cols) {
     if (!is.null(aux_col) && nzchar(aux_col) && aux_col %in% names(new_dt) && !aux_col %in% names(new_mega)) {
       new_mega[[aux_col]] <- new_dt[[aux_col]]

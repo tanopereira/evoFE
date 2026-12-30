@@ -30,6 +30,8 @@
       TRUE
     } else if (t_nm == "pacmap" && all(p_nms %in% c("comp_idx", "n_neighbors", "mn_ratio", "fp_ratio"))) {
       TRUE
+    } else if (t_nm == "dae_embed" && all(p_nms %in% c("comp_idx", "swap_prob"))) {
+      TRUE
     } else if (t_nm == "feature_hash" && all(p_nms %in% c("comp_idx", "num_bins"))) {
       TRUE
     } else if (t_nm == "smooth_clip" && all(p_nms %in% c("low_pct", "high_pct"))) {

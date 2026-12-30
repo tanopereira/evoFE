@@ -1405,3 +1405,82 @@ evo_transformers$supervised_famd <- create_transformer(
   },
   name_generator = function(gene) .gene_col_name(gene, "sfamd")
 )
+
+# Swap-Noise Denoising Autoencoder (Transductive Self-Supervised Representation + Recon Anomaly Score)
+evo_transformers$dae_embed <- create_transformer(
+  name = "dae_embed",
+  type = "multivariate",
+  input_type = "numeric",
+  fit_func = function(data, gene, target_col = NULL) {
+    input_cols <- gene$input_cols
+    n_rows <- nrow(data)
+    if (n_rows < 16L || length(input_cols) < 2L) {
+      return(list(model = NULL, valid = FALSE))
+    }
+    x_mat <- .extract_numeric_matrix(data, input_cols)
+    # Deterministic cap on huge datasets so DAE fits swiftly while capturing full distribution
+    max_fit_rows <- as.integer(getOption("evoFE.max_clustering_size", 50000L))
+    if (!is.finite(max_fit_rows) || max_fit_rows < 500L) max_fit_rows <- 50000L
+    if (n_rows > max_fit_rows) {
+      sub_idx <- as.integer(round(seq.int(1L, n_rows, length.out = max_fit_rows)))
+      x_fit <- x_mat[sub_idx, , drop = FALSE]
+    } else {
+      x_fit <- x_mat
+    }
+
+    D <- ncol(x_fit)
+    latent_dim <- max(2L, min(6L, as.integer(round(log2(D))) + 1L))
+    hidden_dim <- max(24L, min(96L, as.integer(4L * D)))
+    swap_prob <- if (!is.null(gene$params$swap_prob) && is.finite(gene$params$swap_prob)) {
+      as.numeric(gene$params$swap_prob)
+    } else {
+      0.15
+    }
+    n_epochs <- if (nrow(x_fit) > 20000L) 16L else 24L
+    batch_size <- min(256L, max(32L, as.integer(nrow(x_fit) %/% 8L)))
+    threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+
+    mod <- tryCatch(
+      rcpp_dae_fit(
+        x = x_fit,
+        latent_dim = latent_dim,
+        hidden_dim = hidden_dim,
+        n_epochs = n_epochs,
+        batch_size = batch_size,
+        swap_prob = swap_prob,
+        lr = 0.005,
+        weight_decay = 1e-4,
+        seed = 42L,
+        threads = threads
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(mod) || !isTRUE(mod$valid)) {
+      return(list(model = NULL, valid = FALSE))
+    }
+    list(
+      model = mod,
+      valid = TRUE,
+      latent_dim = latent_dim,
+      preds_cache = new.env(hash = TRUE, parent = emptyenv())
+    )
+  },
+  apply_func = function(data, gene, state = NULL) {
+    n_rows <- nrow(data)
+    if (n_rows == 0L) return(numeric(0))
+    comp_idx <- if (!is.null(gene$params$comp_idx)) as.integer(gene$params$comp_idx) else 1L
+    if (is.null(state) || !isTRUE(state$valid) || is.null(state$model)) {
+      return(rep(0.0, n_rows))
+    }
+    input_cols <- gene$input_cols
+    preds <- .cached_multi_preds(data, input_cols, state, function() {
+      x_mat <- .extract_numeric_matrix(data, input_cols)
+      threads <- max(1L, as.integer(getOption("evoFE.threads", 1L)))
+      rcpp_dae_transform(state$model, x_mat, include_recon_error = TRUE, threads = threads)
+    })
+    if (is.null(preds) || ncol(preds) == 0L) return(rep(0.0, n_rows))
+    if (comp_idx > ncol(preds)) comp_idx <- ncol(preds)
+    as.vector(preds[, comp_idx])
+  },
+  name_generator = function(gene) .gene_col_name(gene, "dae")
+)

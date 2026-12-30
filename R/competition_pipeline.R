@@ -50,7 +50,9 @@
       s3_lofo_budget = 6L,
       s3_confirm_folds = 2L,
       s4_oof_stack_features = FALSE,
-      s4_multi_view = FALSE
+      s4_multi_view = FALSE,
+      s3_dae = FALSE,
+      s4_pseudo_label = FALSE
     ),
     standard = list(
       islands = 4L,
@@ -90,7 +92,9 @@
       s3_lofo_budget = 14L,
       s3_confirm_folds = 2L,
       s4_oof_stack_features = TRUE,
-      s4_multi_view = FALSE
+      s4_multi_view = FALSE,
+      s3_dae = FALSE,
+      s4_pseudo_label = FALSE
     ),
     max = list(
       islands = 6L,
@@ -130,7 +134,9 @@
       s3_lofo_budget = 28L,
       s3_confirm_folds = 3L,
       s4_oof_stack_features = TRUE,
-      s4_multi_view = TRUE
+      s4_multi_view = TRUE,
+      s3_dae = TRUE,
+      s4_pseudo_label = TRUE
     )
   )
 
@@ -1248,7 +1254,7 @@
                                  group_col, time_col, max_search_rows, adv_weights,
                                  target_transform, cfg, evaluator_args, threads, seed,
                                  verbose, sup_seed_genes = NULL, sup_input_cols = NULL,
-                                 raw_cols = NULL) {
+                                 raw_cols = NULL, extra_sibling_map = NULL) {
   show_msg <- isTRUE(verbose) || (is.numeric(verbose) && verbose >= 1L)
   view_dt <- subsample_for_discovery(
     data = train_mega,
@@ -1301,6 +1307,11 @@
   all_cat_cols <- setdiff(available_cols, c(all_num_cols, all_dt_cols))
   view_cor_info <- .compute_subsampled_cor_matrix(view_dt, all_num_cols, max_rows = 20000L, max_cols = 1500L)
   sibling_map <- .extract_stage3_sibling_map(stage2_recipes, scout_ens)
+  if (!is.null(extra_sibling_map) && length(extra_sibling_map) > 0L) {
+    for (nm_s in names(extra_sibling_map)) {
+      if (!(nm_s %in% names(sibling_map))) sibling_map[[nm_s]] <- extra_sibling_map[[nm_s]]
+    }
+  }
 
   # Pool unfitted supervised seed genes across evaluators (only when supervised_stage4 produced any)
   pooled_sup_genes <- if (!is.null(sup_seed_genes) && length(sup_seed_genes) > 0L) {
@@ -1883,6 +1894,290 @@
   new_dt
 }
 
+#' Fit transductive Stage 3 Swap-Noise DAE features on unlabeled train + test numeric columns
+#' @keywords internal
+#' @noRd
+.fit_stage3_transductive_dae <- function(train_dt, test_dt, raw_features, use_transductive,
+                                         max_fit_rows = 50000L, seed = 42L, threads = 1L) {
+  num_cols <- raw_features[vapply(raw_features, function(cn) {
+    v <- train_dt[[cn]]
+    if (!is.numeric(v) || .is_datetime_col(v)) return(FALSE)
+    fin <- v[is.finite(v)]
+    length(fin) >= 10L && stats::sd(fin) > 1e-8
+  }, logical(1L))]
+  if (length(num_cols) < 2L || nrow(train_dt) < 20L) return(NULL)
+
+  if (length(num_cols) > 32L) {
+    sds <- vapply(num_cols, function(cn) stats::sd(train_dt[[cn]][is.finite(train_dt[[cn]])]), numeric(1L))
+    num_cols <- num_cols[order(-sds, seq_along(num_cols))][seq_len(32L)]
+  }
+
+  x_tr <- .extract_numeric_matrix(train_dt, num_cols)
+  x_te <- .extract_numeric_matrix(test_dt, num_cols)
+  x_pool <- if (isTRUE(use_transductive) && nrow(x_te) > 0L) rbind(x_tr, x_te) else x_tr
+  n_pool <- nrow(x_pool)
+  cap_rows <- max(500L, as.integer(max_fit_rows))
+  x_fit <- if (n_pool > cap_rows) {
+    x_pool[as.integer(round(seq.int(1L, n_pool, length.out = cap_rows))), , drop = FALSE]
+  } else {
+    x_pool
+  }
+
+  D <- ncol(x_fit)
+  latent_dim <- max(2L, min(6L, as.integer(round(log2(D))) + 1L))
+  hidden_dim <- max(24L, min(96L, as.integer(4L * D)))
+  n_epochs <- if (nrow(x_fit) > 20000L) 16L else 24L
+  batch_size <- min(256L, max(32L, as.integer(nrow(x_fit) %/% 8L)))
+
+  mod <- tryCatch(
+    rcpp_dae_fit(
+      x = x_fit,
+      latent_dim = latent_dim,
+      hidden_dim = hidden_dim,
+      n_epochs = n_epochs,
+      batch_size = batch_size,
+      swap_prob = 0.15,
+      lr = 0.005,
+      weight_decay = 1e-4,
+      seed = as.integer(seed) + 303L,
+      threads = max(1L, as.integer(threads))
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(mod) || !isTRUE(mod$valid)) return(NULL)
+
+  z_tr <- rcpp_dae_transform(mod, x_tr, include_recon_error = TRUE, threads = max(1L, as.integer(threads)))
+  z_te <- rcpp_dae_transform(mod, x_te, include_recon_error = TRUE, threads = max(1L, as.integer(threads)))
+  out_cols <- c(paste0("dae_tr_", seq_len(latent_dim)), "dae_tr_recon")
+  if (!is.matrix(z_tr) || ncol(z_tr) != length(out_cols) || !is.matrix(z_te) || ncol(z_te) != length(out_cols)) {
+    return(NULL)
+  }
+
+  list(
+    train_mat = z_tr,
+    test_mat = z_te,
+    out_cols = out_cols,
+    sibling_map = stats::setNames(rep("stage3_transductive_dae", length(out_cols)), out_cols),
+    spec = list(model = mod, input_cols = num_cols, out_cols = out_cols)
+  )
+}
+
+#' Stage 4.5: Fold-honest soft pseudo-labeling on high-confidence test rows
+#'
+#' Appends pseudo-labeled test rows strictly to training folds (never validation folds)
+#' and only retains pseudo-augmented models that beat the original Stage 4 model on
+#' honest real-row CV with >= 60% fold consensus.
+#' @keywords internal
+#' @noRd
+.run_stage45_pseudo_labeling <- function(train_mega, test_mega, test_preds,
+                                         stage4_recipes, stage3_views,
+                                         active_evaluators, sup_input_cols,
+                                         canonical_fold_ids, target_col, task,
+                                         metric, classes, cfg, evaluator_args,
+                                         group_col, time_col, target_transform,
+                                         tune_stage4, pseudo_mode, threads, seed, verbose) {
+  if (!(task %in% c("classification", "regression"))) return(list())
+  if (is.null(test_preds) || nrow(test_mega) < 20L || length(test_preds) != nrow(test_mega)) {
+    return(list())
+  }
+  p_vec <- as.numeric(test_preds)
+  fin_p <- which(is.finite(p_vec))
+  if (length(fin_p) < 10L) return(list())
+
+  # Select confident pseudo-labeled test subset
+  max_pl_rows <- min(length(fin_p), max(20L, as.integer(floor(0.5 * nrow(train_mega)))))
+  if (identical(task, "classification")) {
+    hi_conf <- fin_p[p_vec[fin_p] <= 0.15 | p_vec[fin_p] >= 0.85]
+    if (length(hi_conf) < 10L) {
+      # Fallback to top/bottom 15% confidence tails if predictions are well spread
+      if ((max(p_vec[fin_p]) - min(p_vec[fin_p])) < 0.20) return(list())
+      ord_c <- fin_p[order(abs(p_vec[fin_p] - 0.5), decreasing = TRUE)]
+      hi_conf <- ord_c[seq_len(min(length(ord_c), max(10L, as.integer(ceiling(0.30 * length(fin_p))))))]
+    }
+    if (length(hi_conf) > max_pl_rows) {
+      ord_c <- hi_conf[order(abs(p_vec[hi_conf] - 0.5), decreasing = TRUE)]
+      hi_conf <- ord_c[seq_len(max_pl_rows)]
+    }
+    y_pl_bin <- as.integer(p_vec[hi_conf] >= 0.5)
+    if (length(unique(y_pl_bin)) < 2L) return(list())
+    y_tr_ref <- train_mega[[target_col]]
+    y_pl <- if (is.factor(y_tr_ref)) {
+      lv <- levels(y_tr_ref)
+      factor(lv[y_pl_bin + 1L], levels = lv)
+    } else if (is.logical(y_tr_ref)) {
+      as.logical(y_pl_bin)
+    } else {
+      y_pl_bin
+    }
+    sel_idx <- hi_conf
+  } else {
+    sel_idx <- if (length(fin_p) > max_pl_rows) {
+      fin_p[as.integer(round(seq.int(1L, length(fin_p), length.out = max_pl_rows)))]
+    } else {
+      fin_p
+    }
+    y_pl <- p_vec[sel_idx]
+  }
+
+  if (length(sel_idx) < 10L) return(list())
+  pseudo_base <- shallow_copy_dt(test_mega[sel_idx, ])
+  pseudo_base[[target_col]] <- y_pl
+
+  u_folds <- sort(unique(canonical_fold_ids))
+  k_folds <- length(u_folds)
+  if (k_folds < 2L) return(list())
+  req_wins <- max(2L, as.integer(ceiling(0.6 * k_folds)))
+
+  y_real_raw <- train_mega[[target_col]]
+  y_real_eval <- if (identical(task, "classification")) encode_binary_target(y_real_raw) else as.numeric(y_real_raw)
+
+  pl_recipes <- list()
+  for (ev in active_evaluators) {
+    orig_rec <- stage4_recipes[[ev]]
+    if (is.null(orig_rec) || is.null(orig_rec$best_individual)) next
+    base_ev <- get_base_evaluator(ev)
+    is_heavy <- .is_tabweave_evaluator(base_ev) || .is_glt_evaluator(base_ev)
+    if (is_heavy && !identical(pseudo_mode, "soft")) next
+
+    orig_oof <- orig_rec$best_individual$val_preds
+    if (is.null(orig_oof) || length(orig_oof) != nrow(train_mega)) next
+    orig_sc <- compute_metric(y_real_eval, orig_oof, task = task, metric = metric, threads = threads)
+    if (!is.finite(orig_sc)) next
+
+    s4_ev <- .resolve_stage4_evaluator(ev, tune_stage4)
+    ev_args <- .evaluator_stage_args(s4_ev, stage = 4L, cfg = cfg, n_rows = nrow(train_mega), custom_evaluator_args = evaluator_args)
+    ev_mapped <- .map_evaluator_args_for_evolve(ev_args)
+    run_ev <- base_ev
+    extra_fit_args <- ev_mapped
+    if (is_tuned_evaluator(s4_ev) && !is.null(orig_rec$best_individual$best_params)) {
+      res_u <- resolve_tuned_evaluator(s4_ev, orig_rec$best_individual$best_params, ev_mapped, always_unwrap = TRUE)
+      run_ev <- res_u$evaluator
+      extra_fit_args <- .map_evaluator_args_for_evolve(res_u$extra_args)
+    }
+
+    s4_cols_ev <- unique(c(
+      stage3_views[[ev]]$cols,
+      intersect(sup_input_cols[[ev]], names(train_mega)),
+      intersect(c(group_col, time_col), names(train_mega)),
+      target_col
+    ))
+    tr_ev <- shallow_copy_dt(.shallow_select_dt(train_mega, s4_cols_ev))
+    pl_ev <- shallow_copy_dt(.shallow_select_dt(pseudo_base, intersect(s4_cols_ev, names(pseudo_base))))
+    if (!identical(names(tr_ev), names(pl_ev))) next
+
+    base_ind <- strip_individual_state(orig_rec$best_individual, keep_unsupervised = TRUE)
+    n_real <- nrow(tr_ev)
+    pl_oof <- rep(NA_real_, n_real)
+    fold_models <- vector("list", k_folds)
+    fold_ok <- TRUE
+    fold_wins <- 0L
+
+    for (fi in seq_len(k_folds)) {
+      fk <- u_folds[fi]
+      tr_idx <- which(canonical_fold_ids != fk)
+      va_idx <- which(canonical_fold_ids == fk)
+      tr_aug <- data.table::rbindlist(list(tr_ev[tr_idx, ], pl_ev), use.names = TRUE)
+      va_real <- shallow_copy_dt(tr_ev[va_idx, ])
+      # Inner OOF fold IDs for any fold-local supervised seed genes on tr_aug
+      inner_f <- c(canonical_fold_ids[tr_idx], rep(as.integer(max(u_folds) + 1L), nrow(pl_ev)))
+      .attach_oof_folds(tr_aug, inner_f)
+
+      app_res <- tryCatch(
+        apply_individual(base_ind, tr_aug, va_real, target_col = target_col,
+                         allow_prune = TRUE, global_unsupervised = FALSE),
+        error = function(e) NULL
+      )
+      if (is.null(app_res)) { fold_ok <- FALSE; break }
+      feats <- extract_individual_features(app_res$ind, target_col = target_col)
+      x_tr <- .sanitize_feature_matrix(.shallow_select_dt(app_res$train, feats), threads = threads)
+      cs_fi <- attr(x_tr, "cat_schema", exact = TRUE)
+      x_va <- .sanitize_feature_matrix(.shallow_select_dt(app_res$val, feats), threads = threads, cat_schema = cs_fi)
+      y_tr_f <- app_res$train[[target_col]]
+      y_va_f <- app_res$val[[target_col]]
+      if (identical(task, "classification")) {
+        bp <- .encode_binary_target_pair(y_tr_f, y_va_f)
+        y_tr_f <- bp$train
+        y_va_f <- bp$val
+      } else {
+        y_tr_f <- as.numeric(y_tr_f)
+        y_va_f <- as.numeric(y_va_f)
+      }
+
+      tm_args <- c(
+        list(
+          x_train = x_tr, y_train = y_tr_f, x_val = x_va, y_val = y_va_f,
+          task = task, evaluator = run_ev, threads = threads,
+          metric = metric, verbose = FALSE, compute_importances = FALSE
+        ),
+        extra_fit_args
+      )
+      tm_args$mbo_iters <- NULL
+      tm_args$mbo_init_design <- NULL
+      tm_args$bhbo_keep_top_k <- NULL
+      res_m <- tryCatch(do.call(train_model, tm_args), error = function(e) NULL)
+      if (is.null(res_m) || is.null(res_m$predictions) || length(res_m$predictions) != length(va_idx)) {
+        fold_ok <- FALSE; break
+      }
+      pk <- as.numeric(res_m$predictions)
+      if (any(!is.finite(pk))) { fold_ok <- FALSE; break }
+      pl_oof[va_idx] <- pk
+
+      sc_k_pl <- compute_metric(y_real_eval[va_idx], pk, task = task, metric = metric, threads = threads)
+      sc_k_or <- compute_metric(y_real_eval[va_idx], orig_oof[va_idx], task = task, metric = metric, threads = threads)
+      if (is.finite(sc_k_pl) && is.finite(sc_k_or) && sc_k_pl > sc_k_or + 1e-12) {
+        fold_wins <- fold_wins + 1L
+      }
+      fold_models[[fi]] <- list(
+        ind = strip_loo_state(app_res$ind),
+        model = res_m$model,
+        evaluator = unwrap_evaluator(run_ev),
+        best_iteration = extract_best_iteration(res_m),
+        cat_schema = cs_fi,
+        target_transform_state = NULL,
+        use_smearing = TRUE
+      )
+    }
+
+    if (!fold_ok || any(!is.finite(pl_oof))) next
+    pl_sc <- compute_metric(y_real_eval, pl_oof, task = task, metric = metric, threads = threads)
+    if (is.finite(pl_sc) && pl_sc > orig_sc + 1e-6 && fold_wins >= req_wins) {
+      if (verbose) {
+        message(sprintf("[Stage 4.5 Pseudo-Label] '%s' improved honest CV: %.5f -> %.5f (%d/%d folds, +%d pseudo rows).",
+                        ev, orig_sc, pl_sc, fold_wins, k_folds, nrow(pl_ev)))
+      }
+      pl_ind <- strip_loo_state(base_ind)
+      pl_ind$fitness <- pl_sc
+      pl_ind$raw_fitness <- pl_sc
+      pl_ind$val_preds <- pl_oof
+      pl_ind$y_val <- y_real_eval
+      pl_ind$fold_models <- fold_models
+      pl_ind$evaluator <- unwrap_evaluator(run_ev)
+      pl_recipes[[paste0(ev, "__pseudo")]] <- structure(
+        list(
+          best_individual = pl_ind,
+          island_bests = list(pl_ind),
+          best_model = NULL,
+          fold_models = fold_models,
+          bag_folds = TRUE,
+          evaluator = unwrap_evaluator(run_ev),
+          task = task,
+          metric = metric,
+          target_col = target_col,
+          classes = classes,
+          fold_ids = canonical_fold_ids,
+          evaluation_strategy = "cv",
+          threads = threads
+        ),
+        class = "evo_recipe"
+      )
+    } else if (verbose) {
+      message(sprintf("[Stage 4.5 Pseudo-Label] '%s' did not beat original CV (%.5f vs %.5f, %d/%d folds); skipped.",
+                      ev, pl_sc, orig_sc, fold_wins, k_folds))
+    }
+  }
+  pl_recipes
+}
+
 #' Build fold-honest cross-family OOF meta-feature seed genes for Stage 4
 #'
 #' Injects a leak-free fold-local \code{ridge_oof_encode} gene for tree learners
@@ -2217,6 +2512,16 @@
 #'   training on each evaluator's distinct Stage 3 runner-up feature view:
 #'   \code{"auto"} (default, active in \code{"max"} preset), \code{"all"}, or
 #'   \code{"none"}.
+#' @param stage3_dae Character string. Controls transductive Stage 3 Swap-Noise
+#'   Denoising Autoencoder feature synthesis (\code{dae_tr_1..C} + \code{dae_tr_recon})
+#'   fitted on unlabeled \code{train + test} and vetted per evaluator by Stage 3
+#'   Block-LOFO: \code{"auto"} (default, active in \code{"max"} preset), \code{"all"},
+#'   or \code{"none"}.
+#' @param pseudo_label Character string. Optional Stage 4.5 fold-honest soft
+#'   pseudo-labeling using high-confidence Stage 5 test predictions injected strictly
+#'   into training folds (never validation folds) and accepted only if outer CV improves:
+#'   \code{"none"} (default), \code{"auto"} (active in \code{"max"} preset), or
+#'   \code{"soft"} (force attempt on all presets).
 #' @param transductive Character or logical. Unsupervised Stage 3 transductive feature
 #'   fitting mode: \code{"auto"} (default, fits Stage 3 unsupervised transformer states
 #'   on unlabeled \code{train + test} rows when \code{cv_strategy != "time"}),
@@ -2279,6 +2584,8 @@ run_competition_pipeline <- function(
   stage4_seeds = NULL,
   stage4_oof_stack_features = c("auto", "none", "all"),
   stage4_multi_view = c("auto", "none", "all"),
+  stage3_dae = c("auto", "none", "all"),
+  pseudo_label = c("none", "auto", "soft"),
   transductive = c("auto", "all", "none"),
   external_oof = NULL,
   fold_ids = NULL,
@@ -2327,6 +2634,8 @@ run_competition_pipeline <- function(
   stage5_method <- match.arg(stage5_method)
   stage4_oof_stack_features <- match.arg(stage4_oof_stack_features)
   stage4_multi_view <- match.arg(stage4_multi_view)
+  stage3_dae <- match.arg(stage3_dae)
+  pseudo_label <- match.arg(pseudo_label)
   if (!is.null(stage4_portfolio_k)) {
     if (!is.numeric(stage4_portfolio_k) || length(stage4_portfolio_k) != 1L ||
         is.na(stage4_portfolio_k) || !is.finite(stage4_portfolio_k) || stage4_portfolio_k < 1) {
@@ -3002,6 +3311,37 @@ run_competition_pipeline <- function(
   }
   data.table::setcolorder(test_mega, mega_feat_cols)
 
+  # Optional Stage 3 transductive Swap-Noise DAE block (vetted per evaluator by Stage 3 Block-LOFO)
+  use_s3_dae <- identical(stage3_dae, "all") ||
+    (identical(stage3_dae, "auto") && isTRUE(cfg$s3_dae))
+  stage3_dae_spec <- NULL
+  stage3_dae_sib_map <- NULL
+  if (isTRUE(use_s3_dae)) {
+    dae_res <- .fit_stage3_transductive_dae(
+      train_dt = train_dt,
+      test_dt = test_dt,
+      raw_features = shared_features,
+      use_transductive = use_transductive,
+      max_fit_rows = max(20000L, as.integer(cfg$clust_cap)),
+      seed = base_seed,
+      threads = threads
+    )
+    if (!is.null(dae_res)) {
+      for (dj in seq_along(dae_res$out_cols)) {
+        cn_d <- dae_res$out_cols[dj]
+        data.table::set(train_mega, j = cn_d, value = as.numeric(dae_res$train_mat[, dj]))
+        data.table::set(test_mega, j = cn_d, value = as.numeric(dae_res$test_mat[, dj]))
+      }
+      stage3_dae_spec <- dae_res$spec
+      stage3_dae_sib_map <- dae_res$sibling_map
+      if (show_msg) {
+        tr_tag <- if (isTRUE(use_transductive)) "transductively on train + test" else "on train"
+        message(sprintf("[Stage 3 DAE] Appended %d Swap-Noise DAE features (%s).",
+                        length(dae_res$out_cols), tr_tag))
+      }
+    }
+  }
+
   # Stage 3 leak-free unsupervised Mega-Matrix hygiene (never touches target or raw/protected cols)
   hyg_res <- .prune_mega_matrix_hygiene(
     train_mega = train_mega,
@@ -3047,7 +3387,8 @@ run_competition_pipeline <- function(
     verbose = verbose,
     sup_seed_genes = sup_seed_genes,
     sup_input_cols = sup_input_cols,
-    raw_cols = shared_features
+    raw_cols = shared_features,
+    extra_sibling_map = stage3_dae_sib_map
   )
   stage3_views <- stage3_view_res$views
   stage3_view_types <- stage3_view_res$view_types
@@ -3447,6 +3788,100 @@ run_competition_pipeline <- function(
     }
   }
 
+  stage4_pseudo_recipes <- list()
+  use_pseudo_label <- identical(pseudo_label, "soft") ||
+    (identical(pseudo_label, "auto") && isTRUE(cfg$s4_pseudo_label))
+
+  if (isTRUE(use_pseudo_label) && !identical(cv_strategy, "time")) {
+    pre_pl_preds <- tryCatch(
+      predict_model(final_model, test_mega, bag_folds = isTRUE(bag_folds), threads = threads),
+      error = function(e) NULL
+    )
+    pre_pl_cv <- if (inherits(final_model, "evo_ensemble")) {
+      if (!is.null(final_model$stack_cv_fitness) && is.finite(final_model$stack_cv_fitness)) {
+        final_model$stack_cv_fitness
+      } else {
+        final_model$ensemble_val_fitness
+      }
+    } else if (!is.null(s5_nested_cv) && is.finite(s5_nested_cv)) {
+      s5_nested_cv
+    } else {
+      unname(stage4_fitness[1L])
+    }
+    pl_cands <- .run_stage45_pseudo_labeling(
+      train_mega = train_mega,
+      test_mega = test_mega,
+      test_preds = pre_pl_preds,
+      stage4_recipes = stage4_recipes,
+      stage3_views = stage3_views,
+      active_evaluators = active_evaluators,
+      sup_input_cols = sup_input_cols,
+      canonical_fold_ids = canonical_fold_ids,
+      target_col = target_col,
+      task = resolved_task,
+      metric = resolved_metric,
+      classes = canonical_classes,
+      cfg = cfg,
+      evaluator_args = evaluator_args,
+      group_col = group_col,
+      time_col = time_col,
+      target_transform = resolved_tt,
+      tune_stage4 = tune_stage4,
+      pseudo_mode = pseudo_label,
+      threads = threads,
+      seed = s4_seed + 7000L,
+      verbose = show_msg
+    )
+    if (length(pl_cands) > 0L) {
+      stage5_pl_recipes <- c(stage5_recipes, pl_cands)
+      pl_ens <- tryCatch(
+        ensemble_islands(
+          recipe = stage5_pl_recipes,
+          data = train_mega,
+          target_col = target_col,
+          method = stage5_method,
+          metric = resolved_ens_metric,
+          stack_folds = cv_folds,
+          stack_alpha = 0.5,
+          rank_average = if (identical(rank_average, "auto")) "auto" else resolved_rank_avg,
+          stack_space = stage5_stack_space,
+          residual_blender = stage5_residual_blender,
+          bag_folds = isTRUE(bag_folds),
+          threads = threads,
+          seed = s4_seed,
+          verbose = FALSE
+        ),
+        error = function(e) NULL
+      )
+      pl_ens_cv <- if (!is.null(pl_ens)) {
+        if (!is.null(pl_ens$stack_cv_fitness) && is.finite(pl_ens$stack_cv_fitness)) {
+          pl_ens$stack_cv_fitness
+        } else {
+          pl_ens$ensemble_val_fitness
+        }
+      } else {
+        -Inf
+      }
+      if (!is.null(pl_ens) && is.finite(pl_ens_cv) && is.finite(pre_pl_cv) && pl_ens_cv > pre_pl_cv + 1e-6) {
+        if (show_msg) {
+          message(sprintf("[Stage 4.5 Pseudo-Label] Upgraded Stage 5 ensemble honest CV: %.5f -> %.5f (+%d pseudo model(s)).",
+                          pre_pl_cv, pl_ens_cv, length(pl_cands)))
+        }
+        final_model <- pl_ens
+        stage5_recipes <- stage5_pl_recipes
+        stage4_pseudo_recipes <- pl_cands
+        eff_s5_method <- final_model$method
+        eff_s5_space <- final_model$stack_space
+        resolved_rank_avg <- isTRUE(final_model$rank_average)
+        s5_sel_table <- final_model$selection_table
+        s5_nested_cv <- final_model$stack_cv_fitness
+      } else if (show_msg) {
+        message(sprintf("[Stage 4.5 Pseudo-Label] Re-stacked ensemble did not beat pre-pseudo CV (%.5f vs %.5f); keeping original Stage 5.",
+                        pl_ens_cv, pre_pl_cv))
+      }
+    }
+  }
+
   final_oof_preds <- if (inherits(final_model, "evo_ensemble")) {
     final_model$oof_predictions
   } else if (!is.null(final_model$oof_predictions)) {
@@ -3482,6 +3917,7 @@ run_competition_pipeline <- function(
     mega_defaults = mega_defaults,
     aux_cols = unique(c(group_col, time_col)),
     stage3_transformer = if (!is.null(scout_ens)) scout_ens else stage2_recipes[[1L]],
+    stage3_dae_spec = stage3_dae_spec,
     has_external_oof = length(ext_recipes) > 0L
   )
 
@@ -3561,6 +3997,7 @@ run_competition_pipeline <- function(
       stage3_supervised_recipes = stage3_sup_recipes,
       stage4_recipes = stage4_recipes,
       stage4_alt_recipes = stage4_alt_recipes,
+      stage4_pseudo_recipes = stage4_pseudo_recipes,
       scout_ensemble = scout_ens,
       train_mega = train_mega,
       test_mega = test_mega,

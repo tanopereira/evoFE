@@ -131,6 +131,9 @@ for the evolutionary feature-engineering search.  Every entry is an
   \item{\code{umap}}{UMAP projection component (requires \pkg{uwot}).}
   \item{\code{pacmap}}{PaCMAP projection component using native C++17 pair selection,
     3-phase Adam optimization, and fixed-basis inductive transform.}
+  \item{\code{dae_embed}}{Native C++17 Swap-Noise Denoising Autoencoder bottleneck
+    embedding plus log reconstruction anomaly score (transductive on \code{train + test}
+    in Stage 3; zero external dependencies).}
 }
 
 \strong{Manifold / graph learning (numeric -> numeric or categorical, stateful)}

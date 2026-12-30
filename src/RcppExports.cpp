@@ -11,6 +11,40 @@ Rcpp::Rostream<true>&  Rcpp::Rcout = Rcpp::Rcpp_cout_get();
 Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
+// rcpp_dae_fit
+List rcpp_dae_fit(NumericMatrix x, int latent_dim, int hidden_dim, int n_epochs, int batch_size, double swap_prob, double lr, double weight_decay, int seed, int threads);
+RcppExport SEXP _evoFE_rcpp_dae_fit(SEXP xSEXP, SEXP latent_dimSEXP, SEXP hidden_dimSEXP, SEXP n_epochsSEXP, SEXP batch_sizeSEXP, SEXP swap_probSEXP, SEXP lrSEXP, SEXP weight_decaySEXP, SEXP seedSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type x(xSEXP);
+    Rcpp::traits::input_parameter< int >::type latent_dim(latent_dimSEXP);
+    Rcpp::traits::input_parameter< int >::type hidden_dim(hidden_dimSEXP);
+    Rcpp::traits::input_parameter< int >::type n_epochs(n_epochsSEXP);
+    Rcpp::traits::input_parameter< int >::type batch_size(batch_sizeSEXP);
+    Rcpp::traits::input_parameter< double >::type swap_prob(swap_probSEXP);
+    Rcpp::traits::input_parameter< double >::type lr(lrSEXP);
+    Rcpp::traits::input_parameter< double >::type weight_decay(weight_decaySEXP);
+    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_dae_fit(x, latent_dim, hidden_dim, n_epochs, batch_size, swap_prob, lr, weight_decay, seed, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rcpp_dae_transform
+NumericMatrix rcpp_dae_transform(List model_state, NumericMatrix x_new, bool include_recon_error, int threads);
+RcppExport SEXP _evoFE_rcpp_dae_transform(SEXP model_stateSEXP, SEXP x_newSEXP, SEXP include_recon_errorSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type model_state(model_stateSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type x_new(x_newSEXP);
+    Rcpp::traits::input_parameter< bool >::type include_recon_error(include_recon_errorSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_dae_transform(model_state, x_new, include_recon_error, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // rcpp_compute_ts_refinement_binary
 double rcpp_compute_ts_refinement_binary(NumericVector y_true, NumericVector y_pred, double alpha, bool is_logits, int threads);
 RcppExport SEXP _evoFE_rcpp_compute_ts_refinement_binary(SEXP y_trueSEXP, SEXP y_predSEXP, SEXP alphaSEXP, SEXP is_logitsSEXP, SEXP threadsSEXP) {
@@ -568,6 +602,8 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
+    {"_evoFE_rcpp_dae_fit", (DL_FUNC) &_evoFE_rcpp_dae_fit, 10},
+    {"_evoFE_rcpp_dae_transform", (DL_FUNC) &_evoFE_rcpp_dae_transform, 4},
     {"_evoFE_rcpp_compute_ts_refinement_binary", (DL_FUNC) &_evoFE_rcpp_compute_ts_refinement_binary, 5},
     {"_evoFE_rcpp_compute_ts_refinement_multiclass", (DL_FUNC) &_evoFE_rcpp_compute_ts_refinement_multiclass, 6},
     {"_evoFE_rcpp_compute_calibrated_rmse", (DL_FUNC) &_evoFE_rcpp_compute_calibrated_rmse, 2},

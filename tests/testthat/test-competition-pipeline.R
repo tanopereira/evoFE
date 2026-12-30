@@ -2875,6 +2875,75 @@ test_that("Batch 4: fold-local lgb_oof_encode, cross-family Stage 4 OOF seeds, a
   expect_true(all(is.finite(p_fresh)))
 })
 
+test_that("Batch 5: C++ Swap-Noise DAE transformer, transductive Stage 3 DAE, and Stage 4.5 fold-honest pseudo-labeling work cleanly", {
+  skip_if_not_installed("lightgbm")
+  skip_if_not_installed("glmnet")
+  withr::local_seed(1701)
+
+  # 1. C++ rcpp_dae_fit & rcpp_dae_transform recover low-dim manifold & flag out-of-manifold anomaly with higher recon error
+  n <- 240L
+  z1 <- stats::rnorm(n)
+  z2 <- stats::rnorm(n)
+  X_clean <- cbind(
+    x1 = z1 + stats::rnorm(n, sd = 0.05),
+    x2 = 2.0 * z1 - z2 + stats::rnorm(n, sd = 0.05),
+    x3 = -z1 + 1.5 * z2 + stats::rnorm(n, sd = 0.05),
+    x4 = z2 + stats::rnorm(n, sd = 0.05),
+    x5 = z1 + z2 + stats::rnorm(n, sd = 0.05)
+  )
+  dae_mod <- evoFE:::rcpp_dae_fit(X_clean, latent_dim = 3L, hidden_dim = 32L, n_epochs = 25L,
+                                  batch_size = 64L, swap_prob = 0.15, seed = 42L, threads = 1L)
+  expect_true(isTRUE(dae_mod$valid))
+  expect_true(is.finite(dae_mod$final_loss) && dae_mod$final_loss < 0.5)
+
+  X_anom <- X_clean[1:20, , drop = FALSE]
+  X_anom[, 2L] <- -X_anom[, 2L] + 4.0 # break linear manifold relationship
+  out_clean <- evoFE:::rcpp_dae_transform(dae_mod, X_clean[1:20, , drop = FALSE], include_recon_error = TRUE, threads = 1L)
+  out_anom <- evoFE:::rcpp_dae_transform(dae_mod, X_anom, include_recon_error = TRUE, threads = 1L)
+  expect_equal(ncol(out_clean), 4L)
+  expect_gt(mean(out_anom[, 4L]), mean(out_clean[, 4L]))
+
+  # 2. dae_embed transformer integrates with create_gene / fit_func / apply_func cleanly
+  df_dae <- data.table::as.data.table(X_clean)
+  g_dae <- create_gene("dae_embed", colnames(X_clean))
+  st_dae <- evo_transformers$dae_embed$fit_func(df_dae, g_dae, NULL)
+  expect_true(isTRUE(st_dae$valid))
+  v_dae <- evo_transformers$dae_embed$apply_func(df_dae[1:15, ], g_dae, st_dae)
+  expect_length(v_dae, 15L)
+  expect_true(all(is.finite(v_dae)))
+
+  # 3. End-to-end run_competition_pipeline with stage3_dae = "all" and pseudo_label = "soft" + fresh predict_model()
+  tr_dt <- data.table::as.data.table(X_clean[1:140, ])
+  tr_dt[, y := as.integer(stats::rbinom(.N, 1L, stats::plogis(1.5 * x1 - 1.2 * x4)))]
+  te_dt <- data.table::as.data.table(X_clean[141:240, ])
+  run_b5 <- run_competition_pipeline(
+    train = tr_dt,
+    test = te_dt,
+    target_col = "y",
+    task = "classification",
+    metric = "auc",
+    preset = "fast",
+    evaluators = c("lightgbm", "lm"),
+    cv_folds = 3L,
+    stage3_dae = "all",
+    pseudo_label = "soft",
+    threads = 1L,
+    seed = 1701L,
+    verbose = FALSE
+  )
+  expect_s3_class(run_b5, "evo_competition_run")
+  expect_true(!is.null(run_b5$inference_spec$stage3_dae_spec))
+  expect_true(any(grepl("^dae_tr_", names(run_b5$train_mega))))
+  expect_true(is.list(run_b5$stage4_pseudo_recipes))
+  expect_length(run_b5$predictions, nrow(te_dt))
+  expect_true(all(is.finite(run_b5$predictions)))
+
+  # Fresh newdata inference runs transductive DAE transform seamlessly
+  p_fresh <- predict_model(run_b5, te_dt[1:12, ], threads = 1L)
+  expect_length(p_fresh, 12L)
+  expect_true(all(is.finite(p_fresh)))
+})
+
 
 
 

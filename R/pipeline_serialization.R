@@ -38,6 +38,9 @@ gene_to_formula <- function(gene, truncate = TRUE) {
       mn_str <- if (!is.null(gene$params$mn_ratio)) sprintf("_mn%.2g", gene$params$mn_ratio) else ""
       fp_str <- if (!is.null(gene$params$fp_ratio)) sprintf("_fp%.2g", gene$params$fp_ratio) else ""
       sprintf("pacmap%d%s%s%s(%s)", gene$params$comp_idx, nn_str, mn_str, fp_str, cols_str)
+    } else if (gene$transformer_name == "dae_embed") {
+      sw_str <- if (!is.null(gene$params$swap_prob)) sprintf("_sw%.2g", gene$params$swap_prob) else ""
+      sprintf("dae%d%s(%s)", gene$params$comp_idx, sw_str, cols_str)
     } else if (gene$transformer_name == "claris_score") {
       k_val <- if (!is.null(gene$params$k)) as.integer(gene$params$k) else 5L
       k_tag <- if (isTRUE(gene$params$estimate_k)) sprintf("auto%d", k_val) else sprintf("k%d", k_val)
@@ -148,6 +151,9 @@ gene_to_state_formula <- function(gene) {
     mn <- if (!is.null(gene$params$mn_ratio)) gene$params$mn_ratio else 0.5
     fp <- if (!is.null(gene$params$fp_ratio)) gene$params$fp_ratio else 2.0
     sprintf("pacmap_nn%d_mn%.2g_fp%.2g(%s)", nn, mn, fp, paste(gene$input_cols, collapse = ", "))
+  } else if (gene$transformer_name == "dae_embed") {
+    sw <- if (!is.null(gene$params$swap_prob)) gene$params$swap_prob else 0.15
+    sprintf("dae_sw%.2g(%s)", sw, paste(gene$input_cols, collapse = ", "))
   } else if (gene$transformer_name == "genie_centroid_dist") {
     k_val <- if (!is.null(gene$params$k)) gene$params$k else 2
     gini_val <- if (!is.null(gene$params$gini_threshold)) gene$params$gini_threshold else 0.3
