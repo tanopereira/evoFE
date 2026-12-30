@@ -306,3 +306,9 @@ rcpp_validate_numeric_gene <- function(new_col, train_data, exclude_cols, cor_th
     .Call(`_evoFE_rcpp_validate_numeric_gene`, new_col, train_data, exclude_cols, cor_threshold, max_cor_rows)
 }
 
+#' Fast C++ Residual-Guided Feature & Interaction Proposal Scorer
+#' @keywords internal
+rcpp_score_residual_proposals <- function(resid, num_cols, cat_cols, cat_cardinalities, top_k = 24L, min_score = 1e-4, threads = 1L) {
+    .Call(`_evoFE_rcpp_score_residual_proposals`, resid, num_cols, cat_cols, cat_cardinalities, top_k, min_score, threads)
+}
+

@@ -82,7 +82,7 @@ tournament_select <- function(pop, k = 3) {
                                    raw_toggle_prob, recalculate_mask_prob,
                                    fitness_cache, best_fitness_ref, evaluator,
                                    migrated_genes = list(), gene_migration_prob = 0.2,
-                                   transformer_bandit = NULL) {
+                                   transformer_bandit = NULL, residual_proposals = NULL) {
   num_survivors <- min(length(pop), max(2, floor(length(pop) / 2)))
   survivors <- pop[1:num_survivors]
 
@@ -186,7 +186,8 @@ tournament_select <- function(pop, k = 3) {
           allowed_transformers = resolved_allowed,
           migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
           raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob,
-          transformer_bandit = transformer_bandit, stagnation_ratio = stagnation_ratio
+          transformer_bandit = transformer_bandit, stagnation_ratio = stagnation_ratio,
+          residual_proposals = residual_proposals
         )
       }
     } else {
@@ -197,7 +198,8 @@ tournament_select <- function(pop, k = 3) {
         allowed_transformers = resolved_allowed,
         migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
         raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob,
-        transformer_bandit = transformer_bandit, stagnation_ratio = stagnation_ratio
+        transformer_bandit = transformer_bandit, stagnation_ratio = stagnation_ratio,
+        residual_proposals = residual_proposals
       )
     }
 
@@ -211,7 +213,8 @@ tournament_select <- function(pop, k = 3) {
         migrated_genes = migrated_genes, gene_migration_prob = gene_migration_prob,
         raw_toggle_prob = raw_toggle_prob, recalculate_mask_prob = recalculate_mask_prob,
         transformer_bandit = transformer_bandit,
-        stagnation_ratio = if (is_expansion) 1.0 else stagnation_ratio
+        stagnation_ratio = if (is_expansion) 1.0 else stagnation_ratio,
+        residual_proposals = if (is_expansion) NULL else residual_proposals
       )
       attempts <- attempts + 1L
     }
@@ -240,7 +243,8 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
                                    dynamic_population_growth_rate, dynamic_population_decay_rate,
                                    current_pop_size, crossover_type, allowed_transformers,
                                    raw_toggle_prob, recalculate_mask_prob, historical_best_genes,
-                                   sample_ref_dt = NULL, transformer_bandit = NULL, ...) {
+                                   sample_ref_dt = NULL, transformer_bandit = NULL,
+                                   residual_cache = NULL, ...) {
   if (verbose) {
     if (global_best_fitness > -Inf) {
       message(sprintf("\n--- Generation %d / %d (Current Best Fitness: %.4f) ---", g, generations, global_best_fitness))
@@ -357,12 +361,37 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
       historical_best_genes = historical_best_genes,
       evolution_log = evolution_log,
       transformer_bandit = transformer_bandit,
+      residual_cache = residual_cache,
       stop_early = stop_early
     ))
   }
 
   if (record) {
     viewer_send(viewer, "status", list(island = 1L, status = "breeding", generation = g))
+  }
+
+  # Refresh cached C++ residual proposals only when the best individual changes
+  if (is.null(residual_cache)) residual_cache <- list(key = NULL, proposals = NULL)
+  cur_best_key <- individual_to_cache_key(pop[[1L]])
+  if (!identical(cur_best_key, residual_cache$key)) {
+    res_ref_dt <- if (identical(evaluation_strategy, "cv")) {
+      if (!is.null(shared_full)) shared_full else data
+    } else if (!is.null(shared_splits) && !is.null(shared_splits$val)) {
+      shared_splits$val
+    } else {
+      NULL
+    }
+    residual_cache <- list(
+      key = cur_best_key,
+      proposals = .build_residual_proposals(
+        best_ind = pop[[1L]],
+        ref_dt = res_ref_dt,
+        target_col = target_col,
+        task = task,
+        importances = pop[[1L]]$importances,
+        threads = threads
+      )
+    )
   }
 
   breed_res <- .breed_next_generation(
@@ -378,7 +407,8 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
     recalculate_mask_prob = recalculate_mask_prob,
     fitness_cache = fitness_cache, best_fitness_ref = global_best_fitness,
     evaluator = evaluator,
-    transformer_bandit = transformer_bandit
+    transformer_bandit = transformer_bandit,
+    residual_proposals = residual_cache$proposals
   )
   next_gen <- breed_res$next_gen
   current_pop_size <- breed_res$current_pop_size
@@ -394,6 +424,7 @@ step_generation_single <- function(g, pop, data, target_col, task, cv_folds, eva
     historical_best_genes = historical_best_genes,
     evolution_log = evolution_log,
     transformer_bandit = transformer_bandit,
+    residual_cache = residual_cache,
     stop_early = FALSE
   )
 }
@@ -425,7 +456,8 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
                                   pull_stagnation_threshold, row_split_islands,
                                   per_island_validation, tiers_count = NULL,
                                   policy_thresh_val = NULL, get_island_transformers,
-                                  sample_ref_dt = NULL, island_bandits = NULL, ...) {
+                                  sample_ref_dt = NULL, island_bandits = NULL,
+                                  island_residual_caches = NULL, ...) {
   prev_global_best_fitness <- global_best_fitness
 
   if (verbose) {
@@ -617,6 +649,7 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
       historical_best_genes = historical_best_genes,
       evolution_log = evolution_log,
       island_bandits = island_bandits,
+      island_residual_caches = island_residual_caches,
       stop_early = stop_early
     ))
   }
@@ -694,12 +727,38 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
   # --- BREEDING PHASE ---
   use_island_data <- row_split_islands || per_island_validation || evaluation_strategy == "metacv"
   has_multi_eval <- length(unique(island_evaluators)) > 1L
+  if (is.null(island_residual_caches)) {
+    island_residual_caches <- lapply(seq_len(islands), function(x) list(key = NULL, proposals = NULL))
+  }
   for (j in seq_len(islands)) {
     if (record) {
       viewer_send(viewer, "status", list(island = j, status = "breeding", generation = g))
     }
     cur_island_cache <- if (use_island_data) island_fitness_caches[[j]] else fitness_cache
     cur_island_best_fit <- if (use_island_data || has_multi_eval) island_best_fitness[j] else global_best_fitness
+
+    cur_best_j <- pop_list[[j]][[1L]]
+    cur_key_j <- individual_to_cache_key(cur_best_j)
+    if (!identical(cur_key_j, island_residual_caches[[j]]$key)) {
+      res_ref_j <- if (identical(evaluation_strategy, "cv")) {
+        if (!is.null(shared_full)) shared_full else data
+      } else {
+        cur_sp_j <- if (use_island_data) island_shared_splits[[j]] else shared_splits
+        if (!is.null(cur_sp_j) && !is.null(cur_sp_j$val)) cur_sp_j$val else NULL
+      }
+      island_residual_caches[[j]] <- list(
+        key = cur_key_j,
+        proposals = .build_residual_proposals(
+          best_ind = cur_best_j,
+          ref_dt = res_ref_j,
+          target_col = target_col,
+          task = task,
+          importances = cur_best_j$importances,
+          threads = threads
+        )
+      )
+    }
+
     breed_res <- .breed_next_generation(
       pop = pop_list[[j]], pop_size = pop_size,
       current_pop_size = island_current_pop_size[j],
@@ -716,7 +775,8 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
       evaluator = island_evaluators[j],
       migrated_genes = migrated_genes_pool[[j]],
       gene_migration_prob = gene_migration_prob,
-      transformer_bandit = if (!is.null(island_bandits) && length(island_bandits) >= j) island_bandits[[j]] else NULL
+      transformer_bandit = if (!is.null(island_bandits) && length(island_bandits) >= j) island_bandits[[j]] else NULL,
+      residual_proposals = island_residual_caches[[j]]$proposals
     )
     island_current_pop_size[j] <- breed_res$current_pop_size
     pop_list[[j]] <- breed_res$next_gen
@@ -742,6 +802,7 @@ step_generation_multi <- function(g, pop_list, islands, data, target_col, task, 
     historical_best_genes = historical_best_genes,
     evolution_log = evolution_log,
     island_bandits = island_bandits,
+    island_residual_caches = island_residual_caches,
     stop_early = FALSE
   )
 }
@@ -786,6 +847,7 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
       allowed_t = allowed_transformers,
       data_profile = shared_data_profile
     )
+    residual_cache <- list(key = NULL, proposals = NULL)
 
     for (g in seq_len(generations)) {
       step_res <- step_generation_single(
@@ -812,7 +874,8 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
         recalculate_mask_prob = recalculate_mask_prob,
         historical_best_genes = historical_best_genes,
         sample_ref_dt = sample_ref_dt,
-        transformer_bandit = transformer_bandit, ...
+        transformer_bandit = transformer_bandit,
+        residual_cache = residual_cache, ...
       )
 
       pop <- step_res$pop
@@ -824,6 +887,7 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
       historical_best_genes <- step_res$historical_best_genes
       evolution_log <- step_res$evolution_log
       transformer_bandit <- step_res$transformer_bandit
+      residual_cache <- step_res$residual_cache
 
       if (step_res$stop_early) {
         fitness_history <- fitness_history[1:g]
@@ -881,6 +945,7 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
         data_profile = shared_data_profile
       )
     })
+    island_residual_caches <- lapply(seq_len(islands), function(x) list(key = NULL, proposals = NULL))
 
     global_best_fitness <- global_best_fitness_init
     global_best_individual <- global_best_individual_init
@@ -932,7 +997,8 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
         policy_thresh_val = policy_thresh_val,
         get_island_transformers = get_island_transformers,
         sample_ref_dt = sample_ref_dt,
-        island_bandits = island_bandits, ...
+        island_bandits = island_bandits,
+        island_residual_caches = island_residual_caches, ...
       )
 
       pop_list <- step_res$pop_list
@@ -949,6 +1015,7 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
       historical_best_genes <- step_res$historical_best_genes
       evolution_log <- step_res$evolution_log
       island_bandits <- step_res$island_bandits
+      island_residual_caches <- step_res$island_residual_caches
 
       fitness_history[g] <- global_best_fitness
 

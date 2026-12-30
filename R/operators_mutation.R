@@ -25,6 +25,9 @@
 #'   transformers are sampled uniformly.
 #' @param stagnation_ratio Numeric in \code{[0, 1]}. Current island stagnation ratio
 #'   used to widen bandit exploration under stagnation. Default \code{0.0}.
+#' @param residual_proposals Optional list of C++ residual-guided gene proposals
+#'   produced by \code{.build_residual_proposals()}. When \code{NULL} (default),
+#'   mutations sample strictly via the bandit or uniform sampling.
 #' @return An \code{evo_individual} with the mutation applied
 #'   (gene added, removed, or modified) and \code{fitness} reset
 #'   to \code{NA_real_}.
@@ -37,7 +40,7 @@
 #' mutated_ind <- mutate(ind)
 #' }
 #' @export
-mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeric(0), temperature = 1.0, task = "classification", tested_gene_outputs = NULL, allowed_transformers = NULL, migrated_genes = list(), gene_migration_prob = 0.2, raw_toggle_prob = 0.15, recalculate_mask_prob = 0.05, transformer_bandit = NULL, stagnation_ratio = 0.0) {
+mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeric(0), temperature = 1.0, task = "classification", tested_gene_outputs = NULL, allowed_transformers = NULL, migrated_genes = list(), gene_migration_prob = 0.2, raw_toggle_prob = 0.15, recalculate_mask_prob = 0.05, transformer_bandit = NULL, stagnation_ratio = 0.0, residual_proposals = NULL) {
   if (length(ind$all_numeric_cols) == 0 && length(ind$all_categorical_cols) == 0 && length(ind$all_datetime_cols) == 0) return(ind)
   orig_fitness <- if (!is.null(ind$fitness) && is.finite(ind$fitness)) as.numeric(ind$fitness) else NA_real_
   mut_meta <- NULL
@@ -505,8 +508,59 @@ mutate <- function(ind, verbose = FALSE, force_add = FALSE, importances = numeri
       avail_num <- c(ind$all_numeric_cols, gene_num)
       avail_cat <- c(ind$all_categorical_cols, gene_cat)
       avail_date <- c(ind$all_datetime_cols, gene_date)
-      
-      max_add_attempts <- if (force_add) 25L else 5L
+
+      added_guided <- FALSE
+      if (!is.null(residual_proposals) && length(residual_proposals) > 0L) {
+        stag_clamped <- if (is.numeric(stagnation_ratio) && length(stagnation_ratio) == 1L && is.finite(stagnation_ratio)) {
+          min(1.0, max(0.0, stagnation_ratio))
+        } else {
+          0.0
+        }
+        p_guided <- 0.25 + 0.15 * stag_clamped
+        if (stats::runif(1) < p_guided) {
+          prop <- .sample_residual_proposal(
+            residual_proposals = residual_proposals,
+            allowed_t = allowed_t,
+            task = task,
+            avail_num = avail_num,
+            avail_cat = avail_cat,
+            tainted_cols = tainted_cols,
+            existing_genes = ind$genes,
+            transformer_bandit = transformer_bandit,
+            temperature = temperature
+          )
+          if (!is.null(prop)) {
+            g_prop <- create_gene(prop$transformer_name, prop$input_cols)
+            if (!is.null(prop$params_override)) {
+              for (pn in names(prop$params_override)) {
+                g_prop$params[[pn]] <- prop$params_override[[pn]]
+              }
+              t_def_p <- evo_transformers[[prop$transformer_name]]
+              if (!is.null(t_def_p) && !is.null(t_def_p$name_generator)) {
+                g_prop$output_col <- t_def_p$name_generator(g_prop)
+              }
+            }
+            existing_out <- if (length(ind$genes) > 0L) vapply(ind$genes, function(gx) gx$output_col, character(1)) else character(0)
+            if (!(g_prop$output_col %in% existing_out)) {
+              ind$genes <- c(ind$genes, list(g_prop))
+              ind$fitness <- NA_real_
+              added_guided <- TRUE
+              mut_meta <- list(
+                op = prop$transformer_name,
+                parent_fitness = orig_fitness,
+                added_cols = g_prop$output_col,
+                guided = TRUE
+              )
+              if (verbose) {
+                message(sprintf("    [Mutation] Added residual-guided gene: %s (%s)",
+                                g_prop$output_col, gene_to_formula(g_prop)))
+              }
+            }
+          }
+        }
+      }
+
+      max_add_attempts <- if (added_guided) 0L else if (force_add) 25L else 5L
       for (add_attempt in seq_len(max_add_attempts)) {
         t_name <- if (!is.null(transformer_bandit)) {
           .sample_bandit_transformer(allowed_t, transformer_bandit, stagnation_ratio = stagnation_ratio)

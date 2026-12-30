@@ -46,7 +46,9 @@
       s4_rf_ntrees = 150L,
       s4_rf_es = 25L,
       s2_tabweave_preset = "balanced",
-      s4_tabweave_preset = "balanced"
+      s4_tabweave_preset = "balanced",
+      s3_lofo_budget = 6L,
+      s3_confirm_folds = 2L
     ),
     standard = list(
       islands = 4L,
@@ -82,7 +84,9 @@
       s4_rf_ntrees = 300L,
       s4_rf_es = 50L,
       s2_tabweave_preset = "balanced",
-      s4_tabweave_preset = "balanced"
+      s4_tabweave_preset = "balanced",
+      s3_lofo_budget = 14L,
+      s3_confirm_folds = 2L
     ),
     max = list(
       islands = 6L,
@@ -118,7 +122,9 @@
       s4_rf_ntrees = 500L,
       s4_rf_es = 75L,
       s2_tabweave_preset = "balanced",
-      s4_tabweave_preset = "best"
+      s4_tabweave_preset = "best",
+      s3_lofo_budget = 28L,
+      s3_confirm_folds = 3L
     )
   )
 
@@ -966,6 +972,48 @@
   if (length(cols) == 0L) available_cols else cols
 }
 
+#' Compute a deterministic subsampled Pearson correlation matrix for numeric columns
+#'
+#' Strictly unsupervised (zero target access, zero RNG draws). Shared across
+#' Stage 3 hygiene deduplication and Stage 3 pairwise collinearity / LOFO prioritization.
+#' @keywords internal
+#' @noRd
+.compute_subsampled_cor_matrix <- function(dt, num_cols, max_rows = 20000L, max_cols = 1500L) {
+  p_num <- length(num_cols)
+  n_tr <- nrow(dt)
+  if (p_num < 2L || p_num > max_cols || n_tr < 5L) {
+    return(NULL)
+  }
+  sub_idx <- if (n_tr > max_rows) {
+    as.integer(round(seq.int(1L, n_tr, length.out = max_rows)))
+  } else {
+    seq_len(n_tr)
+  }
+  n_sub <- length(sub_idx)
+  Z <- matrix(0.0, nrow = n_sub, ncol = p_num)
+  valid_sd <- logical(p_num)
+  for (j in seq_len(p_num)) {
+    v <- as.numeric(dt[[num_cols[j]]][sub_idx])
+    fin <- is.finite(v)
+    if (sum(fin) >= 3L) {
+      mu <- mean(v[fin])
+      v[!fin] <- mu
+      s <- stats::sd(v)
+      if (is.finite(s) && s > 1e-12) {
+        Z[, j] <- (v - mu) / s
+        valid_sd[j] <- TRUE
+      }
+    }
+  }
+  if (sum(valid_sd) < 2L) {
+    return(NULL)
+  }
+  cmat <- crossprod(Z) / max(1.0, as.numeric(n_sub - 1L))
+  dimnames(cmat) <- list(num_cols, num_cols)
+  names(valid_sd) <- num_cols
+  list(cor = cmat, valid = valid_sd, cols = num_cols)
+}
+
 #' Prune constant, all-NA, and near-duplicate engineered columns from Stage 3 Mega-Matrix
 #'
 #' Strictly unsupervised (never touches target_col) and never drops protected raw,
@@ -1017,43 +1065,21 @@
     if (length(eng_num) > 0L) {
       eng_num <- eng_num[order(nchar(eng_num), eng_num)]
       ord_num <- c(prot_num, eng_num)
-      p_num <- length(ord_num)
-      if (p_num >= 2L && p_num <= 1500L) {
-        n_tr <- nrow(train_mega)
-        sub_idx <- if (n_tr > max_rows) {
-          as.integer(round(seq.int(1L, n_tr, length.out = max_rows)))
-        } else {
-          seq_len(n_tr)
-        }
-        n_sub <- length(sub_idx)
-        Z <- matrix(0.0, nrow = n_sub, ncol = p_num)
-        valid_sd <- logical(p_num)
-        for (j in seq_len(p_num)) {
-          v <- as.numeric(train_mega[[ord_num[j]]][sub_idx])
-          fin <- is.finite(v)
-          if (sum(fin) >= 3L) {
-            mu <- mean(v[fin])
-            v[!fin] <- mu
-            s <- stats::sd(v)
-            if (is.finite(s) && s > 1e-12) {
-              Z[, j] <- (v - mu) / s
-              valid_sd[j] <- TRUE
-            }
+      cor_info <- .compute_subsampled_cor_matrix(train_mega, ord_num, max_rows = max_rows, max_cols = 1500L)
+      if (!is.null(cor_info)) {
+        cmat <- cor_info$cor
+        valid_sd <- unname(cor_info$valid)
+        p_num <- length(ord_num)
+        n_prot <- length(prot_num)
+        kept_flag <- rep(TRUE, p_num)
+        for (j in seq.int(n_prot + 1L, p_num)) {
+          if (!valid_sd[j]) next
+          prev_kept <- which(kept_flag[seq_len(j - 1L)] & valid_sd[seq_len(j - 1L)])
+          if (length(prev_kept) > 0L && any(abs(cmat[prev_kept, j]) >= cor_threshold)) {
+            kept_flag[j] <- FALSE
           }
         }
-        if (sum(valid_sd) >= 2L) {
-          cmat <- crossprod(Z) / max(1.0, as.numeric(n_sub - 1L))
-          n_prot <- length(prot_num)
-          kept_flag <- rep(TRUE, p_num)
-          for (j in seq.int(n_prot + 1L, p_num)) {
-            if (!valid_sd[j]) next
-            prev_kept <- which(kept_flag[seq_len(j - 1L)] & valid_sd[seq_len(j - 1L)])
-            if (length(prev_kept) > 0L && any(abs(cmat[prev_kept, j]) >= cor_threshold)) {
-              kept_flag[j] <- FALSE
-            }
-          }
-          drop_collinear <- ord_num[seq.int(n_prot + 1L, p_num)][!kept_flag[seq.int(n_prot + 1L, p_num)]]
-        }
+        drop_collinear <- ord_num[seq.int(n_prot + 1L, p_num)][!kept_flag[seq.int(n_prot + 1L, p_num)]]
       }
     }
   }
@@ -1075,6 +1101,137 @@
     dropped_const = drop_const,
     dropped_collinear = drop_collinear
   )
+}
+
+#' Map Stage 3 engineered column names to their canonical multi-component gene sibling key
+#' @keywords internal
+#' @noRd
+.extract_stage3_sibling_map <- function(stage2_recipes, scout_ens) {
+  sib_map <- character(0L)
+  collect_ind <- function(ind) {
+    if (is.null(ind) || is.null(ind$genes) || length(ind$genes) == 0L) return(NULL)
+    for (g in ind$genes) {
+      if (!is.null(g$output_col) && nzchar(g$output_col) && !(g$output_col %in% names(sib_map))) {
+        sib_map[[g$output_col]] <<- .gene_sibling_key(g)
+      }
+    }
+    NULL
+  }
+  if (is.list(stage2_recipes)) {
+    for (rec in stage2_recipes) {
+      if (is.list(rec)) {
+        collect_ind(rec$best_individual)
+        if (is.list(rec$island_bests)) {
+          for (ind_i in rec$island_bests) collect_ind(ind_i)
+        }
+      }
+    }
+  }
+  if (is.list(scout_ens) && is.list(scout_ens$active_recipes)) {
+    for (ind_i in scout_ens$active_recipes) collect_ind(ind_i)
+  }
+  sib_map
+}
+
+#' Prioritize engineered feature blocks for Stage 3 adaptive LOFO & pairwise redundancy pruning
+#'
+#' Groups multi-component sibling genes into coherent ablation blocks and orders
+#' candidates so collinear/redundant engineered blocks, top-importance train-overfit
+#' impostor probes, and low-importance / cross-evaluator blocks are tested within budget.
+#' @keywords internal
+#' @noRd
+.build_stage3_lofo_blocks <- function(eng_cols, sibling_map = character(0L),
+                                      imp_vec = NULL, own_cols = character(0L),
+                                      raw_cols = character(0L), cur_cols = character(0L),
+                                      cor_info = NULL, cor_flag = 0.92, budget = 12L) {
+  if (length(eng_cols) == 0L || budget <= 0L) return(list())
+
+  # Group engineered columns by sibling gene key so multi-component transforms ablate coherently
+  b_keys <- vapply(eng_cols, function(cn) {
+    if (cn %in% names(sibling_map)) sibling_map[[cn]] else cn
+  }, character(1L))
+  u_keys <- unique(b_keys)
+  blocks <- lapply(u_keys, function(k) eng_cols[b_keys == k])
+  n_b <- length(blocks)
+  if (n_b == 0L) return(list())
+
+  # Normalize importances cleanly
+  imp_norm <- stats::setNames(rep(0.0, length(cur_cols)), cur_cols)
+  if (!is.null(imp_vec) && length(imp_vec) > 0L) {
+    hit <- intersect(names(imp_vec), cur_cols)
+    if (length(hit) > 0L) {
+      vals <- pmax(0.0, as.numeric(imp_vec[hit]))
+      vals[!is.finite(vals)] <- 0.0
+      s_v <- sum(vals)
+      if (s_v > 0.0) imp_norm[hit] <- vals / s_v
+    }
+  }
+
+  has_cor <- !is.null(cor_info) && !is.null(cor_info$cor)
+  cor_cols <- if (has_cor) intersect(cur_cols, cor_info$cols[cor_info$valid]) else character(0L)
+
+  block_imp <- numeric(n_b)
+  is_redundant <- logical(n_b)
+  is_cross <- logical(n_b)
+  widths <- integer(n_b)
+
+  for (i in seq_len(n_b)) {
+    blk <- blocks[[i]]
+    widths[i] <- length(blk)
+    block_imp[i] <- mean(imp_norm[blk])
+    is_cross[i] <- !any(blk %in% own_cols)
+
+    if (has_cor && length(cor_cols) >= 2L) {
+      blk_cor <- intersect(blk, cor_cols)
+      other_cor <- setdiff(cor_cols, blk)
+      if (length(blk_cor) > 0L && length(other_cor) > 0L) {
+        sub_c <- abs(cor_info$cor[blk_cor, other_cor, drop = FALSE])
+        for (r_i in seq_along(blk_cor)) {
+          cn_r <- blk_cor[r_i]
+          hits_o <- other_cor[sub_c[r_i, ] >= cor_flag]
+          if (length(hits_o) > 0L) {
+            # Flag redundant if strongly correlated with a raw col or a higher-importance kept col
+            if (any(hits_o %in% raw_cols) || any(imp_norm[hits_o] >= imp_norm[[cn_r]])) {
+              is_redundant[i] <- TRUE
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+
+  # Build prioritized queue up to budget:
+  #   1) Redundant/collinear blocks (lowest importance first)
+  #   2) Reserve up to 2 probes for top-importance engineered blocks ("impostor" overfit guard)
+  #   3) Remaining blocks ordered by cross-evaluator first, then lowest importance, then wider block
+  chosen <- integer(0L)
+  red_idx <- which(is_redundant)
+  if (length(red_idx) > 0L) {
+    red_idx <- red_idx[order(block_imp[red_idx], -widths[red_idx])]
+    chosen <- c(chosen, red_idx)
+  }
+
+  n_impostor <- if (budget >= 6L && n_b >= 4L) min(2L, as.integer(budget %/% 4L)) else 0L
+  if (n_impostor > 0L) {
+    rem_imp <- setdiff(seq_len(n_b), chosen)
+    rem_pos <- rem_imp[block_imp[rem_imp] > 0.0]
+    if (length(rem_pos) > 0L) {
+      top_imp_idx <- rem_pos[order(-block_imp[rem_pos], -widths[rem_pos])]
+      chosen <- c(chosen, top_imp_idx[seq_len(min(n_impostor, length(top_imp_idx)))])
+    }
+  }
+
+  rem_all <- setdiff(seq_len(n_b), chosen)
+  if (length(rem_all) > 0L) {
+    rem_all <- rem_all[order(!is_cross[rem_all], block_imp[rem_all], -widths[rem_all])]
+    chosen <- c(chosen, rem_all)
+  }
+
+  if (length(chosen) > budget) {
+    chosen <- chosen[seq_len(budget)]
+  }
+  blocks[chosen]
 }
 
 #' Run a fast two-stage adaptive view tournament per evaluator across raw, own, full, and pruned mega-matrix views
@@ -1120,12 +1277,13 @@
   }
   split_primary <- build_split_pair(u_vfolds[length(u_vfolds)])
   can_confirm_fold2 <- (length(u_vfolds) >= 3L) && !identical(cv_strategy, "time") && (nrow(view_dt) <= 50000L)
-  split_confirm <- NULL
-  get_confirm_split <- function() {
-    if (is.null(split_confirm)) {
-      split_confirm <<- build_split_pair(u_vfolds[length(u_vfolds) - 1L])
+  confirm_splits_cache <- list()
+  get_confirm_split <- function(offset = 1L) {
+    key <- as.character(offset)
+    if (is.null(confirm_splits_cache[[key]])) {
+      confirm_splits_cache[[key]] <<- build_split_pair(u_vfolds[length(u_vfolds) - offset])
     }
-    split_confirm
+    confirm_splits_cache[[key]]
   }
 
   shared_full <- shallow_copy_dt(data.table::as.data.table(view_dt))
@@ -1135,6 +1293,8 @@
   all_dt_cols <- available_cols[vapply(available_cols, function(cn) .is_datetime_col(view_dt[[cn]]), logical(1L))]
   all_num_cols <- setdiff(available_cols[vapply(available_cols, function(cn) is.numeric(view_dt[[cn]]), logical(1L))], all_dt_cols)
   all_cat_cols <- setdiff(available_cols, c(all_num_cols, all_dt_cols))
+  view_cor_info <- .compute_subsampled_cor_matrix(view_dt, all_num_cols, max_rows = 20000L, max_cols = 1500L)
+  sibling_map <- .extract_stage3_sibling_map(stage2_recipes, scout_ens)
 
   # Pool unfitted supervised seed genes across evaluators (only when supervised_stage4 produced any)
   pooled_sup_genes <- if (!is.null(sup_seed_genes) && length(sup_seed_genes) > 0L) {
@@ -1415,7 +1575,91 @@
       candidates$mega_pruned <- res_pruned
     }
 
-    # Stage B: confirm top finalists on Fold 2 (adaptive close-race gate for heavy TabWeave/GLT)
+    # Stage A.2: Adaptive Block-LOFO & Pairwise Redundancy Pruning (pure-fitness oriented)
+    is_heavy_ev <- .is_tabweave_evaluator(base_ev) || .is_glt_evaluator(base_ev)
+    base_lofo_budget <- if (!is.null(cfg$s3_lofo_budget)) as.integer(cfg$s3_lofo_budget) else 6L
+    lofo_budget <- if (is_heavy_ev) {
+      if (base_lofo_budget <= 8L) 0L else if (base_lofo_budget <= 16L) if (nrow(view_dt) <= 25000L) 4L else 0L else 6L
+    } else if (nrow(view_dt) > 50000L) {
+      max(4L, as.integer(base_lofo_budget %/% 2L))
+    } else {
+      base_lofo_budget
+    }
+
+    if (want_prune && lofo_budget > 0L) {
+      protected_lofo <- unique(c(raw_view_cols, ev_req_cols))
+      eng_cand_names <- intersect(c("mega", "mega_pruned", "own"), names(candidates))
+      best_eng_start <- NULL
+      for (cn_e in eng_cand_names) {
+        ce <- candidates[[cn_e]]
+        n_eng_ce <- length(setdiff(ce$cols, protected_lofo))
+        if (n_eng_ce >= 2L && is.finite(ce$score)) {
+          if (is.null(best_eng_start) || ce$score > best_eng_start$score + 1e-12 ||
+              (abs(ce$score - best_eng_start$score) <= 1e-12 && ce$n_cols < best_eng_start$n_cols)) {
+            best_eng_start <- ce
+          }
+        }
+      }
+      if (!is.null(best_eng_start)) {
+        cur_cols <- best_eng_start$cols
+        cur_score <- best_eng_start$score
+        cur_fm <- best_eng_start$fold_metrics
+        cur_sg <- best_eng_start$seed_genes
+        eng_in_start <- setdiff(cur_cols, protected_lofo)
+        lofo_blocks <- .build_stage3_lofo_blocks(
+          eng_cols = eng_in_start,
+          sibling_map = sibling_map,
+          imp_vec = imp_rank,
+          own_cols = own_cols,
+          raw_cols = raw_view_cols,
+          cur_cols = cur_cols,
+          cor_info = view_cor_info,
+          cor_flag = 0.92,
+          budget = lofo_budget
+        )
+        dropped_lofo <- character(0L)
+        min_cols_floor <- max(2L, length(ev_req_cols))
+        for (blk in lofo_blocks) {
+          blk_active <- intersect(blk, cur_cols)
+          if (length(blk_active) == 0L) next
+          cand_cols <- setdiff(cur_cols, blk_active)
+          if (length(cand_cols) < min_cols_floor) next
+          eval_d <- .eval_view_cols(
+            cand_cols, base_ev, ev_fast_evolve_args,
+            seed_genes_ev = cur_sg, need_imp = FALSE,
+            split_obj = split_primary
+          )
+          # Accept drop when strictly better or tied within tiny noise floor while strictly fewer cols
+          if (is.finite(eval_d$score) && (eval_d$score >= cur_score - 1e-9)) {
+            cur_cols <- eval_d$cols
+            cur_score <- eval_d$score
+            cur_fm <- eval_d$fold_metrics
+            cur_sg <- eval_d$seed_genes
+            dropped_lofo <- c(dropped_lofo, blk_active)
+          }
+        }
+        if (length(dropped_lofo) > 0L) {
+          dup_existing <- any(vapply(candidates, function(cx) {
+            setequal(cx$cols, cur_cols) && identical(length(cx$seed_genes), length(cur_sg))
+          }, logical(1L)))
+          if (!dup_existing) {
+            candidates$mega_lofo <- list(
+              type = "mega_pruned",
+              subtype = "lofo",
+              cols = cur_cols,
+              score = cur_score,
+              fold_scores = cur_score,
+              fold_metrics = cur_fm,
+              seed_genes = cur_sg,
+              n_cols = length(cur_cols),
+              lofo_dropped = dropped_lofo
+            )
+          }
+        }
+      }
+    }
+
+    # Stage B: confirm top finalists on Fold 2 (and Fold 3 on max preset; adaptive close-race gate for heavy TabWeave/GLT)
     n_confirm_folds <- 1L
     final_pool <- candidates
     if (isTRUE(can_confirm_fold2) && length(candidates) >= 2L) {
@@ -1423,8 +1667,8 @@
       fin_c <- which(is.finite(cand_scores_1))
       if (length(fin_c) >= 2L) {
         ord_f1 <- fin_c[order(cand_scores_1[fin_c], decreasing = TRUE)]
-        top_idx <- ord_f1[seq_len(min(2L, length(ord_f1)))]
-        is_heavy_ev <- .is_tabweave_evaluator(base_ev) || .is_glt_evaluator(base_ev)
+        top_n <- if (is_heavy_ev) 2L else 3L
+        top_idx <- ord_f1[seq_len(min(top_n, length(ord_f1)))]
         run_fold2 <- TRUE
         if (is_heavy_ev) {
           s_top1 <- cand_scores_1[ord_f1[1L]]
@@ -1435,59 +1679,73 @@
         if (run_fold2) {
           smallest_fin <- fin_c[which.min(vapply(candidates[fin_c], function(c) c$n_cols, integer(1L)))]
           finalist_idx <- if (is_heavy_ev) top_idx else unique(c(top_idx, smallest_fin))
-          # Deduplicate finalists with identical column sets & seed gene counts
-          sp2 <- get_confirm_split()
+          max_cf <- if (!is.null(cfg$s3_confirm_folds)) as.integer(cfg$s3_confirm_folds) else 2L
+          extra_offsets <- 1L
+          if (!is_heavy_ev && max_cf >= 3L && length(u_vfolds) >= 4L) {
+            extra_offsets <- c(1L, 2L)
+          }
+
           confirmed_pool <- vector("list", length(finalist_idx))
           names(confirmed_pool) <- names(candidates)[finalist_idx]
-          f2_cache <- list()
+          f_cache <- list()
           for (fi_pos in seq_along(finalist_idx)) {
             ci <- candidates[[finalist_idx[fi_pos]]]
-            ckey <- paste0(paste(sort(ci$cols), collapse = "\r"), "::", length(ci$seed_genes))
-            if (!is.null(f2_cache[[ckey]])) {
-              s2 <- f2_cache[[ckey]]
-            } else {
-              ev2 <- .eval_view_cols(
-                ci$cols, base_ev, ev_fast_evolve_args,
-                seed_genes_ev = ci$seed_genes, need_imp = FALSE,
-                split_obj = sp2
-              )
-              s2 <- ev2$score
-              f2_cache[[ckey]] <- s2
+            fs_vec <- ci$score
+            for (off in extra_offsets) {
+              ckey <- paste0(off, "::", paste(sort(ci$cols), collapse = "\r"), "::", length(ci$seed_genes))
+              if (!is.null(f_cache[[ckey]])) {
+                s_k <- f_cache[[ckey]]
+              } else {
+                sp_k <- get_confirm_split(off)
+                ev_k <- .eval_view_cols(
+                  ci$cols, base_ev, ev_fast_evolve_args,
+                  seed_genes_ev = ci$seed_genes, need_imp = FALSE,
+                  split_obj = sp_k
+                )
+                s_k <- ev_k$score
+                f_cache[[ckey]] <- s_k
+              }
+              fs_vec <- c(fs_vec, s_k)
             }
-            fs_pair <- c(ci$score, s2)
-            ci$fold_scores <- fs_pair
-            ci$score <- if (all(is.finite(fs_pair))) mean(fs_pair) else ci$score
+            ci$fold_scores <- fs_vec
+            ci$score <- if (all(is.finite(fs_vec))) mean(fs_vec) else ci$score
             confirmed_pool[[fi_pos]] <- ci
-            # Sync updated 2-fold mean score back into candidates for transparent logging
+            # Sync updated multi-fold mean score back into candidates for transparent logging
             candidates[[finalist_idx[fi_pos]]] <- ci
           }
           final_pool <- confirmed_pool
-          n_confirm_folds <- 2L
+          n_confirm_folds <- 1L + length(extra_offsets)
         }
       }
     }
 
     best_cand <- .pick_parsimonious_view(final_pool)
+    sel_detail <- if (identical(best_cand$subtype, "lofo")) "mega_lofo" else best_cand$type
+    lofo_dropped_out <- if (!is.null(best_cand$lofo_dropped)) best_cand$lofo_dropped else character(0L)
 
     views_list[[ev]] <- list(
       evaluator = ev,
       base_evaluator = base_ev,
       selected = best_cand$type,
+      selected_detail = sel_detail,
       cols = best_cand$cols,
       seed_genes = best_cand$seed_genes,
       n_confirm_folds = n_confirm_folds,
       fold_scores = best_cand$fold_scores,
+      lofo_dropped = lofo_dropped_out,
       scores = list(
         raw = if (!is.null(candidates$raw)) candidates$raw$score else NA_real_,
         own = candidates$own$score,
         mega = candidates$mega$score,
-        mega_pruned = if (!is.null(candidates$mega_pruned)) candidates$mega_pruned$score else NA_real_
+        mega_pruned = if (!is.null(candidates$mega_pruned)) candidates$mega_pruned$score else NA_real_,
+        mega_lofo = if (!is.null(candidates$mega_lofo)) candidates$mega_lofo$score else NA_real_
       ),
       n_cols = list(
         raw = if (!is.null(candidates$raw)) candidates$raw$n_cols else NA_integer_,
         own = candidates$own$n_cols,
         mega = candidates$mega$n_cols,
-        mega_pruned = if (!is.null(candidates$mega_pruned)) candidates$mega_pruned$n_cols else NA_integer_
+        mega_pruned = if (!is.null(candidates$mega_pruned)) candidates$mega_pruned$n_cols else NA_integer_,
+        mega_lofo = if (!is.null(candidates$mega_lofo)) candidates$mega_lofo$n_cols else NA_integer_
       )
     )
     view_types_vec[ev] <- best_cand$type
@@ -1495,14 +1753,16 @@
     if (show_msg) {
       raw_str <- if (!is.null(candidates$raw)) sprintf("raw(%d): %.5f | ", candidates$raw$n_cols, candidates$raw$score) else ""
       pr_str <- if (!is.null(candidates$mega_pruned)) sprintf(" | mega_pruned(%d): %.5f", candidates$mega_pruned$n_cols, candidates$mega_pruned$score) else ""
+      lofo_str <- if (!is.null(candidates$mega_lofo)) sprintf(" | mega_lofo(%d): %.5f", candidates$mega_lofo$n_cols, candidates$mega_lofo$score) else ""
       f_tag <- if (n_confirm_folds >= 2L) sprintf(" [%df]", n_confirm_folds) else ""
+      sel_lbl <- if (identical(sel_detail, "mega_lofo")) "mega_pruned/lofo" else best_cand$type
       message(sprintf(
-        "[Stage 3 View Tournament%s] '%s': selected '%s' (%d cols) [%sown(%d): %.5f | mega(%d): %.5f%s]",
-        f_tag, ev, best_cand$type, length(best_cand$cols),
+        "[Stage 3 View Tournament%s] '%s': selected '%s' (%d cols) [%sown(%d): %.5f | mega(%d): %.5f%s%s]",
+        f_tag, ev, sel_lbl, length(best_cand$cols),
         raw_str,
         candidates$own$n_cols, candidates$own$score,
         candidates$mega$n_cols, candidates$mega$score,
-        pr_str
+        pr_str, lofo_str
       ))
     }
   }

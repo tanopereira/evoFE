@@ -433,3 +433,269 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
 
   list(bandit = bandit, pop = pop)
 }
+
+#' Build deterministic C++ residual-guided gene proposals from current best individual OOF errors
+#'
+#' Computes out-of-fold / validation residuals for \code{best_ind} aligned to \code{ref_dt}
+#' (zero RNG consumption) and invokes \code{rcpp_score_residual_proposals()} to rank unary
+#' numeric transforms, pairwise numeric interactions, residual-explaining categoricals, and
+#' mixed (cat x num) groupby transforms by marginal excess residual R^2.
+#'
+#' @keywords internal
+#' @noRd
+.build_residual_proposals <- function(best_ind, ref_dt, target_col = NULL, task = "regression",
+                                      importances = numeric(0), threads = 1L,
+                                      max_rows = 8192L, max_num = 24L, max_cat = 12L,
+                                      top_k = 24L, min_score = 1e-4) {
+  if (is.null(best_ind) || is.null(ref_dt) || !is.data.frame(ref_dt)) return(NULL)
+  preds <- best_ind$val_preds
+  y_val <- best_ind$y_val
+  if (is.null(preds) || is.null(y_val)) return(NULL)
+
+  n_ref <- nrow(ref_dt)
+  if (is.null(n_ref) || n_ref < 30L) return(NULL)
+
+  resid <- NULL
+  if (identical(task, "multiclass")) {
+    if (!is.matrix(preds) || nrow(preds) != n_ref || ncol(preds) < 2L || length(y_val) != n_ref) {
+      return(NULL)
+    }
+    y_int <- as.integer(y_val)
+    k_cls <- ncol(preds)
+    best_e <- -1.0
+    for (k in seq_len(k_cls)) {
+      pk <- as.numeric(preds[, k])
+      rk <- as.numeric(y_int == (k - 1L)) - pk
+      fin_k <- is.finite(rk)
+      if (sum(fin_k) >= 30L) {
+        ek <- sum(rk[fin_k]^2)
+        if (is.finite(ek) && ek > best_e) {
+          best_e <- ek
+          resid <- rk
+        }
+      }
+    }
+  } else if (identical(task, "classification")) {
+    if (length(preds) != n_ref || length(y_val) != n_ref) return(NULL)
+    y_num <- if (is.factor(y_val) || is.character(y_val)) {
+      as.numeric(as.integer(factor(y_val)) - 1L)
+    } else {
+      as.numeric(y_val)
+    }
+    fin_y <- y_num[is.finite(y_num)]
+    if (length(fin_y) < 30L) return(NULL)
+    rng_y <- range(fin_y)
+    if (rng_y[2L] > rng_y[1L] && (rng_y[1L] < 0.0 || rng_y[2L] > 1.0)) {
+      y_num <- (y_num - rng_y[1L]) / (rng_y[2L] - rng_y[1L])
+    }
+    resid <- y_num - as.numeric(preds)
+  } else {
+    if (length(preds) != n_ref || length(y_val) != n_ref) return(NULL)
+    resid <- as.numeric(y_val) - as.numeric(preds)
+  }
+
+  if (is.null(resid)) return(NULL)
+  fin_idx <- which(is.finite(resid))
+  if (length(fin_idx) < 30L) return(NULL)
+
+  sub_idx <- if (length(fin_idx) > max_rows) {
+    fin_idx[as.integer(round(seq.int(1L, length(fin_idx), length.out = max_rows)))]
+  } else {
+    fin_idx
+  }
+  resid_sub <- as.numeric(resid[sub_idx])
+  if (stats::sd(resid_sub) <= 1e-12) return(NULL)
+
+  ref_names <- setdiff(names(ref_dt), target_col)
+  cand_num <- intersect(unique(c(best_ind$all_numeric_cols, best_ind$numeric_cols)), ref_names)
+  cand_num <- cand_num[vapply(cand_num, function(cn) {
+    v <- ref_dt[[cn]]
+    is.numeric(v) && !.is_datetime_col(v)
+  }, logical(1L))]
+
+  cand_cat <- intersect(unique(c(best_ind$all_categorical_cols, best_ind$categorical_cols)), ref_names)
+  cand_cat <- cand_cat[vapply(cand_cat, function(cn) {
+    v <- ref_dt[[cn]]
+    !is.numeric(v) && !.is_datetime_col(v)
+  }, logical(1L))]
+
+  if (length(cand_num) == 0L && length(cand_cat) == 0L) return(NULL)
+
+  rank_by_imp <- function(cols, limit) {
+    if (length(cols) <= limit) return(cols)
+    if (length(importances) > 0L) {
+      vals <- unname(importances[cols])
+      vals[is.na(vals) | !is.finite(vals)] <- 0.0
+      cols[order(-vals, seq_along(cols))][seq_len(limit)]
+    } else {
+      cols[seq_len(limit)]
+    }
+  }
+  cand_num <- rank_by_imp(cand_num, max_num)
+  cand_cat <- rank_by_imp(cand_cat, max_cat)
+
+  num_list <- lapply(cand_num, function(cn) as.numeric(ref_dt[[cn]][sub_idx]))
+  kept_cat <- character(0L)
+  cat_list <- list()
+  cat_cards <- integer(0L)
+  for (cn in cand_cat) {
+    fv <- factor(ref_dt[[cn]][sub_idx])
+    nl <- nlevels(fv)
+    if (nl >= 2L && nl <= 4096L) {
+      kept_cat <- c(kept_cat, cn)
+      cat_list[[length(cat_list) + 1L]] <- as.integer(fv)
+      cat_cards <- c(cat_cards, as.integer(nl))
+    }
+  }
+
+  if (length(num_list) == 0L && length(cat_list) == 0L) return(NULL)
+
+  raw_res <- tryCatch(
+    rcpp_score_residual_proposals(
+      resid = resid_sub,
+      num_cols = num_list,
+      cat_cols = cat_list,
+      cat_cardinalities = cat_cards,
+      top_k = as.integer(top_k),
+      min_score = as.numeric(min_score),
+      threads = max(1L, as.integer(threads))
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(raw_res) || length(raw_res$op) == 0L) return(NULL)
+
+  n_p <- length(raw_res$op)
+  props <- vector("list", n_p)
+  n_keep <- 0L
+  for (i in seq_len(n_p)) {
+    op_i <- raw_res$op[i]
+    c1 <- raw_res$col1[i]
+    c2 <- raw_res$col2[i]
+    is_cat1 <- isTRUE(raw_res$col1_is_cat[i])
+    sc <- raw_res$score[i]
+    if (!is.finite(sc) || sc <= 0.0) next
+
+    cols_i <- if (is_cat1) {
+      if (c1 < 1L || c1 > length(kept_cat)) next
+      if (c2 > 0L) {
+        if (c2 > length(cand_num)) next
+        c(kept_cat[c1], cand_num[c2])
+      } else {
+        kept_cat[c1]
+      }
+    } else {
+      if (c1 < 1L || c1 > length(cand_num)) next
+      if (identical(op_i, "square")) {
+        c(cand_num[c1], cand_num[c1])
+      } else if (c2 > 0L) {
+        if (c2 > length(cand_num)) next
+        c(cand_num[c1], cand_num[c2])
+      } else {
+        cand_num[c1]
+      }
+    }
+
+    n_keep <- n_keep + 1L
+    props[[n_keep]] <- list(
+      op = op_i,
+      input_cols = cols_i,
+      col1_is_cat = is_cat1,
+      score = sc
+    )
+  }
+  if (n_keep == 0L) return(NULL)
+  props[seq_len(n_keep)]
+}
+
+#' Sample a valid residual-guided gene specification compatible with current individual & allowed ops
+#'
+#' @keywords internal
+#' @noRd
+.sample_residual_proposal <- function(residual_proposals, allowed_t, task,
+                                      avail_num, avail_cat, tainted_cols,
+                                      existing_genes, transformer_bandit = NULL,
+                                      temperature = 1.0) {
+  if (is.null(residual_proposals) || length(residual_proposals) == 0L || length(allowed_t) == 0L) {
+    return(NULL)
+  }
+
+  existing_sigs <- if (length(existing_genes) > 0L) {
+    vapply(existing_genes, function(g) {
+      paste0(g$transformer_name, "::", paste(g$input_cols, collapse = "|"))
+    }, character(1L))
+  } else {
+    character(0L)
+  }
+
+  cat_pref <- if (identical(task, "multiclass")) {
+    c("target_encode_multiclass", "frequency_encode")
+  } else if (identical(task, "classification")) {
+    c("target_encode", "woe_encode", "frequency_encode")
+  } else {
+    c("target_encode", "frequency_encode")
+  }
+  cat_allowed <- intersect(cat_pref, allowed_t)
+  best_cat_op <- NULL
+  if (length(cat_allowed) > 0L) {
+    if (!is.null(transformer_bandit) && length(cat_allowed) > 1L) {
+      op_p <- unname(transformer_bandit$op_pulls[cat_allowed]); op_p[is.na(op_p)] <- 0.0
+      op_r <- unname(transformer_bandit$op_rewards[cat_allowed]); op_r[is.na(op_r)] <- 0.0
+      pr <- unname(transformer_bandit$prior_w[cat_allowed]); pr[is.na(pr) | pr <= 0] <- 1.0
+      mu <- pr * ((op_r + 1.0) / (op_p + 2.0))
+      best_cat_op <- cat_allowed[which.max(mu)]
+    } else {
+      best_cat_op <- cat_allowed[1L]
+    }
+  }
+
+  valid_cands <- list()
+  for (p in residual_proposals) {
+    op_raw <- p$op
+    params_override <- NULL
+    t_name <- if (identical(op_raw, "cat_encode")) {
+      best_cat_op
+    } else if (identical(op_raw, "square")) {
+      "multiply"
+    } else if (identical(op_raw, "power2")) {
+      params_override <- list(p = 2)
+      "power"
+    } else {
+      op_raw
+    }
+    if (is.null(t_name) || !(t_name %in% allowed_t) || is.null(evo_transformers[[t_name]])) next
+
+    cols <- p$input_cols
+    if (length(cols) == 0L) next
+    if (isTRUE(p$col1_is_cat)) {
+      if (!(cols[1L] %in% avail_cat)) next
+      if (length(cols) >= 2L && !(cols[2L] %in% avail_num)) next
+    } else {
+      if (!all(cols %in% avail_num)) next
+    }
+    if (.requires_unsupervised_inputs(t_name) && length(tainted_cols) > 0L && any(cols %in% tainted_cols)) {
+      next
+    }
+
+    sig <- paste0(t_name, "::", paste(cols, collapse = "|"))
+    if (sig %in% existing_sigs) next
+
+    valid_cands[[length(valid_cands) + 1L]] <- list(
+      transformer_name = t_name,
+      input_cols = cols,
+      params_override = params_override,
+      score = p$score
+    )
+  }
+
+  n_v <- length(valid_cands)
+  if (n_v == 0L) return(NULL)
+  if (n_v == 1L) return(valid_cands[[1L]])
+
+  sc <- vapply(valid_cands, function(x) as.numeric(x$score), numeric(1L))
+  sc_max <- max(sc)
+  eff_temp <- max(0.15, min(1.0, as.numeric(temperature))) * max(1e-6, sc_max)
+  w <- exp((sc - sc_max) / eff_temp)
+  w[!is.finite(w) | w < 0.0] <- 0.0
+  if (sum(w) <= 0.0) w <- rep(1.0, n_v)
+  valid_cands[[sample.int(n_v, 1L, prob = w)]]
+}

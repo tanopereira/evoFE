@@ -18,7 +18,8 @@ mutate(
   raw_toggle_prob = 0.15,
   recalculate_mask_prob = 0.05,
   transformer_bandit = NULL,
-  stagnation_ratio = 0
+  stagnation_ratio = 0,
+  residual_proposals = NULL
 )
 }
 \arguments{
@@ -60,6 +61,10 @@ transformers are sampled uniformly.}
 
 \item{stagnation_ratio}{Numeric in \code{[0, 1]}. Current island stagnation ratio
 used to widen bandit exploration under stagnation. Default \code{0.0}.}
+
+\item{residual_proposals}{Optional list of C++ residual-guided gene proposals
+produced by \code{.build_residual_proposals()}. When \code{NULL} (default),
+mutations sample strictly via the bandit or uniform sampling.}
 }
 \value{
 An \code{evo_individual} with the mutation applied

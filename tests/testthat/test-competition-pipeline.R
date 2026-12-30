@@ -2601,6 +2601,210 @@ test_that("Batch 1: adaptive pure-fitness transformer bandit computes smart prio
   }
 })
 
+test_that("Batch 3: C++ residual-guided gene proposer detects interactions, unary non-linearities, and groupby signals deterministically", {
+  withr::local_seed(1501)
+  n <- 400L
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  x3 <- stats::rnorm(n)
+  x4 <- stats::rnorm(n)
+  grp <- factor(sample(paste0("g", 1:6), n, replace = TRUE))
+  id_noise <- factor(paste0("id_", seq_len(n)))
+
+  # 1. Pure multiplicative residual r = x1 * x2 (zero linear correlation with x1 or x2)
+  r_mul <- x1 * x2 + stats::rnorm(n, sd = 0.08)
+  res_1t <- evoFE:::rcpp_score_residual_proposals(
+    resid = r_mul,
+    num_cols = list(x1, x2, x3, x4),
+    cat_cols = list(as.integer(grp), as.integer(id_noise)),
+    cat_cardinalities = c(nlevels(grp), nlevels(id_noise)),
+    top_k = 10L, min_score = 1e-3, threads = 1L
+  )
+  res_2t <- evoFE:::rcpp_score_residual_proposals(
+    resid = r_mul,
+    num_cols = list(x1, x2, x3, x4),
+    cat_cols = list(as.integer(grp), as.integer(id_noise)),
+    cat_cardinalities = c(nlevels(grp), nlevels(id_noise)),
+    top_k = 10L, min_score = 1e-3, threads = 2L
+  )
+  expect_equal(res_1t$op[1L], "multiply")
+  expect_setequal(c(res_1t$col1[1L], res_1t$col2[1L]), c(1L, 2L))
+  expect_gt(res_1t$score[1L], 0.85)
+  # Determinism across threads
+  expect_identical(res_1t$op, res_2t$op)
+  expect_identical(res_1t$col1, res_2t$col1)
+  expect_identical(res_1t$col2, res_2t$col2)
+  expect_equal(res_1t$score, res_2t$score, tolerance = 1e-12)
+  # Pure-noise unique ID column never ranks as a spurious categorical signal
+  expect_false(any(res_1t$op == "cat_encode" & res_1t$col1 == 2L))
+
+  # 2. Pure quadratic unary residual r = x1^2 (zero linear correlation with x1)
+  r_sq <- x1^2 - mean(x1^2) + stats::rnorm(n, sd = 0.08)
+  res_sq <- evoFE:::rcpp_score_residual_proposals(
+    resid = r_sq,
+    num_cols = list(x1, x2, x3),
+    cat_cols = list(),
+    cat_cardinalities = integer(0),
+    top_k = 6L, min_score = 1e-3, threads = 1L
+  )
+  expect_equal(res_sq$op[1L], "square")
+  expect_equal(res_sq$col1[1L], 1L)
+  expect_gt(res_sq$score[1L], 0.85)
+
+  # 3. Groupby difference residual r = x1 - mean_g(x1)
+  g_means <- stats::ave(x1, grp, FUN = mean)
+  x1_shift <- x1 + as.numeric(grp) * 3.0
+  g_means_shift <- stats::ave(x1_shift, grp, FUN = mean)
+  r_gb <- (x1_shift - g_means_shift) + stats::rnorm(n, sd = 0.05)
+  res_gb <- evoFE:::rcpp_score_residual_proposals(
+    resid = r_gb,
+    num_cols = list(x1_shift, x2),
+    cat_cols = list(as.integer(grp)),
+    cat_cardinalities = nlevels(grp),
+    top_k = 8L, min_score = 1e-3, threads = 1L
+  )
+  expect_true(any(res_gb$op == "groupby_diff" & res_gb$col1 == 1L & res_gb$col2 == 1L))
+
+  # 4. R wrapper .build_residual_proposals + .sample_residual_proposal respect allowed ops & no duplicates
+  dt_res <- data.table::data.table(x1 = x1, x2 = x2, x3 = x3, grp = grp, y = 2.0 * x1 + r_mul)
+  fake_best <- create_individual(
+    genes = list(),
+    numeric_cols = c("x1", "x2", "x3"),
+    categorical_cols = "grp",
+    all_numeric_cols = c("x1", "x2", "x3"),
+    all_categorical_cols = "grp"
+  )
+  fake_best$val_preds <- 2.0 * x1
+  fake_best$y_val <- dt_res$y
+  props <- evoFE:::.build_residual_proposals(fake_best, dt_res, target_col = "y", task = "regression", threads = 1L)
+  expect_true(is.list(props) && length(props) >= 1L)
+  expect_equal(props[[1L]]$op, "multiply")
+  expect_setequal(props[[1L]]$input_cols, c("x1", "x2"))
+
+  # Disallowing multiply cleanly returns NULL when no other ops are allowed
+  expect_null(evoFE:::.sample_residual_proposal(
+    props, allowed_t = "pca", task = "regression",
+    avail_num = c("x1", "x2", "x3"), avail_cat = "grp",
+    tainted_cols = character(0), existing_genes = list()
+  ))
+
+  # Mutating with residual_proposals works cleanly and strips transient meta in evolution
+  rec1 <- evolve_features(
+    data = dt_res, target_col = "y", task = "regression", evaluator = "lm",
+    allowed_transformers = c("multiply", "subtract", "add", "divide", "log", "groupby_diff"),
+    generations = 2L, pop_size = 4L, cv_folds = 2L, threads = 1L, seed = 1501L, verbose = FALSE
+  )
+  rec2 <- evolve_features(
+    data = dt_res, target_col = "y", task = "regression", evaluator = "lm",
+    allowed_transformers = c("multiply", "subtract", "add", "divide", "log", "groupby_diff"),
+    generations = 2L, pop_size = 4L, cv_folds = 2L, threads = 1L, seed = 1501L, verbose = FALSE
+  )
+  expect_equal(rec1$best_individual$fitness, rec2$best_individual$fitness, tolerance = 1e-12)
+  expect_identical(
+    vapply(rec1$best_individual$genes, function(g) g$output_col, character(1)),
+    vapply(rec2$best_individual$genes, function(g) g$output_col, character(1))
+  )
+})
+
+test_that("Batch 3: Stage 3 adaptive block-LOFO groups sibling genes, prioritizes redundant cols, and confirms on 3 folds in max preset", {
+  skip_if_not_installed("glmnet")
+  withr::local_seed(1502)
+
+  n <- 300L
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  eng_signal <- x1 * x2
+  eng_dup <- x1 + stats::rnorm(n, sd = 0.04) # |r| > 0.99 with x1, below 0.9995 hygiene drop
+  train_mega <- data.table::data.table(
+    x1 = x1,
+    x2 = x2,
+    eng_signal = eng_signal,
+    eng_dup = eng_dup,
+    pca_blk_1 = stats::rnorm(n),
+    pca_blk_2 = stats::rnorm(n),
+    pca_blk_3 = stats::rnorm(n),
+    noise_1 = stats::rnorm(n),
+    noise_2 = stats::rnorm(n),
+    noise_3 = stats::rnorm(n),
+    noise_4 = stats::rnorm(n)
+  )
+  train_mega[, y := 2.0 * x1 - 1.5 * x2 + 2.5 * eng_signal + stats::rnorm(n, sd = 0.15)]
+
+  # Create mock multi-component sibling genes for pca_blk_1..3
+  pca_genes <- lapply(1:3, function(ci) {
+    g <- list(
+      transformer_name = "pca",
+      input_cols = c("x1", "x2"),
+      params = list(comp_idx = ci),
+      output_col = paste0("pca_blk_", ci)
+    )
+    g
+  })
+  dummy_ind <- create_individual(
+    genes = pca_genes,
+    numeric_cols = c("x1", "x2", "eng_signal"),
+    all_numeric_cols = setdiff(names(train_mega), "y")
+  )
+  dummy_rec <- structure(
+    list(best_individual = dummy_ind, evaluator = "lm", task = "regression", target_col = "y"),
+    class = "evo_recipe"
+  )
+
+  # 1. Verify sibling grouping & collinear prioritization helper directly
+  sib_map <- evoFE:::.extract_stage3_sibling_map(list(lm = dummy_rec), NULL)
+  expect_equal(length(unique(unname(sib_map[c("pca_blk_1", "pca_blk_2", "pca_blk_3")]))), 1L)
+  cor_info <- evoFE:::.compute_subsampled_cor_matrix(train_mega, setdiff(names(train_mega), "y"))
+  blocks <- evoFE:::.build_stage3_lofo_blocks(
+    eng_cols = setdiff(names(train_mega), c("x1", "x2", "y")),
+    sibling_map = sib_map,
+    imp_vec = stats::setNames(c(10, 8, 12, 0.5, 0.2, 0.2, 0.2, 0.1, 0.1, 0.1, 0.1), setdiff(names(train_mega), "y")),
+    own_cols = c("x1", "x2", "eng_signal"),
+    raw_cols = c("x1", "x2"),
+    cur_cols = setdiff(names(train_mega), "y"),
+    cor_info = cor_info,
+    cor_flag = 0.92,
+    budget = 10L
+  )
+  # Collinear eng_dup is tested first
+  expect_equal(blocks[[1L]], "eng_dup")
+  # pca_blk_1..3 are grouped into one single coherent ablation block
+  pca_blk_hits <- Filter(function(b) any(b == "pca_blk_1"), blocks)
+  expect_equal(length(pca_blk_hits), 1L)
+  expect_setequal(pca_blk_hits[[1L]], c("pca_blk_1", "pca_blk_2", "pca_blk_3"))
+
+  # 2. End-to-end .select_stage3_views with max preset confirms on 3 folds and keeps eng_signal
+  cfg_max <- evoFE:::.competition_preset_config("max")
+  sel <- evoFE:::.select_stage3_views(
+    train_mega = train_mega,
+    stage2_recipes = list(lm = dummy_rec),
+    scout_ens = NULL,
+    active_evaluators = "lm",
+    target_col = "y",
+    task = "regression",
+    metric = "rmse",
+    cv_folds = 4L,
+    cv_strategy = "random",
+    group_col = NULL,
+    time_col = NULL,
+    max_search_rows = 1000L,
+    adv_weights = NULL,
+    target_transform = "none",
+    cfg = cfg_max,
+    evaluator_args = list(),
+    threads = 1L,
+    seed = 1502L,
+    verbose = FALSE,
+    raw_cols = c("x1", "x2")
+  )
+  v_lm <- sel$views[["lm"]]
+  expect_true(v_lm$selected %in% c("raw", "own", "mega", "mega_pruned"))
+  expect_equal(v_lm$n_confirm_folds, 3L)
+  expect_true("eng_signal" %in% v_lm$cols)
+  expect_true(all(c("x1", "x2") %in% v_lm$cols))
+  expect_lt(length(v_lm$cols), ncol(train_mega) - 1L)
+  expect_true(is.finite(v_lm$scores$mega_lofo) || identical(v_lm$selected, "own"))
+})
+
 
 
 

@@ -549,6 +549,23 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// rcpp_score_residual_proposals
+List rcpp_score_residual_proposals(NumericVector resid, List num_cols, List cat_cols, IntegerVector cat_cardinalities, int top_k, double min_score, int threads);
+RcppExport SEXP _evoFE_rcpp_score_residual_proposals(SEXP residSEXP, SEXP num_colsSEXP, SEXP cat_colsSEXP, SEXP cat_cardinalitiesSEXP, SEXP top_kSEXP, SEXP min_scoreSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericVector >::type resid(residSEXP);
+    Rcpp::traits::input_parameter< List >::type num_cols(num_colsSEXP);
+    Rcpp::traits::input_parameter< List >::type cat_cols(cat_colsSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type cat_cardinalities(cat_cardinalitiesSEXP);
+    Rcpp::traits::input_parameter< int >::type top_k(top_kSEXP);
+    Rcpp::traits::input_parameter< double >::type min_score(min_scoreSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(rcpp_score_residual_proposals(resid, num_cols, cat_cols, cat_cardinalities, top_k, min_score, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_evoFE_rcpp_compute_ts_refinement_binary", (DL_FUNC) &_evoFE_rcpp_compute_ts_refinement_binary, 5},
@@ -585,6 +602,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_evoFE_rcpp_sanitize_feature_matrix", (DL_FUNC) &_evoFE_rcpp_sanitize_feature_matrix, 2},
     {"_evoFE_rcpp_impute_and_col_stats", (DL_FUNC) &_evoFE_rcpp_impute_and_col_stats, 4},
     {"_evoFE_rcpp_validate_numeric_gene", (DL_FUNC) &_evoFE_rcpp_validate_numeric_gene, 5},
+    {"_evoFE_rcpp_score_residual_proposals", (DL_FUNC) &_evoFE_rcpp_score_residual_proposals, 7},
     {NULL, NULL, 0}
 };
 

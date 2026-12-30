@@ -5,6 +5,7 @@
 #include <vector>
 #include "nn_common.h"
 #include "transformers_fused.h"
+#include "residual_proposer.h"
 
 // [[Rcpp::depends(RcppEigen)]]
 
@@ -865,5 +866,81 @@ int rcpp_validate_numeric_gene(NumericVector new_col, SEXP train_data, Character
   }
 
   return 0;
+}
+
+//' Fast C++ Residual-Guided Feature & Interaction Proposal Scorer
+//' @keywords internal
+// [[Rcpp::export]]
+List rcpp_score_residual_proposals(
+    NumericVector resid,
+    List num_cols,
+    List cat_cols,
+    IntegerVector cat_cardinalities,
+    int top_k = 24,
+    double min_score = 1e-4,
+    int threads = 1) {
+
+  const int n = resid.size();
+  const int p_num = num_cols.size();
+  const int p_cat = cat_cols.size();
+
+  std::vector<NumericVector> num_owners;
+  num_owners.reserve(p_num);
+  std::vector<const double*> num_ptrs;
+  num_ptrs.reserve(p_num);
+  for (int j = 0; j < p_num; ++j) {
+    NumericVector cj = num_cols[j];
+    if (cj.size() != n) {
+      stop("All numeric columns must match length of 'resid'.");
+    }
+    num_owners.push_back(cj);
+    num_ptrs.push_back(num_owners.back().begin());
+  }
+
+  std::vector<IntegerVector> cat_owners;
+  cat_owners.reserve(p_cat);
+  std::vector<const int*> cat_ptrs;
+  cat_ptrs.reserve(p_cat);
+  std::vector<int> cat_cards;
+  cat_cards.reserve(p_cat);
+  for (int c = 0; c < p_cat; ++c) {
+    IntegerVector cc = cat_cols[c];
+    if (cc.size() != n) {
+      stop("All categorical columns must match length of 'resid'.");
+    }
+    cat_owners.push_back(cc);
+    cat_ptrs.push_back(cat_owners.back().begin());
+    int kc = (c < cat_cardinalities.size()) ? cat_cardinalities[c] : 0;
+    cat_cards.push_back(kc);
+  }
+
+  std::vector<evofe::ResidualProposal> proposals;
+  int n_valid = 0;
+  evofe::score_residual_proposals_impl(
+      resid.begin(), n, num_ptrs, cat_ptrs, cat_cards,
+      top_k, min_score, threads, proposals, n_valid);
+
+  const int k_out = static_cast<int>(proposals.size());
+  CharacterVector op_out(k_out);
+  IntegerVector col1_out(k_out);
+  IntegerVector col2_out(k_out);
+  LogicalVector col1_cat_out(k_out);
+  NumericVector score_out(k_out);
+
+  for (int i = 0; i < k_out; ++i) {
+    op_out[i] = evofe::residual_op_name(proposals[i].op_id);
+    col1_out[i] = proposals[i].col1 + 1;
+    col2_out[i] = (proposals[i].col2 >= 0) ? (proposals[i].col2 + 1) : 0;
+    col1_cat_out[i] = proposals[i].col1_is_cat;
+    score_out[i] = proposals[i].score;
+  }
+
+  return List::create(
+      Named("op") = op_out,
+      Named("col1") = col1_out,
+      Named("col2") = col2_out,
+      Named("col1_is_cat") = col1_cat_out,
+      Named("score") = score_out,
+      Named("n_valid") = n_valid);
 }
 
