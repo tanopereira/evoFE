@@ -2533,60 +2533,93 @@ test_that("TabWeave multi-seed bagging propagates seed/stage aliases and Stage 3
   expect_lte(length(mode_env$eval_n_cols) - n_calls_dec, 2L)
 })
 
-test_that("Batch 1: adaptive pure-fitness transformer bandit computes smart priors, learns without wall-time penalty, and runs end-to-end", {
+test_that("Batch 1: conjugate Beta transformer bandit uses objective NA mask, empirical micro-probe seeding, and decays online without hardcoded evaluator bias", {
+  skip_if_not_installed("glmnet")
   withr::local_seed(1402)
-  n <- 120L
+  n <- 300L
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
   df_clean <- data.frame(
+    x1 = x1,
+    x2 = x2,
     x_rep = sample(c(1.0, 2.0, 3.0, 4.0, 5.0), n, replace = TRUE),
-    x_skew = exp(stats::rnorm(n, sd = 1.5)),
-    cat_hc = factor(sample(paste0("lvl_", 1:20), n, replace = TRUE)),
-    y = stats::rbinom(n, 1L, 0.5)
+    x_skew = exp(stats::rnorm(n, sd = 1.2)),
+    cat_hc = factor(sample(paste0("lvl_", 1:15), n, replace = TRUE)),
+    y = as.integer(stats::rbinom(n, 1L, stats::plogis(1.4 * x1 - 1.1 * x2 + 2.2 * (x1 * x2))))
   )
 
-  # 1. Tree vs neural/linear priors and zero-NA / repeated-numeric / high-card data DNA
+  # 1. Objective degeneracy mask only: neutral across ALL evaluators (lightgbm, realmlp, tabweave, custom)
   pr_tree <- evoFE:::.compute_data_transformer_priors(df_clean, target_col = "y", evaluator = "lightgbm")
-  pr_nn <- evoFE:::.compute_data_transformer_priors(df_clean, target_col = "y", evaluator = "realmlp")
-
-  expect_lt(pr_tree[["log"]], pr_tree[["groupby_mean"]])
-  expect_gt(pr_nn[["yeo_johnson"]], pr_tree[["yeo_johnson"]])
+  pr_nn   <- evoFE:::.compute_data_transformer_priors(df_clean, target_col = "y", evaluator = "realmlp")
+  pr_tw   <- evoFE:::.compute_data_transformer_priors(df_clean, target_col = "y", evaluator = "tabweave")
+  expect_identical(pr_tree, pr_nn)
+  expect_identical(pr_tree, pr_tw)
+  expect_equal(pr_tree[["log"]], 1.0)
+  expect_equal(pr_tree[["pacmap_genie"]], 1.0)
+  expect_equal(pr_tree[["fourier_basis"]], 1.0)
+  # Only mathematically all-zero NA indicators are gated when no NAs exist
   expect_lt(pr_tree[["is_na"]], 0.05)
   expect_lt(pr_tree[["row_na_count"]], 0.05)
-  expect_gt(pr_tree[["numeric_freq"]], pr_tree[["add"]] * 0.9)
-  # Slow manifold ops are never penalized by wall-time in priors
-  expect_gt(pr_tree[["pacmap_genie"]], pr_tree[["log"]])
 
-  # With NAs present, is_na / row_na_count keep full prior weight
+  # With NAs present, is_na / row_na_count keep full neutral weight 1.0
   df_na <- df_clean
   df_na$x_skew[1:10] <- NA_real_
   pr_na <- evoFE:::.compute_data_transformer_priors(df_na, target_col = "y", evaluator = "lightgbm")
-  expect_gt(pr_na[["is_na"]], pr_tree[["is_na"]] * 10)
+  expect_equal(pr_na[["is_na"]], 1.0)
+  expect_equal(pr_na[["row_na_count"]], 1.0)
 
-  # 2. Pure-fitness bandit updates reward winning families and strips transient evo_mut_meta
+  # 2. Empirical micro-probe seeds weak Beta pseudo-counts for this exact evaluator & dataset
+  probe_lm <- evoFE:::.probe_evaluator_family_priors(
+    data = df_clean, target_col = "y", task = "classification", metric = "auc",
+    evaluator = "lm",
+    allowed_t = c("multiply", "divide", "yeo_johnson", "rank_transform", "pca", "pacmap_genie"),
+    threads = 1L
+  )
+  expect_true(is.list(probe_lm) && length(probe_lm$deltas) >= 2L)
+  expect_true("binary_arith" %in% names(probe_lm$deltas))
+  # Strong x1*x2 signal means binary_arith empirically beats baseline on lm
+  expect_gt(probe_lm$deltas[["binary_arith"]], 0.0)
+  # Slow manifold_clust is not probed and stays neutral Beta(1, 1)
+  bandit_p <- evoFE:::.init_transformer_bandit(
+    df_clean, target_col = "y", evaluator = "lm",
+    allowed_t = c("multiply", "divide", "yeo_johnson", "rank_transform", "pacmap_genie"),
+    probe_seed = probe_lm
+  )
+  expect_equal(bandit_p$fam_alpha[["manifold_clust"]], 1.0)
+  expect_equal(bandit_p$fam_beta[["manifold_clust"]], 1.0)
+  expect_gt(
+    bandit_p$fam_alpha[["binary_arith"]] / (bandit_p$fam_alpha[["binary_arith"]] + bandit_p$fam_beta[["binary_arith"]]),
+    0.5
+  )
+
+  # 3. Online conjugate Bayesian updates reward winning ops and smoothly decay prior counts
   bandit <- evoFE:::.init_transformer_bandit(df_clean, target_col = "y", evaluator = "lightgbm",
                                              allowed_t = c("subtract", "divide", "log", "sqrt"))
-  ind_win <- create_individual(numeric_cols = c("x_rep", "x_skew"), categorical_cols = "cat_hc")
+  ind_win <- create_individual(numeric_cols = c("x1", "x2"), categorical_cols = "cat_hc")
   ind_win$fitness <- 0.85
   attr(ind_win, "evo_mut_meta") <- list(op = "subtract", parent_fitness = 0.80, added_cols = "sub_1")
 
-  ind_lose <- create_individual(numeric_cols = c("x_rep", "x_skew"), categorical_cols = "cat_hc")
+  ind_lose <- create_individual(numeric_cols = c("x1", "x2"), categorical_cols = "cat_hc")
   ind_lose$fitness <- 0.78
   attr(ind_lose, "evo_mut_meta") <- list(op = "log", parent_fitness = 0.80, added_cols = "log_1")
 
   up <- evoFE:::.update_transformer_bandit(bandit, list(ind_win, ind_lose))
   expect_null(attr(up$pop[[1L]], "evo_mut_meta", exact = TRUE))
   expect_null(attr(up$pop[[2L]], "evo_mut_meta", exact = TRUE))
-  expect_gt(up$bandit$op_rewards[["subtract"]], 0.5)
-  expect_equal(up$bandit$op_rewards[["log"]], 0.0)
-  expect_gt(up$bandit$fam_rewards[["binary_arith"]], up$bandit$fam_rewards[["unary_monotonic"]])
+  expect_gt(up$bandit$op_alpha[["subtract"]], 0.5)
+  expect_equal(up$bandit$op_alpha[["log"]], 0.0)
+  expect_gt(up$bandit$op_beta[["log"]], 0.5)
+  st_after <- evoFE:::.bandit_posterior_stats(up$bandit, c("subtract", "log"))
+  expect_gt(st_after$mu[1L], st_after$mu[2L])
 
-  # 3. End-to-end multi-island evolve_features runs cleanly with per-island bandits & strips metadata
+  # 4. End-to-end multi-island evolve_features runs cleanly with empirical micro-probe + per-island bandits
   rec <- evolve_features(
     data = df_clean,
     target_col = "y",
     task = "classification",
     evaluator = c("lightgbm", "lm"),
-    allowed_transformers = c("add", "subtract", "log", "yeo_johnson", "groupby_mean", "frequency_encode"),
-    generations = 3L,
+    allowed_transformers = c("add", "subtract", "multiply", "log", "yeo_johnson", "groupby_mean", "frequency_encode"),
+    generations = 2L,
     pop_size = 4L,
     islands = 2L,
     cv_folds = 2L,

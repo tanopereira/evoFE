@@ -833,6 +833,7 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
   fitness_history <- numeric(generations)
   historical_best_genes <- list()
   shared_data_profile <- .profile_data_for_priors(data, target_col)
+  can_probe_priors <- isTRUE(generations >= 2L && pop_size >= 2L && nrow(data) >= 250L)
 
   if (islands == 1) {
     pop <- pop_init
@@ -840,12 +841,19 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
     global_best_fitness <- global_best_fitness_init
     generations_without_improvement <- 0
     current_pop_size <- pop_size
+    probe_seed_1 <- if (can_probe_priors) {
+      .probe_evaluator_family_priors(
+        data = data, target_col = target_col, task = task, metric = metric,
+        evaluator = evaluator, allowed_t = allowed_transformers, threads = threads
+      )
+    } else NULL
     transformer_bandit <- .init_transformer_bandit(
       data = data,
       target_col = target_col,
       evaluator = evaluator,
       allowed_t = allowed_transformers,
-      data_profile = shared_data_profile
+      data_profile = shared_data_profile,
+      probe_seed = probe_seed_1
     )
     residual_cache <- list(key = NULL, proposals = NULL)
 
@@ -936,13 +944,34 @@ run_evolution_loop <- function(islands, pop_init, pop_list_init, generations,
     island_improved_by_migration <- rep(FALSE, islands)
     island_current_pop_size <- rep(pop_size, islands)
     migrated_genes_pool <- lapply(seq_len(islands), function(x) list())
+    probe_cache <- list()
     island_bandits <- lapply(seq_len(islands), function(j) {
+      ev_j <- island_evaluators[j]
+      at_j <- get_island_transformers(j)
+      p_seed_j <- NULL
+      if (can_probe_priors) {
+        p_key <- paste0(
+          tryCatch(unwrap_evaluator(ev_j), error = function(e) as.character(ev_j)[1L]),
+          "::",
+          paste(sort(.resolve_allowed_transformers(at_j)), collapse = ",")
+        )
+        if (!(p_key %in% names(probe_cache))) {
+          probe_cache[[p_key]] <<- list(
+            val = .probe_evaluator_family_priors(
+              data = data, target_col = target_col, task = task, metric = metric,
+              evaluator = ev_j, allowed_t = at_j, threads = threads
+            )
+          )
+        }
+        p_seed_j <- probe_cache[[p_key]]$val
+      }
       .init_transformer_bandit(
         data = data,
         target_col = target_col,
-        evaluator = island_evaluators[j],
-        allowed_t = get_island_transformers(j),
-        data_profile = shared_data_profile
+        evaluator = ev_j,
+        allowed_t = at_j,
+        data_profile = shared_data_profile,
+        probe_seed = p_seed_j
       )
     })
     island_residual_caches <- lapply(seq_len(islands), function(x) list(key = NULL, proposals = NULL))

@@ -89,9 +89,11 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
 .transformer_family_map <- function(all_t = names(evo_transformers)) {
   fams <- list(
     unary_monotonic = c(
-      "log", "signed_log", "sqrt", "reciprocal", "power", "displaced_log",
-      "fourier_basis", "rank_transform", "robust_scale", "smooth_clip",
-      "yeo_johnson", "box_cox"
+      "log", "signed_log", "sqrt", "rank_transform", "robust_scale",
+      "smooth_clip", "yeo_johnson", "box_cox"
+    ),
+    unary_nonlinear = c(
+      "reciprocal", "power", "displaced_log", "fourier_basis"
     ),
     binary_arith = c(
       "add", "subtract", "multiply", "divide", "normalized_difference", "log_ratio"
@@ -206,7 +208,13 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   )
 }
 
-#' Compute model-family and data-DNA prior weights over allowed transformers
+#' Compute objective data-degeneracy mask over allowed transformers
+#'
+#' Starts completely neutral (\code{1.0}) across all evaluators (pure trees, neural,
+#' linear, hybrids such as \code{tabweave}/\code{glm_lgb}/\code{glt}, and custom
+#' evaluators) without hardcoded model-family guesses. Only mathematically
+#' degenerate all-zero missingness indicators (\code{is_na}, \code{row_na_count})
+#' are gated when the dataset contains zero \code{NA} values.
 #'
 #' @keywords internal
 #' @noRd
@@ -217,80 +225,338 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   if (length(allowed_t) == 0L) return(numeric(0))
 
   prof <- if (!is.null(data_profile)) data_profile else .profile_data_for_priors(data, target_col)
-  fam_map <- .transformer_family_map(allowed_t)
   w <- stats::setNames(rep(1.0, length(allowed_t)), allowed_t)
 
-  base_ev <- tryCatch(unwrap_evaluator(evaluator), error = function(e) as.character(evaluator)[1L])
-  is_pure_tree <- base_ev %in% c("lightgbm", "lightgbm_rf", "xgboost", "catboost", "ranger")
-
-  if (is_pure_tree) {
-    w[fam_map == "unary_monotonic"] <- 0.25
-    w[fam_map == "groupby"] <- 1.35
-    w[fam_map == "binary_arith"] <- 1.30
-    w[fam_map == "target_enc"] <- 1.30
-    w[fam_map == "digit_freq"] <- 1.20
-  } else {
-    w[fam_map == "unary_monotonic"] <- 1.30
-    w[fam_map == "binary_arith"] <- 1.25
-    w[fam_map == "linear_proj"] <- 1.20
-    w[fam_map == "target_enc"] <- 1.25
-  }
-
-  # Data-DNA adjustments (no wall-time penalties; pure predictive relevance)
+  # Objective mathematical degeneracy gate: with zero NAs, is_na/row_na_count are constant zeros
   if (!isTRUE(prof$has_na)) {
     na_ops <- intersect(c("is_na", "row_na_count"), allowed_t)
     if (length(na_ops) > 0L) w[na_ops] <- 0.01
   }
-  if (is.numeric(prof$frac_repeated_num) && prof$frac_repeated_num >= 0.25) {
-    rep_ops <- intersect(c("numeric_freq", "numeric_target_encode", "decimal_digit", "frac_part", "round_transform"), allowed_t)
-    if (length(rep_ops) > 0L) w[rep_ops] <- w[rep_ops] * 1.45
-  }
-  if (!is_pure_tree && is.numeric(prof$frac_skewed_num) && prof$frac_skewed_num >= 0.30) {
-    skew_ops <- intersect(c("log", "signed_log", "yeo_johnson", "rank_transform", "smooth_clip"), allowed_t)
-    if (length(skew_ops) > 0L) w[skew_ops] <- w[skew_ops] * 1.35
-  }
-  if (isTRUE(prof$has_high_card_cat)) {
-    hc_mask <- fam_map %in% c("target_enc", "groupby") | (allowed_t == "frequency_encode")
-    if (any(hc_mask)) w[hc_mask] <- w[hc_mask] * 1.30
-  }
-
-  m_w <- mean(w)
-  if (is.finite(m_w) && m_w > 0) w <- w / m_w
   w
 }
 
-#' Initialize per-island pure-fitness adaptive transformer bandit
+#' Deterministic micro-probe seeding of family Beta posteriors for a specific evaluator & dataset
+#'
+#' Evaluates 1 compact representative feature bundle per fast transformer family on a
+#' tiny deterministic stratified 80/20 subsample (zero RNG draws, time-bounded, runs
+#' once per unique evaluator before Generation 1) and returns weak conjugate Beta
+#' pseudo-counts \code{(alpha_add, beta_add)} so every evaluator's initial family
+#' preferences come from empirical CV evidence rather than hardcoded guesses.
+#' Slow manifold families (\code{manifold_clust}) are not probed and remain neutral.
+#'
+#' @keywords internal
+#' @noRd
+.probe_evaluator_family_priors <- function(data, target_col, task, metric, evaluator,
+                                           allowed_t, threads = 1L, max_probe_sec = 6.0) {
+  if (is.null(data) || is.null(target_col) || !(target_col %in% names(data))) return(NULL)
+  n_all <- nrow(data)
+  if (is.null(n_all) || n_all < 250L) return(NULL)
+
+  resolved_t <- .resolve_allowed_transformers(allowed_t)
+  resolved_t <- filter_transformers_for_task(resolved_t, task)
+  if (length(resolved_t) < 3L) return(NULL)
+
+  probe_ev <- tryCatch(unwrap_evaluator(evaluator), error = function(e) as.character(evaluator)[1L])
+  if (!has_evaluator(probe_ev)) return(NULL)
+
+  # Deterministic stratified subsample (0 RNG draws)
+  is_heavy <- probe_ev %in% c("tabweave", "glt")
+  n_cap <- if (is_heavy) min(n_all, 600L) else min(n_all, 1500L)
+  y_all <- data[[target_col]]
+  sub_idx <- if (n_all <= n_cap) {
+    seq_len(n_all)
+  } else if (task %in% c("classification", "multiclass")) {
+    u_cls <- unique(y_all[!is.na(y_all)])
+    idx_parts <- lapply(u_cls, function(cl) {
+      w_c <- which(y_all == cl)
+      k_c <- max(10L, as.integer(round(length(w_c) * (n_cap / n_all))))
+      k_c <- min(length(w_c), k_c)
+      w_c[as.integer(round(seq.int(1L, length(w_c), length.out = k_c)))]
+    })
+    sort(unique(unlist(idx_parts, use.names = FALSE)))
+  } else {
+    as.integer(round(seq.int(1L, n_all, length.out = n_cap)))
+  }
+  if (length(sub_idx) < 50L) return(NULL)
+
+  probe_dt <- data.table::as.data.table(data[sub_idx, , drop = FALSE])
+  n_p <- nrow(probe_dt)
+  # Deterministic 80/20 split (every 5th row within class / order is validation)
+  val_flag <- rep(FALSE, n_p)
+  if (task %in% c("classification", "multiclass")) {
+    y_p <- probe_dt[[target_col]]
+    for (cl in unique(y_p[!is.na(y_p)])) {
+      wc <- which(y_p == cl)
+      if (length(wc) >= 5L) val_flag[wc[seq.int(5L, length(wc), by = 5L)]] <- TRUE
+    }
+  } else {
+    val_flag[seq.int(5L, n_p, by = 5L)] <- TRUE
+  }
+  tr_idx <- which(!val_flag)
+  va_idx <- which(val_flag)
+  if (length(tr_idx) < 25L || length(va_idx) < 10L) return(NULL)
+  if (task %in% c("classification", "multiclass")) {
+    if (length(unique(probe_dt[[target_col]][tr_idx])) < 2L ||
+        length(unique(probe_dt[[target_col]][va_idx])) < 2L) {
+      return(NULL)
+    }
+  }
+
+  sp_ids <- ifelse(val_flag, "val", "train")
+  tr_dt <- shallow_copy_dt(probe_dt[tr_idx, ])
+  va_dt <- shallow_copy_dt(probe_dt[va_idx, ])
+  data.table::setattr(tr_dt, ".row_id", tr_idx)
+  data.table::setattr(va_dt, ".row_id", va_idx)
+  shared_sp <- list(train = tr_dt, val = va_dt)
+  probe_cache <- new.env(hash = TRUE, parent = emptyenv())
+
+  feat_cols <- setdiff(names(probe_dt), target_col)
+  dt_cols <- feat_cols[vapply(feat_cols, function(cn) .is_datetime_col(probe_dt[[cn]]), logical(1L))]
+  num_cols <- setdiff(feat_cols[vapply(feat_cols, function(cn) is.numeric(probe_dt[[cn]]), logical(1L))], dt_cols)
+  cat_cols <- setdiff(feat_cols, c(num_cols, dt_cols))
+
+  # Deterministic column ranking by non-zero SD (zero RNG draws, zero target peeking)
+  num_sds <- vapply(num_cols, function(cn) {
+    v <- probe_dt[[cn]]
+    fin <- v[is.finite(v)]
+    if (length(fin) >= 5L) stats::sd(fin) else 0.0
+  }, numeric(1L))
+  top_num <- num_cols[order(-num_sds, seq_along(num_cols))]
+  top_num <- top_num[num_sds[order(-num_sds, seq_along(num_cols))] > 1e-8]
+
+  cat_cards <- vapply(cat_cols, function(cn) length(unique(probe_dt[[cn]][!is.na(probe_dt[[cn]])])), integer(1L))
+  top_cat <- cat_cols[cat_cards >= 2L & cat_cards <= 100L]
+
+  # Fast capped evaluator arguments for known backends
+  probe_extra <- list()
+  if (probe_ev %in% c("lightgbm", "lightgbm_rf", "xgboost", "glm_lgb")) {
+    probe_extra$nrounds <- 30L
+  } else if (identical(probe_ev, "catboost")) {
+    probe_extra$iterations <- 30L
+  } else if (probe_ev %in% c("realmlp", "tabm")) {
+    probe_extra$epochs <- 8L
+    probe_extra$hidden_dim <- 64L
+  } else if (identical(probe_ev, "tabweave")) {
+    probe_extra$tabweave_preset <- "fast"
+  }
+
+  eval_probe_genes <- function(genes_list) {
+    ind <- create_individual(
+      genes = genes_list,
+      numeric_cols = num_cols,
+      categorical_cols = cat_cols,
+      datetime_cols = dt_cols,
+      all_numeric_cols = num_cols,
+      all_categorical_cols = cat_cols,
+      all_datetime_cols = dt_cols
+    )
+    args_call <- c(
+      list(
+        ind = ind,
+        data = probe_dt,
+        target_col = target_col,
+        task = task,
+        cv_folds = 1L,
+        evaluation_strategy = "split",
+        split_ids = sp_ids,
+        shared_splits = shared_sp,
+        evaluator = probe_ev,
+        shared_full = probe_dt,
+        state_cache = probe_cache,
+        threads = max(1L, as.integer(threads)),
+        metric = metric,
+        verbose = FALSE,
+        allow_prune = TRUE,
+        complexity_penalty = 0,
+        sd_penalty = 0,
+        compute_importances = FALSE,
+        n_samples = n_p
+      ),
+      probe_extra
+    )
+    ev_ind <- tryCatch(do.call(evaluate_fitness, args_call), error = function(e) NULL)
+    if (is.null(ev_ind)) return(NA_real_)
+    sc <- if (!is.null(ev_ind$raw_fitness) && is.finite(ev_ind$raw_fitness)) ev_ind$raw_fitness else ev_ind$fitness
+    if (is.null(sc) || !is.finite(sc)) NA_real_ else as.numeric(sc)
+  }
+
+  t0 <- proc.time()[["elapsed"]]
+  base_sc <- eval_probe_genes(list())
+  t_base <- proc.time()[["elapsed"]] - t0
+  if (!is.finite(base_sc) || t_base > 2.5) return(NULL)
+
+  make_det_gene <- function(t_nm, cols, params_list = list()) {
+    if (!(t_nm %in% resolved_t) || is.null(evo_transformers[[t_nm]])) return(NULL)
+    g <- list(transformer_name = t_nm, input_cols = cols, params = params_list, state = NULL)
+    g$output_col <- evo_transformers[[t_nm]]$name_generator(g)
+    g
+  }
+
+  # Deterministic representative probe bundles per fast family (skip slow manifold_clust)
+  bundles <- list()
+  if (length(top_num) >= 1L) {
+    u_mono <- Filter(Negate(is.null), list(
+      make_det_gene("yeo_johnson", top_num[1L]),
+      if (length(top_num) >= 2L) make_det_gene("rank_transform", top_num[2L]) else make_det_gene("signed_log", top_num[1L])
+    ))
+    if (length(u_mono) > 0L) bundles$unary_monotonic <- u_mono
+
+    u_nl <- Filter(Negate(is.null), list(
+      make_det_gene("power", top_num[1L], list(p = 2)),
+      make_det_gene("fourier_basis", top_num[1L], list(comp_idx = 1L, scale = 1.0, phase = 0))
+    ))
+    if (length(u_nl) > 0L) bundles$unary_nonlinear <- u_nl
+
+    df_b <- Filter(Negate(is.null), list(
+      make_det_gene("numeric_freq", top_num[1L]),
+      make_det_gene("quantile_binning", top_num[1L], list(Q = 5L))
+    ))
+    if (length(df_b) > 0L) bundles$digit_freq <- df_b
+  }
+  if (length(top_num) >= 2L) {
+    ba_b <- Filter(Negate(is.null), list(
+      make_det_gene("multiply", top_num[1:2]),
+      make_det_gene("divide", top_num[1:2])
+    ))
+    if (length(ba_b) > 0L) bundles$binary_arith <- ba_b
+
+    ra_cols <- top_num[seq_len(min(4L, length(top_num)))]
+    ra_b <- Filter(Negate(is.null), list(
+      make_det_gene("row_sd", ra_cols),
+      make_det_gene("row_min", ra_cols)
+    ))
+    if (length(ra_b) > 0L) bundles$row_agg <- ra_b
+
+    lp_cols <- top_num[seq_len(min(5L, length(top_num)))]
+    lp_b <- Filter(Negate(is.null), list(
+      make_det_gene("pca", lp_cols, list(comp_idx = 1L)),
+      make_det_gene("pca", lp_cols, list(comp_idx = 2L))
+    ))
+    if (length(lp_b) > 0L) bundles$linear_proj <- lp_b
+  }
+  if (length(top_cat) >= 1L && length(top_num) >= 1L) {
+    gb_b <- Filter(Negate(is.null), list(
+      make_det_gene("groupby_mean", c(top_cat[1L], top_num[1L])),
+      make_det_gene("groupby_diff", c(top_cat[1L], top_num[1L]))
+    ))
+    if (length(gb_b) > 0L) bundles$groupby <- gb_b
+  }
+  if (length(top_cat) >= 1L && !identical(task, "multiclass")) {
+    te_b <- Filter(Negate(is.null), list(
+      make_det_gene("target_encode", top_cat[1L], list(smoothing = 10))
+    ))
+    if (length(te_b) > 0L) bundles$target_enc <- te_b
+  }
+
+  if (length(bundles) == 0L) return(NULL)
+
+  deltas <- stats::setNames(rep(NA_real_, length(bundles)), names(bundles))
+  for (fnm in names(bundles)) {
+    if ((proc.time()[["elapsed"]] - t0) > max_probe_sec) break
+    sc_f <- eval_probe_genes(bundles[[fnm]])
+    if (is.finite(sc_f)) {
+      deltas[[fnm]] <- sc_f - base_sc
+    }
+  }
+
+  fin_d <- deltas[is.finite(deltas)]
+  if (length(fin_d) == 0L) return(NULL)
+
+  # Convert measured empirical deltas into weak conjugate Beta pseudo-observations (total weight 1.5/family)
+  s_scale <- max(1e-4, if (length(fin_d) >= 2L) stats::sd(fin_d) else 0.0, max(abs(fin_d)) * 0.5)
+  if (!is.finite(s_scale) || s_scale <= 0) s_scale <- 1e-3
+  w_probe <- 1.5
+  p_fam <- pmin(0.85, pmax(0.25, 0.50 + 0.35 * tanh(fin_d / s_scale)))
+
+  list(
+    alpha_add = stats::setNames(w_probe * p_fam, names(fin_d)),
+    beta_add = stats::setNames(w_probe * (1.0 - p_fam), names(fin_d)),
+    deltas = fin_d,
+    base_score = base_sc,
+    n_probe_rows = n_p
+  )
+}
+
+#' Compute hierarchical Beta-bandit posterior mean & SD for requested operators
+#' @keywords internal
+#' @noRd
+.bandit_posterior_stats <- function(bandit, ops) {
+  fams <- unname(bandit$fam_map[ops])
+  missing_f <- is.na(fams)
+  if (any(missing_f)) fams[missing_f] <- "custom"
+
+  fa <- unname(bandit$fam_alpha[fams]); fa[is.na(fa) | !is.finite(fa) | fa <= 0] <- 1.0
+  fb <- unname(bandit$fam_beta[fams]);  fb[is.na(fb) | !is.finite(fb) | fb <= 0] <- 1.0
+  mu_fam <- fa / (fa + fb)
+
+  oa <- unname(bandit$op_alpha[ops]); oa[is.na(oa) | !is.finite(oa) | oa < 0] <- 0.0
+  ob <- unname(bandit$op_beta[ops]);  ob[is.na(ob) | !is.finite(ob) | ob < 0] <- 0.0
+
+  # Hierarchical empirical-Bayes shrinkage toward family Beta posterior (kappa = 2.0)
+  kappa <- 2.0
+  a_post <- oa + kappa * mu_fam
+  b_post <- ob + kappa * (1.0 - mu_fam)
+  n_post <- a_post + b_post
+  mu_op <- a_post / n_post
+  sd_op <- sqrt(pmax(0.0, mu_op * (1.0 - mu_op)) / (n_post + 1.0))
+
+  mask <- unname(bandit$degen_mask[ops])
+  mask[is.na(mask) | !is.finite(mask) | mask <= 0] <- 1.0
+
+  list(mu = mu_op, sd = sd_op, mask = mask)
+}
+
+#' Initialize per-island pure-fitness hierarchical conjugate Beta transformer bandit
 #'
 #' @keywords internal
 #' @noRd
 .init_transformer_bandit <- function(data, target_col = NULL, evaluator = "lightgbm",
-                                     allowed_t = "all", data_profile = NULL) {
+                                     allowed_t = "all", data_profile = NULL,
+                                     probe_seed = NULL) {
   resolved_t <- .resolve_allowed_transformers(allowed_t)
   fam_map <- .transformer_family_map(resolved_t)
   u_fams <- unique(unname(fam_map))
-  prior_w <- .compute_data_transformer_priors(
+  degen_mask <- .compute_data_transformer_priors(
     data = data,
     target_col = target_col,
     evaluator = evaluator,
     allowed_t = resolved_t,
     data_profile = data_profile
   )
+
+  # Uninformative neutral Beta(1, 1) prior per family; optionally seeded with weak empirical micro-probe counts
+  fam_alpha <- stats::setNames(rep(1.0, length(u_fams)), u_fams)
+  fam_beta  <- stats::setNames(rep(1.0, length(u_fams)), u_fams)
+  probe_deltas <- numeric(0)
+  if (!is.null(probe_seed) && is.list(probe_seed) && length(probe_seed$alpha_add) > 0L) {
+    hit_f <- intersect(names(probe_seed$alpha_add), u_fams)
+    if (length(hit_f) > 0L) {
+      fam_alpha[hit_f] <- fam_alpha[hit_f] + as.numeric(probe_seed$alpha_add[hit_f])
+      fam_beta[hit_f]  <- fam_beta[hit_f] + as.numeric(probe_seed$beta_add[hit_f])
+    }
+    if (!is.null(probe_seed$deltas)) probe_deltas <- probe_seed$deltas
+  }
+
   list(
     allowed_t = resolved_t,
     fam_map = fam_map,
-    prior_w = prior_w,
-    fam_pulls = stats::setNames(numeric(length(u_fams)), u_fams),
-    fam_rewards = stats::setNames(numeric(length(u_fams)), u_fams),
-    op_pulls = stats::setNames(numeric(length(resolved_t)), resolved_t),
-    op_rewards = stats::setNames(numeric(length(resolved_t)), resolved_t),
+    degen_mask = degen_mask,
+    prior_w = degen_mask,
+    fam_alpha = fam_alpha,
+    fam_beta = fam_beta,
+    op_alpha = stats::setNames(numeric(length(resolved_t)), resolved_t),
+    op_beta = stats::setNames(numeric(length(resolved_t)), resolved_t),
+    probe_deltas = probe_deltas,
     total_pulls = 0.0,
     gamma = 0.85
   )
 }
 
-#' Sample a transformer from allowed_t using hierarchical empirical-Bayes bandit weights
+#' Sample a transformer from allowed_t using hierarchical conjugate Beta Bayes-UCB
 #'
-#' Consumes exactly one RNG draw (matching \code{.sample_one}).
+#' Consumes exactly one RNG draw (matching \code{.sample_one}). No permanent hardcoded
+#' prior multipliers distort non-degenerate operators; empirical CV rewards dominate
+#' smoothly as generations progress.
 #'
 #' @keywords internal
 #' @noRd
@@ -306,28 +572,10 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     0.0
   }
 
-  fams <- unname(bandit$fam_map[allowed_t])
-  missing_f <- is.na(fams)
-  if (any(missing_f)) fams[missing_f] <- "custom"
-
-  priors <- unname(bandit$prior_w[allowed_t])
-  priors[is.na(priors) | !is.finite(priors) | priors <= 0] <- 1.0
-
-  fp <- unname(bandit$fam_pulls[fams]); fp[is.na(fp)] <- 0.0
-  fr <- unname(bandit$fam_rewards[fams]); fr[is.na(fr)] <- 0.0
-  op_p <- unname(bandit$op_pulls[allowed_t]); op_p[is.na(op_p)] <- 0.0
-  op_r <- unname(bandit$op_rewards[allowed_t]); op_r[is.na(op_r)] <- 0.0
-
-  # Hierarchical empirical-Bayes mean: shrink op mean toward its family mean
-  mu_fam <- (fr + 0.5) / (fp + 1.0)
-  mu_op <- (op_r + 2.0 * mu_fam) / (op_p + 2.0)
-
-  # Soft UCB exploration bonus (widens smoothly under stagnation)
-  ucb_scale <- 0.35 + 0.65 * stag
-  log_tot <- log(2.0 + max(0.0, bandit$total_pulls))
-  bonus <- ucb_scale * sqrt(log_tot / (1.0 + op_p))
-
-  raw_w <- priors * (mu_op + bonus)
+  st <- .bandit_posterior_stats(bandit, allowed_t)
+  # Bayes-UCB exploration width scales smoothly with stagnation
+  ucb_mult <- 0.60 + 1.40 * stag
+  raw_w <- st$mask * (st$mu + ucb_mult * st$sd)
   raw_w[!is.finite(raw_w) | raw_w < 0] <- 0.0
   sum_w <- sum(raw_w)
   if (!is.finite(sum_w) || sum_w <= 0) {
@@ -335,13 +583,16 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   }
   p_bandit <- raw_w / sum_w
 
-  # Minimum uniform exploration floor (rises with stagnation so no op is permanently starved)
+  # Exploration floor respects mathematical degeneracy mask so constant zero-NA ops stay gated
+  floor_w <- st$mask
+  floor_sum <- sum(floor_w)
+  p_floor <- if (is.finite(floor_sum) && floor_sum > 0) floor_w / floor_sum else rep(1.0 / k, k)
   floor_frac <- min(0.45, 0.12 + 0.28 * stag)
-  probs <- (1.0 - floor_frac) * p_bandit + floor_frac * (1.0 / k)
+  probs <- (1.0 - floor_frac) * p_bandit + floor_frac * p_floor
   sample(allowed_t, 1L, prob = probs)
 }
 
-#' Update pure-fitness transformer bandit from evaluated offspring and strip transient metadata
+#' Update conjugate Beta transformer bandit from evaluated offspring and strip transient metadata
 #'
 #' @keywords internal
 #' @noRd
@@ -371,13 +622,13 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
   if (!is.finite(fit_sd) || fit_sd < 1e-6) fit_sd <- 1e-6
   med_fit <- if (length(fin_fits) >= 1L) stats::median(fin_fits) else -Inf
 
-  # Discount historical stats once per generation so bandit adapts as recipe matures
+  # Discount historical pseudo-counts toward uninformative Beta(1, 1) so initial probe priors wash out
   g <- if (!is.null(bandit$gamma) && is.finite(bandit$gamma)) bandit$gamma else 0.85
-  bandit$fam_pulls <- bandit$fam_pulls * g
-  bandit$fam_rewards <- bandit$fam_rewards * g
-  bandit$op_pulls <- bandit$op_pulls * g
-  bandit$op_rewards <- bandit$op_rewards * g
-  bandit$total_pulls <- bandit$total_pulls * g
+  bandit$fam_alpha <- 1.0 + g * (bandit$fam_alpha - 1.0)
+  bandit$fam_beta  <- 1.0 + g * (bandit$fam_beta - 1.0)
+  bandit$op_alpha  <- g * bandit$op_alpha
+  bandit$op_beta   <- g * bandit$op_beta
+  bandit$total_pulls <- g * bandit$total_pulls
 
   for (i in seq_along(pop)) {
     meta <- attr(pop[[i]], "evo_mut_meta", exact = TRUE)
@@ -393,7 +644,7 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
 
     delta <- as.numeric(c_fit) - as.numeric(p_fit)
     rew <- if (delta > 1e-7) {
-      min(2.0, 0.5 + 0.5 * (delta / fit_sd))
+      min(1.0, 0.55 + 0.45 * (delta / fit_sd))
     } else {
       imp <- pop[[i]]$importances
       added <- meta$added_cols
@@ -408,25 +659,25 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
           }
         }
       }
-      if (has_imp) 0.25 else 0.0
+      if (has_imp) 0.35 else 0.0
     }
 
     fam <- unname(bandit$fam_map[op])
     if (length(fam) == 0L || is.na(fam)) fam <- "custom"
 
-    if (op %in% names(bandit$op_pulls)) {
-      bandit$op_pulls[[op]] <- bandit$op_pulls[[op]] + 1.0
-      bandit$op_rewards[[op]] <- bandit$op_rewards[[op]] + rew
+    if (op %in% names(bandit$op_alpha)) {
+      bandit$op_alpha[[op]] <- bandit$op_alpha[[op]] + rew
+      bandit$op_beta[[op]]  <- bandit$op_beta[[op]] + (1.0 - rew)
     } else {
-      bandit$op_pulls[[op]] <- 1.0
-      bandit$op_rewards[[op]] <- rew
+      bandit$op_alpha[[op]] <- rew
+      bandit$op_beta[[op]]  <- 1.0 - rew
     }
-    if (fam %in% names(bandit$fam_pulls)) {
-      bandit$fam_pulls[[fam]] <- bandit$fam_pulls[[fam]] + 1.0
-      bandit$fam_rewards[[fam]] <- bandit$fam_rewards[[fam]] + rew
+    if (fam %in% names(bandit$fam_alpha)) {
+      bandit$fam_alpha[[fam]] <- bandit$fam_alpha[[fam]] + rew
+      bandit$fam_beta[[fam]]  <- bandit$fam_beta[[fam]] + (1.0 - rew)
     } else {
-      bandit$fam_pulls[[fam]] <- 1.0
-      bandit$fam_rewards[[fam]] <- rew
+      bandit$fam_alpha[[fam]] <- 1.0 + rew
+      bandit$fam_beta[[fam]]  <- 1.0 + (1.0 - rew)
     }
     bandit$total_pulls <- bandit$total_pulls + 1.0
   }
@@ -645,11 +896,8 @@ resolve_allowed_transformers <- function(at, all_t = names(evo_transformers)) {
     al <- intersect(pref_ops, allowed_t)
     if (length(al) == 0L) return(NULL)
     if (!is.null(transformer_bandit) && length(al) > 1L) {
-      op_p <- unname(transformer_bandit$op_pulls[al]); op_p[is.na(op_p)] <- 0.0
-      op_r <- unname(transformer_bandit$op_rewards[al]); op_r[is.na(op_r)] <- 0.0
-      pr <- unname(transformer_bandit$prior_w[al]); pr[is.na(pr) | pr <= 0] <- 1.0
-      mu <- pr * ((op_r + 1.0) / (op_p + 2.0))
-      return(al[which.max(mu)])
+      st <- .bandit_posterior_stats(transformer_bandit, al)
+      return(al[which.max(st$mask * st$mu)])
     }
     al[1L]
   }
