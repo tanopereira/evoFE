@@ -22,7 +22,13 @@ rcpp_realmlp_train(
   hidden_dim = 256L,
   n_cycles = 4L,
   stop_epoch = 0L,
-  compute_importances = TRUE
+  compute_importances = TRUE,
+  p_drop = -1,
+  weight_decay = 0.02,
+  label_smoothing = 0,
+  cat_cols = NULL,
+  cat_cardinalities = NULL,
+  d_embedding = 8L
 )
 }
 \arguments{
@@ -61,6 +67,18 @@ rcpp_realmlp_train(
 \item{stop_epoch}{Integer: optional target stopping epoch (<= n_epochs) when refitting without validation while preserving the n_epochs coslog schedule horizon (default 0 = run all n_epochs).}
 
 \item{compute_importances}{Logical: whether to compute feature importances via mean occlusion (default TRUE).}
+
+\item{p_drop}{Numeric: hidden dropout probability with flat-cosine schedule (<0 = capacity/epoch-adaptive default up to 0.15).}
+
+\item{weight_decay}{Numeric: decoupled AdamW weight decay strength (default 0.02, matching PyTabKit RealMLP_TD).}
+
+\item{label_smoothing}{Numeric: classification label smoothing epsilon in [0, 0.4] (default 0.0, matching PyTabKit TabArena).}
+
+\item{cat_cols}{Optional 1-based integer indices of categorical columns.}
+
+\item{cat_cardinalities}{Optional integer cardinalities aligned with `cat_cols`.}
+
+\item{d_embedding}{Maximum learned embedding dimension per categorical feature (default 8).}
 }
 \value{
 A List containing model weights, training statistics, and feature importances.

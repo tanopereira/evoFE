@@ -148,6 +148,10 @@ for the evolutionary feature-engineering search.  Every entry is an
     low-dimensional native C++17 PaCMAP embedding (requires \pkg{lumbermark}).}
   \item{\code{claris}}{Multi-metric consensus cluster label with inductive
     NN-Descent projection (requires \pkg{claris}).}
+  \item{\code{claris_score}}{Multi-component continuous CLARIS manifold &
+    stability scores (\code{margin}, \code{stability}, \code{vote_margin},
+    \code{vote_entropy}, \code{log_core_dist}, \code{bridge_score}) sharing
+    the cached \code{claris} fit and inductive query (requires \pkg{claris}).}
   \item{\code{lumbermark}}{Lumbermark hierarchical cluster label (requires
     \pkg{lumbermark}).}
   \item{\code{lumbermark_centroid_dist}}{Distance to each Lumbermark cluster

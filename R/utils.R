@@ -43,20 +43,6 @@ resolve_param_aliases <- function(extra_args, defaults = list()) {
   res
 }
 
-#' Align Categorical Columns to a Frozen Training Schema
-#'
-#' Returns a shallow-copied \code{data.table}/\code{data.frame} whose factor or
-#' character columns listed in \code{cat_schema$names} are aligned to
-#' \code{factor(col, levels = cat_schema$levels[[nm]])} so unseen levels and NAs
-#' map to \code{NA} and integer codes \code{1..K} never drift between train,
-#' validation, and prediction splits. Logical columns are never converted.
-#'
-#' @param dt A \code{data.table}, \code{data.frame}, or \code{NULL}.
-#' @param cat_schema Categorical schema list with \code{names} and \code{levels}.
-#' @return Aligned \code{data.table}/\code{data.frame}, or \code{dt} unchanged when
-#'   no alignment is needed.
-#' @keywords internal
-#' @noRd
 # .align_cat_schema, sanitize_feature_matrix, and .sanitize_feature_matrix
 # live in R/model_registry.R (single owning module).
 

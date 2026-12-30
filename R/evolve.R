@@ -136,6 +136,12 @@
 #'   (while still ensuring unsupervised gene states are populated for
 #'   \code{predict()}). Useful for pure feature-discovery stages such as Stage 2
 #'   of \code{\link{run_competition_pipeline}}.
+#' @param fold_ids Optional integer/atomic vector of length \code{nrow(data)} (with at
+#'   least 2 distinct folds) supplying canonical CV fold assignments. When \code{holdout_frac > 0},
+#'   \code{fold_ids} is subsetted to the non-holdout rows before CV.
+#' @param fit_full_model Logical (default \code{TRUE}). When \code{FALSE} alongside
+#'   \code{bag_folds = TRUE} in \code{"cv"} or \code{"metacv"} mode, skips refitting the
+#'   redundant full-dataset \code{best_model} and predicts by bagging \code{fold_models}.
 #' @param ... Additional arguments passed to the underlying evaluator training
 #'   functions.
 #' @importFrom utils tail head

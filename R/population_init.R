@@ -25,33 +25,6 @@ create_gene <- function(transformer_name, input_cols) {
   gene
 }
 
-#' Create an individual
-#'
-#' @param genes List of genes
-#' @param numeric_cols Vector of active numeric column names visible to this individual.
-#' @param categorical_cols Vector of active categorical column names visible to this individual.
-#' @param datetime_cols Vector of active datetime column names visible to this individual.
-#' @param all_numeric_cols Vector of all numeric column names in the dataset
-#'   (superset of \code{numeric_cols}).  Used to initialize the full feature
-#'   pool for mask toggling.  Defaults to \code{numeric_cols} when \code{NULL}.
-#' @param all_categorical_cols Vector of all categorical column names in the
-#'   dataset.  Defaults to \code{categorical_cols} when \code{NULL}.
-#' @param all_datetime_cols Vector of all datetime column names in the dataset.
-#'   Defaults to \code{datetime_cols} when \code{NULL}.
-#' @return An \code{evo_individual} S3 object:
-#'   a list with elements \code{genes} (topologically sorted),
-#'   \code{numeric_cols}, \code{categorical_cols}, and \code{fitness}
-#'   (initialised to \code{NA_real_}).
-#' @examples
-#' \donttest{
-#' ind <- create_individual(
-#'   genes = list(),
-#'   numeric_cols = c("a", "b"),
-#'   categorical_cols = c("c")
-#' )
-#' print(ind)
-#' }
-#' @export
 #' Synchronize raw feature masks and enforce minimum active feature floor
 #' @keywords internal
 #' @noRd
@@ -121,6 +94,33 @@ create_gene <- function(transformer_name, input_cols) {
   ind
 }
 
+#' Create an individual
+#'
+#' @param genes List of genes
+#' @param numeric_cols Vector of active numeric column names visible to this individual.
+#' @param categorical_cols Vector of active categorical column names visible to this individual.
+#' @param datetime_cols Vector of active datetime column names visible to this individual.
+#' @param all_numeric_cols Vector of all numeric column names in the dataset
+#'   (superset of \code{numeric_cols}).  Used to initialize the full feature
+#'   pool for mask toggling.  Defaults to \code{numeric_cols} when \code{NULL}.
+#' @param all_categorical_cols Vector of all categorical column names in the
+#'   dataset.  Defaults to \code{categorical_cols} when \code{NULL}.
+#' @param all_datetime_cols Vector of all datetime column names in the dataset.
+#'   Defaults to \code{datetime_cols} when \code{NULL}.
+#' @return An \code{evo_individual} S3 object:
+#'   a list with elements \code{genes} (topologically sorted),
+#'   \code{numeric_cols}, \code{categorical_cols}, and \code{fitness}
+#'   (initialised to \code{NA_real_}).
+#' @examples
+#' \donttest{
+#' ind <- create_individual(
+#'   genes = list(),
+#'   numeric_cols = c("a", "b"),
+#'   categorical_cols = c("c")
+#' )
+#' print(ind)
+#' }
+#' @export
 create_individual <- function(genes = list(), numeric_cols = character(0), categorical_cols = character(0), datetime_cols = character(0),
                               all_numeric_cols = NULL, all_categorical_cols = NULL, all_datetime_cols = NULL) {
   if (anyDuplicated(numeric_cols) > 0L) numeric_cols <- unique(numeric_cols)
@@ -222,6 +222,10 @@ create_individual <- function(genes = list(), numeric_cols = character(0), categ
 #' @param keep_unsupervised Logical. If TRUE (default), fitted states of
 #'   unsupervised transformers are preserved since they contain no target
 #'   information and do not cause data leakage across splits.
+#' @param preserve_transformers Optional character vector of untainted unsupervised
+#'   transformer names (e.g. \code{c("umap", "umap_genie", "umap_lumbermark")}) whose
+#'   already-fitted states are preserved even when \code{keep_unsupervised = FALSE},
+#'   provided none of their upstream inputs were stripped.
 #' @return The modified \code{evo_individual}.
 #' @export
 strip_individual_state <- function(ind, keep_unsupervised = getOption("evoFE.global_unsupervised", TRUE),

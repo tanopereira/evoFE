@@ -67,4 +67,4 @@ Suggests:
     withr
 VignetteBuilder: knitr
 Additional_repositories: https://tanopereira.r-universe.dev
-Config/roxygen2/version: 8.1.0
+Config/roxygen2/version: 8.1.2

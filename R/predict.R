@@ -1,3 +1,20 @@
+.resolve_predict_threads_env <- function(object, user_args = list()) {
+  th <- resolve_param_aliases(user_args)$threads
+  if (is.null(th)) th <- object$threads
+  if (is.null(th)) th <- getOption("evoFE.threads", NULL)
+  if (is.null(th)) th <- default_threads()
+  th <- max(1L, as.integer(th))
+  if (!identical(as.integer(getOption("evoFE.threads", -1L)), th)) {
+    setup_core_env(
+      threads = th,
+      max_clustering_size = getOption("evoFE.max_clustering_size", 5000L),
+      seed = NULL
+    )
+  } else {
+    NULL
+  }
+}
+
 #' Apply feature engineering recipe to new data
 #'
 #' @param object An evo_recipe object
@@ -28,23 +45,6 @@
 #' engineered_features <- predict(recipe, df[1:5, ])
 #' print(engineered_features)
 #' }
-.resolve_predict_threads_env <- function(object, user_args = list()) {
-  th <- resolve_param_aliases(user_args)$threads
-  if (is.null(th)) th <- object$threads
-  if (is.null(th)) th <- getOption("evoFE.threads", NULL)
-  if (is.null(th)) th <- default_threads()
-  th <- max(1L, as.integer(th))
-  if (!identical(as.integer(getOption("evoFE.threads", -1L)), th)) {
-    setup_core_env(
-      threads = th,
-      max_clustering_size = getOption("evoFE.max_clustering_size", 5000L),
-      seed = NULL
-    )
-  } else {
-    NULL
-  }
-}
-
 #' @export
 predict.evo_recipe <- function(object, newdata, ...) {
   env_st <- .resolve_predict_threads_env(object, list(...))
