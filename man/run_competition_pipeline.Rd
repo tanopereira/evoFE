@@ -183,12 +183,16 @@ the canonical CV folds (default \code{NULL}: \code{2L} for neural models
 Tuned evaluators tune once on seed 1 and bag additional seeds using the winning
 hyperparameters.}
 
-\item{stage4_oof_stack_features}{Character string. Controls fold-honest Level-1.5
-cross-family OOF meta-feature injection in Stage 4 (\code{ridge_oof_encode} for
+\item{stage4_oof_stack_features}{Character string. Controls CV-gated Level-1.5
+cross-family OOF meta-feature probing in Stage 3 (\code{ridge_oof_encode} for
 tree models; \code{lgb_oof_encode} for neural/linear models, fit strictly inside
-each outer training fold): \code{"auto"} (default, follows preset: \code{FALSE}
-in \code{"fast"}, \code{TRUE} in \code{"standard"}/\code{"max"}), \code{"all"},
-or \code{"none"}.}
+each outer training fold). Accepted for Stage 4 only when it beats the pure
+winning view across Stage 3 confirmation folds (>= 60% fold consensus and
+noise-adjusted margin); when accepted, the pure view is preserved as the
+Stage 4 multi-view runner-up to protect Stage 5 ensemble diversity:
+\code{"auto"} (default, follows preset: \code{FALSE} in \code{"fast"},
+\code{TRUE} in \code{"standard"}/\code{"max"}), \code{"all"} (probe on all
+presets), or \code{"none"}.}
 
 \item{stage4_multi_view}{Character string. Controls Stage 4 multi-view diversity
 training on each evaluator's distinct Stage 3 runner-up feature view:

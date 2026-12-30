@@ -1257,7 +1257,8 @@
                                  group_col, time_col, max_search_rows, adv_weights,
                                  target_transform, cfg, evaluator_args, threads, seed,
                                  verbose, sup_seed_genes = NULL, sup_input_cols = NULL,
-                                 raw_cols = NULL, extra_sibling_map = NULL) {
+                                 raw_cols = NULL, extra_sibling_map = NULL,
+                                 try_cross_family_oof = FALSE) {
   show_msg <- isTRUE(verbose) || (is.numeric(verbose) && verbose >= 1L)
   view_dt <- subsample_for_discovery(
     data = train_mega,
@@ -1709,6 +1710,7 @@
 
     # Stage B: confirm top finalists on Fold 2 (and Fold 3 on max preset; adaptive close-race gate for heavy TabWeave/GLT)
     n_confirm_folds <- 1L
+    confirm_offsets <- integer(0L)
     final_pool <- candidates
     if (isTRUE(can_confirm_fold2) && length(candidates) >= 2L) {
       cand_scores_1 <- vapply(candidates, function(c) c$score, numeric(1L))
@@ -1770,31 +1772,123 @@
             candidates[[finalist_idx[fi_pos]]] <- ci
           }
           final_pool <- confirmed_pool
+          confirm_offsets <- extra_offsets
           n_confirm_folds <- 1L + length(extra_offsets)
         }
       }
     }
 
     best_cand <- .pick_parsimonious_view(final_pool)
+    pure_best_cand <- best_cand
     sel_detail <- if (identical(best_cand$subtype, "lofo")) "mega_lofo" else best_cand$type
     lofo_dropped_out <- if (!is.null(best_cand$lofo_dropped)) best_cand$lofo_dropped else character(0L)
 
-    # Identify best genuinely distinct runner-up view for Stage 4 multi-view diversity
+    # Stage C: CV-gated cross-family OOF meta-feature probe (ridge_oof_encode for trees; lgb_oof_encode for smooth/neural)
+    # Only accepted if it beats the pure winning view by a fold-SE margin with >= 60% fold consensus.
+    cf_oof_accepted <- FALSE
+    cf_oof_op <- NA_character_
+    cf_oof_score <- NA_real_
+    cf_oof_n_inputs <- 0L
+    if (isTRUE(try_cross_family_oof)) {
+      cf_view_sub <- .shallow_select_dt(view_dt, c(best_cand$cols, target_col))
+      cf_cand_seeds <- .build_stage4_cross_family_seeds(
+        train_mega_ev = cf_view_sub,
+        base_ev = base_ev,
+        target_col = target_col,
+        task = task
+      )
+      existing_seed_ops <- if (!is.null(best_cand$seed_genes) && length(best_cand$seed_genes) > 0L) {
+        vapply(best_cand$seed_genes, function(g) g$transformer_name, character(1L))
+      } else {
+        character(0L)
+      }
+      if (length(cf_cand_seeds) > 0L && !(cf_cand_seeds[[1L]]$transformer_name %in% existing_seed_ops)) {
+        cf_op_nm <- cf_cand_seeds[[1L]]$transformer_name
+        cf_oof_op <- cf_op_nm
+        cf_oof_n_inputs <- length(cf_cand_seeds[[1L]]$input_cols)
+        cf_seed_genes <- c(
+          if (!is.null(best_cand$seed_genes) && length(best_cand$seed_genes) > 0L) best_cand$seed_genes else list(),
+          cf_cand_seeds
+        )
+        cf_eval_1 <- .eval_view_cols(
+          best_cand$cols, base_ev, ev_fast_evolve_args,
+          seed_genes_ev = cf_seed_genes, need_imp = FALSE,
+          split_obj = split_primary
+        )
+        cf_fs <- cf_eval_1$score
+        if (length(confirm_offsets) > 0L) {
+          for (off in confirm_offsets) {
+            ev_cf_k <- .eval_view_cols(
+              best_cand$cols, base_ev, ev_fast_evolve_args,
+              seed_genes_ev = cf_seed_genes, need_imp = FALSE,
+              split_obj = get_confirm_split(off)
+            )
+            cf_fs <- c(cf_fs, ev_cf_k$score)
+          }
+        }
+        cf_mean <- if (all(is.finite(cf_fs))) mean(cf_fs) else -Inf
+        cf_oof_score <- cf_mean
+        pure_fs <- as.numeric(pure_best_cand$fold_scores)
+        pure_mean <- pure_best_cand$score
+        n_f_cf <- length(cf_fs)
+        f_wins <- 0L
+        if (is.finite(cf_mean) && is.finite(pure_mean) && length(pure_fs) == n_f_cf && all(is.finite(pure_fs))) {
+          d_cf <- cf_fs - pure_fs
+          f_wins <- sum(d_cf > 1e-12)
+          req_wins_cf <- if (n_f_cf >= 2L) as.integer(ceiling(0.6 * n_f_cf)) else 1L
+          se_cf <- if (n_f_cf >= 2L) stats::sd(d_cf) / sqrt(n_f_cf) else 0.0
+          if (!is.finite(se_cf)) se_cf <- 0.0
+          margin_cf <- max(1e-5, 0.25 * se_cf)
+          if ((cf_mean > pure_mean + margin_cf) && (f_wins >= req_wins_cf)) {
+            cf_oof_accepted <- TRUE
+            best_cand$seed_genes <- cf_eval_1$seed_genes
+            best_cand$score <- cf_mean
+            best_cand$fold_scores <- cf_fs
+          }
+        }
+        if (show_msg) {
+          if (cf_oof_accepted) {
+            message(sprintf(
+              "  [Stage 3 Cross-Family OOF] '%s': '%s' (%d numeric inputs) improved %d-fold CV (%.5f -> %.5f, %+.5f, %d/%d folds); accepted (pure view preserved for alt-view).",
+              ev, cf_op_nm, cf_oof_n_inputs, n_f_cf, pure_mean, cf_mean, cf_mean - pure_mean, f_wins, n_f_cf
+            ))
+          } else {
+            message(sprintf(
+              "  [Stage 3 Cross-Family OOF] '%s': '%s' did not beat pure view (%.5f vs %.5f, %+.5f, %d/%d folds); rejected.",
+              ev, cf_op_nm, cf_mean, pure_mean, cf_mean - pure_mean, f_wins, n_f_cf
+            ))
+          }
+        }
+      }
+    }
+
+    # Identify best strictly pure runner-up view for Stage 4 multi-view diversity.
+    # When cross-family OOF was accepted for primary, preserve the pure winning view as alt_view
+    # so Stage 5 always receives an uncontaminated pure family model alongside the boosted one.
     alt_pool <- c(final_pool, candidates)
     alt_view <- NULL
-    best_alt_sc <- -Inf
-    for (ac in alt_pool) {
-      if (is.null(ac) || is.null(ac$cols) || length(ac$cols) < 2L || !is.finite(ac$score)) next
-      sym_diff <- length(setdiff(union(ac$cols, best_cand$cols), intersect(ac$cols, best_cand$cols)))
-      if (sym_diff < 2L) next
-      if (ac$score > best_alt_sc) {
-        best_alt_sc <- ac$score
-        alt_view <- list(
-          type = if (identical(ac$subtype, "lofo")) "mega_lofo" else ac$type,
-          cols = ac$cols,
-          seed_genes = ac$seed_genes,
-          score = ac$score
-        )
+    if (isTRUE(cf_oof_accepted) && length(pure_best_cand$cols) >= 2L && is.finite(pure_best_cand$score)) {
+      alt_view <- list(
+        type = paste0(sel_detail, "_pure"),
+        cols = pure_best_cand$cols,
+        seed_genes = pure_best_cand$seed_genes,
+        score = pure_best_cand$score
+      )
+    } else {
+      best_alt_sc <- -Inf
+      for (ac in alt_pool) {
+        if (is.null(ac) || is.null(ac$cols) || length(ac$cols) < 2L || !is.finite(ac$score)) next
+        sym_diff <- length(setdiff(union(ac$cols, best_cand$cols), intersect(ac$cols, best_cand$cols)))
+        if (sym_diff < 2L) next
+        if (ac$score > best_alt_sc) {
+          best_alt_sc <- ac$score
+          alt_view <- list(
+            type = if (identical(ac$subtype, "lofo")) "mega_lofo" else ac$type,
+            cols = ac$cols,
+            seed_genes = ac$seed_genes,
+            score = ac$score
+          )
+        }
       }
     }
 
@@ -1806,6 +1900,10 @@
       cols = best_cand$cols,
       seed_genes = best_cand$seed_genes,
       alt_view = alt_view,
+      cf_oof_accepted = cf_oof_accepted,
+      cf_oof_op = cf_oof_op,
+      cf_oof_n_inputs = cf_oof_n_inputs,
+      cf_oof_score = cf_oof_score,
       n_confirm_folds = n_confirm_folds,
       fold_scores = best_cand$fold_scores,
       lofo_dropped = lofo_dropped_out,
@@ -1814,7 +1912,8 @@
         own = candidates$own$score,
         mega = candidates$mega$score,
         mega_pruned = if (!is.null(candidates$mega_pruned)) candidates$mega_pruned$score else NA_real_,
-        mega_lofo = if (!is.null(candidates$mega_lofo)) candidates$mega_lofo$score else NA_real_
+        mega_lofo = if (!is.null(candidates$mega_lofo)) candidates$mega_lofo$score else NA_real_,
+        cf_oof = cf_oof_score
       ),
       n_cols = list(
         raw = if (!is.null(candidates$raw)) candidates$raw$n_cols else NA_integer_,
@@ -1830,15 +1929,17 @@
       raw_str <- if (!is.null(candidates$raw)) sprintf("raw(%d): %.5f | ", candidates$raw$n_cols, candidates$raw$score) else ""
       pr_str <- if (!is.null(candidates$mega_pruned)) sprintf(" | mega_pruned(%d): %.5f", candidates$mega_pruned$n_cols, candidates$mega_pruned$score) else ""
       lofo_str <- if (!is.null(candidates$mega_lofo)) sprintf(" | mega_lofo(%d): %.5f", candidates$mega_lofo$n_cols, candidates$mega_lofo$score) else ""
+      cf_str <- if (is.finite(cf_oof_score)) sprintf(" | +%s: %.5f", cf_oof_op, cf_oof_score) else ""
       f_tag <- if (n_confirm_folds >= 2L) sprintf(" [%df]", n_confirm_folds) else ""
       sel_lbl <- if (identical(sel_detail, "mega_lofo")) "mega_pruned/lofo" else best_cand$type
+      if (isTRUE(cf_oof_accepted)) sel_lbl <- paste0(sel_lbl, "+", cf_oof_op)
       message(sprintf(
-        "[Stage 3 View Tournament%s] '%s': selected '%s' (%d cols) [%sown(%d): %.5f | mega(%d): %.5f%s%s]",
+        "[Stage 3 View Tournament%s] '%s': selected '%s' (%d cols) [%sown(%d): %.5f | mega(%d): %.5f%s%s%s]",
         f_tag, ev, sel_lbl, length(best_cand$cols),
         raw_str,
         candidates$own$n_cols, candidates$own$score,
         candidates$mega$n_cols, candidates$mega$score,
-        pr_str, lofo_str
+        pr_str, lofo_str, cf_str
       ))
     }
   }
@@ -2730,12 +2831,16 @@
 #'   \code{realmlp}/\code{tabm} under \code{preset = "max"}, \code{1L} otherwise).
 #'   Tuned evaluators tune once on seed 1 and bag additional seeds using the winning
 #'   hyperparameters.
-#' @param stage4_oof_stack_features Character string. Controls fold-honest Level-1.5
-#'   cross-family OOF meta-feature injection in Stage 4 (\code{ridge_oof_encode} for
+#' @param stage4_oof_stack_features Character string. Controls CV-gated Level-1.5
+#'   cross-family OOF meta-feature probing in Stage 3 (\code{ridge_oof_encode} for
 #'   tree models; \code{lgb_oof_encode} for neural/linear models, fit strictly inside
-#'   each outer training fold): \code{"auto"} (default, follows preset: \code{FALSE}
-#'   in \code{"fast"}, \code{TRUE} in \code{"standard"}/\code{"max"}), \code{"all"},
-#'   or \code{"none"}.
+#'   each outer training fold). Accepted for Stage 4 only when it beats the pure
+#'   winning view across Stage 3 confirmation folds (>= 60% fold consensus and
+#'   noise-adjusted margin); when accepted, the pure view is preserved as the
+#'   Stage 4 multi-view runner-up to protect Stage 5 ensemble diversity:
+#'   \code{"auto"} (default, follows preset: \code{FALSE} in \code{"fast"},
+#'   \code{TRUE} in \code{"standard"}/\code{"max"}), \code{"all"} (probe on all
+#'   presets), or \code{"none"}.
 #' @param stage4_multi_view Character string. Controls Stage 4 multi-view diversity
 #'   training on each evaluator's distinct Stage 3 runner-up feature view:
 #'   \code{"auto"} (default, active in \code{"max"} preset), \code{"all"}, or
@@ -3609,6 +3714,9 @@ run_competition_pipeline <- function(
     ))
   }
 
+  use_s4_oof_stack <- identical(stage4_oof_stack_features, "all") ||
+    (identical(stage4_oof_stack_features, "auto") && isTRUE(cfg$s4_oof_stack_features))
+
   stage3_view_res <- .select_stage3_views(
     train_mega = train_mega,
     stage2_recipes = stage2_recipes,
@@ -3632,7 +3740,8 @@ run_competition_pipeline <- function(
     sup_seed_genes = sup_seed_genes,
     sup_input_cols = sup_input_cols,
     raw_cols = shared_features,
-    extra_sibling_map = stage3_dae_sib_map
+    extra_sibling_map = stage3_dae_sib_map,
+    try_cross_family_oof = use_s4_oof_stack
   )
   stage3_views <- stage3_view_res$views
   stage3_view_types <- stage3_view_res$view_types
@@ -3683,8 +3792,6 @@ run_competition_pipeline <- function(
     ))
   }
 
-  use_s4_oof_stack <- identical(stage4_oof_stack_features, "all") ||
-    (identical(stage4_oof_stack_features, "auto") && isTRUE(cfg$s4_oof_stack_features))
   use_s4_multi_view <- identical(stage4_multi_view, "all") ||
     (identical(stage4_multi_view, "auto") && isTRUE(cfg$s4_multi_view))
   stage4_alt_recipes <- list()
@@ -3706,18 +3813,6 @@ run_competition_pipeline <- function(
       sup_seed_genes[[ev]]
     } else {
       NULL
-    }
-    cf_seeds <- list()
-    if (isTRUE(use_s4_oof_stack)) {
-      cf_seeds <- .build_stage4_cross_family_seeds(
-        train_mega_ev = train_mega_ev,
-        base_ev = base_ev,
-        target_col = target_col,
-        task = resolved_task
-      )
-      if (length(cf_seeds) > 0L) {
-        s4_raw_seeds <- c(if (!is.null(s4_raw_seeds)) s4_raw_seeds else list(), cf_seeds)
-      }
     }
     s4_seed_genes <- if (!is.null(s4_raw_seeds) && length(s4_raw_seeds) > 0L) {
       normalize_seed_genes(s4_raw_seeds, setdiff(names(train_mega_ev), target_col))
@@ -3741,11 +3836,10 @@ run_competition_pipeline <- function(
         message(sprintf("[Stage 4] High-capacity %d-fold retraining for '%s' (%s view, %d cols%s)...",
                         cv_folds, s4_ev, stage3_view_types[[ev]], ncol(train_mega_ev) - 1L, seed_tag))
       }
-      if (length(cf_seeds) > 0L) {
-        cf_g <- cf_seeds[[1L]]
+      if (isTRUE(stage3_views[[ev]]$cf_oof_accepted)) {
         message(sprintf(
-          "  [Stage 4 Cross-Family OOF] '%s': injecting fold-local '%s' (%d numeric inputs).",
-          ev, cf_g$transformer_name, length(cf_g$input_cols)
+          "  [Stage 4 Cross-Family OOF] '%s': using Stage 3 CV-approved '%s' (%d numeric inputs).",
+          ev, stage3_views[[ev]]$cf_oof_op, as.integer(stage3_views[[ev]]$cf_oof_n_inputs)
         ))
       }
     }
@@ -3875,18 +3969,6 @@ run_competition_pipeline <- function(
       } else {
         NULL
       }
-      cf_alt <- list()
-      if (isTRUE(use_s4_oof_stack)) {
-        cf_alt <- .build_stage4_cross_family_seeds(
-          train_mega_ev = train_mega_alt,
-          base_ev = base_ev,
-          target_col = target_col,
-          task = resolved_task
-        )
-        if (length(cf_alt) > 0L) {
-          alt_raw_seeds <- c(if (!is.null(alt_raw_seeds)) alt_raw_seeds else list(), cf_alt)
-        }
-      }
       alt_seed_genes <- if (!is.null(alt_raw_seeds) && length(alt_raw_seeds) > 0L) {
         normalize_seed_genes(alt_raw_seeds, setdiff(names(train_mega_alt), target_col))
       } else {
@@ -3906,13 +3988,6 @@ run_competition_pipeline <- function(
         } else {
           message(sprintf("[Stage 4 Multi-View] Training runner-up '%s' view (%d cols) for '%s'...",
                           alt_v$type, ncol(train_mega_alt) - 1L, s4_ev))
-        }
-        if (length(cf_alt) > 0L) {
-          cf_g <- cf_alt[[1L]]
-          message(sprintf(
-            "  [Stage 4 Cross-Family OOF] '%s' (%s view): injecting fold-local '%s' (%d numeric inputs).",
-            ev, alt_v$type, cf_g$transformer_name, length(cf_g$input_cols)
-          ))
         }
       }
       rec_alt <- tryCatch(do.call(evolve_features, s4_alt_common), error = function(e) NULL)

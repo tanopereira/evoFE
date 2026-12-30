@@ -2897,10 +2897,58 @@ test_that("Batch 4: fold-local lgb_oof_encode, cross-family Stage 4 OOF seeds, a
   )
   expect_s3_class(run_b4, "evo_competition_run")
   expect_true(is.list(run_b4$stage4_alt_recipes))
-  expect_true(any(vapply(run_b4$stage4_recipes$lightgbm$best_individual$genes, function(g) g$transformer_name == "ridge_oof_encode", logical(1L))))
-  expect_true(any(vapply(run_b4$stage4_recipes$lm$best_individual$genes, function(g) g$transformer_name == "lgb_oof_encode", logical(1L))))
+  # Cross-family OOF injection must match Stage 3 CV-gate acceptance and never contaminate alt_view
+  for (ev_nm in c("lightgbm", "lm")) {
+    v_ev <- run_b4$stage3_views[[ev_nm]]
+    expect_true(is.logical(v_ev$cf_oof_accepted) && length(v_ev$cf_oof_accepted) == 1L)
+    expect_true(is.finite(v_ev$cf_oof_score))
+    prim_ops <- vapply(run_b4$stage4_recipes[[ev_nm]]$best_individual$genes, function(g) g$transformer_name, character(1L))
+    expect_identical(v_ev$cf_oof_op %in% prim_ops, isTRUE(v_ev$cf_oof_accepted))
+    alt_rec_ev <- run_b4$stage4_alt_recipes[[paste0(ev_nm, "__altview")]]
+    if (!is.null(alt_rec_ev)) {
+      alt_ops <- vapply(alt_rec_ev$best_individual$genes, function(g) g$transformer_name, character(1L))
+      expect_false(v_ev$cf_oof_op %in% alt_ops)
+    }
+  }
   expect_length(run_b4$predictions, n_te)
   expect_true(all(is.finite(run_b4$predictions)))
+
+  # 3b. Deterministic Stage 3 CV-gate proof on symmetric XOR:
+  #     - lm MUST accept lgb_oof_encode AND preserve pure lm as alt_view
+  #     - lightgbm MUST reject useless ridge_oof_encode (zero linear signal on symmetric XOR)
+  withr::local_seed(1609)
+  n_xor <- 240L
+  xor_tr <- data.table::data.table(
+    x1 = stats::rnorm(n_xor),
+    x2 = stats::rnorm(n_xor),
+    x3 = stats::rnorm(n_xor)
+  )
+  xor_tr[, y := 3.0 * ifelse(x1 * x2 > 0, 1.0, -1.0) + stats::rnorm(.N, sd = 0.25)]
+  xor_te <- data.table::data.table(x1 = stats::rnorm(30L), x2 = stats::rnorm(30L), x3 = stats::rnorm(30L))
+  run_xor <- run_competition_pipeline(
+    train = xor_tr,
+    test = xor_te,
+    target_col = "y",
+    task = "regression",
+    metric = "rmse",
+    preset = "fast",
+    preset_overrides = list(s2_gen = 1L, s2_pop = 2L),
+    evaluators = c("lightgbm", "lm"),
+    tune_stage4 = "none",
+    cv_folds = 3L,
+    stage4_oof_stack_features = "all",
+    stage4_multi_view = "all",
+    threads = 1L,
+    seed = 1609L,
+    verbose = FALSE
+  )
+  expect_true(isTRUE(run_xor$stage3_views$lm$cf_oof_accepted))
+  expect_true(any(vapply(run_xor$stage4_recipes$lm$best_individual$genes, function(g) g$transformer_name == "lgb_oof_encode", logical(1L))))
+  expect_true(grepl("_pure$", run_xor$stage3_views$lm$alt_view$type))
+  expect_true("lm__altview" %in% names(run_xor$stage4_alt_recipes))
+  expect_false(any(vapply(run_xor$stage4_alt_recipes$lm__altview$best_individual$genes, function(g) g$transformer_name == "lgb_oof_encode", logical(1L))))
+  expect_false(isTRUE(run_xor$stage3_views$lightgbm$cf_oof_accepted))
+  expect_false(any(vapply(run_xor$stage4_recipes$lightgbm$best_individual$genes, function(g) g$transformer_name == "ridge_oof_encode", logical(1L))))
 
   # predict_model on fresh newdata executes seamlessly with cross-family seeds + alt views
   p_fresh <- predict_model(run_b4, te_dt[1:10, ], threads = 1L)
@@ -3145,7 +3193,10 @@ test_that("verbose = TRUE logs all adaptive pipeline stages while verbose = FALS
   expect_true(grepl("\\[Stage 3 View Tournament\\] Screening", log_txt))
   expect_true(grepl("\\[Stage 3 LOFO\\]", log_txt))
   expect_true(grepl("\\[Stage 3 Confirm\\]", log_txt))
-  expect_true(grepl("\\[Stage 4 Cross-Family OOF\\]", log_txt))
+  expect_true(grepl("\\[Stage 3 Cross-Family OOF\\]", log_txt))
+  if (any(vapply(run_loud$stage3_views, function(v) isTRUE(v$cf_oof_accepted), logical(1L)))) {
+    expect_true(grepl("\\[Stage 4 Cross-Family OOF\\]", log_txt))
+  }
   expect_true(grepl("\\[Auto Tournament\\]", log_txt))
   expect_true(grepl("\\[Auto Select\\] Winner:", log_txt))
   expect_true(grepl("\\[Residual Blender\\]", log_txt))
